@@ -1,0 +1,18 @@
+{
+  "id": "bge-binary-contrastive-constant-v2",
+  "status": "selected-on-historical-validation",
+  "loss": "contrastive",
+  "learningRate": 0.00002,
+  "questionBatchSize": 1,
+  "epochs": 1,
+  "scheduler": "constant",
+  "warmupRatio": 0,
+  "weightDecay": 0.0,
+  "adamBetas": [0.9, 0.999],
+  "adamEpsilon": 1e-8,
+  "maxGradNorm": 1.0,
+  "negativeMargin": 0.5,
+  "maxTokens": 512,
+  "threads": 2,
+  "seed": 42
+}

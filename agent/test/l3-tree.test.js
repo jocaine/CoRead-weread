@@ -13,6 +13,32 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { traceHeader } from '../lib/l3-trace.js'
+
+test('检索证据保留到脑图和文字记录，未使用节点也显示，详情不带材料原文', () => {
+  const meta = {
+    retrievalQuery: '机会成本是什么 <查询>',
+    points: [{ kid: 'K-1', point: '展示标题', matchedText: '比较收益与代价 <说法>', score: 0.612345678 }],
+  }
+  for (const events of [[], [{ type: 'ask', kid: 'K-1', depth: 0, skipped: '用不上' }],
+    [{ type: 'report', kid: 'K-1', relation: '支持', material: '不应展示的旧讨论原文', materialChars: 12, body: '报告仍然保留' }]]) {
+    const tree = buildTraceTree(events, meta)
+    assert.equal(tree.tasks[0].matchedText, meta.points[0].matchedText)
+    assert.equal(tree.tasks[0].score, meta.points[0].score)
+    const html = renderTreeHtml({ tree })
+    const svg = html.slice(html.indexOf('<svg'), html.indexOf('</svg>'))
+    assert.ok(svg.includes('改写后的查询'))
+    assert.ok(svg.includes('0.6123'))
+    assert.ok(svg.includes('比较收益与代价 &lt;说法&gt;'))
+    assert.ok(html.includes('0.612345678'))
+    assert.ok(!html.includes('不应展示的旧讨论原文'))
+    if (events[0]?.type === 'report') assert.ok(html.includes('报告仍然保留'))
+  }
+  const markdown = traceHeader(meta)
+  assert.ok(markdown.includes(meta.retrievalQuery))
+  assert.ok(markdown.includes(meta.points[0].matchedText))
+  assert.ok(markdown.includes('0.612345678'))
+})
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'

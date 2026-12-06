@@ -27,6 +27,7 @@ import { writeFileAtomic } from '../agent/lib/atomic-write.js'
 // 聊天存储（2026-10-02 方案 B）：消息改存 SQLite（agent 与 receiver 共用同一个库，
 // WAL 下可同时读写）。旧 chat_input/chat_output.jsonl 迁移后只作备份，不再读写。
 import { openChatStore } from '../agent/lib/chat-store.js'
+import { normalizeReplyAnnotations } from '../agent/lib/reply-annotations.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // 数据路径：全部来自 agent/lib/paths.js（唯一真源，agent 与 receiver 共用）。
@@ -85,6 +86,16 @@ let _store = null
 
 // 「插件报到」上一次收到的扩展 ID：只用于日志去重（见 POST /hello）。
 let _helloLastId = ''
+
+// 回复直接指回原问题取引用，避免一次失败把后续重试的引用配对消耗掉。
+function replyReference(m) {
+  if (!m.replyTo) return null
+  const question = chatStore().getMessage(m.replyTo)
+  return question?.selected_text ? {
+    bookId: question.book_id, bookTitle: question.book_title,
+    chapter: question.chapter, chapterUid: question.chapter_uid, selectedText: question.selected_text,
+  } : null
+}
 
 function chatStore() {
   if (!_store) _store = openChatStore(CHAT_DB)
@@ -155,8 +166,10 @@ setInterval(() => {
         // 而"排队中"与"已停止"的行推回去只会让屏幕上多出一个重复气泡。
         if (m.status !== 'ok' && m.status !== 'failed') continue
         pushSSE('message', {
-          role: m.role, content: m.content, timestamp: m.timestamp, bookKey: m.conv,
-          ...(m.status === 'failed' ? { failed: true } : {}),
+          id: m.id, role: m.role, content: m.content, timestamp: m.timestamp, bookKey: m.conv,
+          replyAnnotations: m.payload?.replyAnnotations || [],
+          replyRef: replyReference(m),
+          ...(m.status === 'failed' ? { failed: true, retryReplyId: m.replyTo ? m.id : undefined } : {}),
           // 终稿正文里的 [编号] 要能点开看原话（2026-10-27）：条目跟着消息一起走，
           // 不另开一条通道——否则重连补发、历史回放两处都得再对齐一次。
           ...(m.payload && Array.isArray(m.payload.sources) ? { sources: m.payload.sources } : {}),
@@ -795,7 +808,7 @@ const server = http.createServer(async (req, res) => {
   // 而插件侧栏必须在任何情况下都能拿到明确答案。
   if (req.method === 'GET' && req.url.split('?')[0] === '/ping') {
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ ok: true, t: Date.now() }))
+    res.end(JSON.stringify({ ok: true, t: Date.now(), replyAnnotationsVersion: 1 }))
     return
   }
 
@@ -901,7 +914,7 @@ const server = http.createServer(async (req, res) => {
       if (m.status === 'pending' && m.role !== 'user') continue
       if (m.role === 'user') {
         // 带书上下文的消息保留 bookId，供侧栏按书隔离引用与对话（AI-001）
-        const item = { role: 'user', content: m.content, _ts: m.timestamp }
+        const item = { id: m.id, role: 'user', content: m.content, _ts: m.timestamp, bookKey: m.conv, replyAnnotations: m.payload?.replyAnnotations || [] }
         if (m.status === 'pending') item.pending = true
         if (m.bookId) {
           item.bookId = m.bookId
@@ -922,8 +935,9 @@ const server = http.createServer(async (req, res) => {
         // 回复归给"最近前序提问的那本书"——2026-09-28 重放留下的 74 条《静静的顿河》回复
         // 因此堆到了《大国大城》视图的末尾。带上它，侧栏就能精确归属。
         chatItems.push({
-          role: m.role, content: m.content, _ts: m.timestamp || 0, bookKey: m.conv,
-          ...(m.status === 'failed' ? { failed: true } : {}),
+          id: m.id, role: m.role, content: m.content, _ts: m.timestamp || 0, bookKey: m.conv,
+          replyRef: replyReference(m),
+          ...(m.status === 'failed' ? { failed: true, retryReplyId: m.replyTo ? m.id : undefined } : {}),
           // 历史回放也要带条目：否则刷新一次面板，正文里的 [编号] 就退化成纯文字（2026-10-27）
           ...(m.payload && Array.isArray(m.payload.sources) ? { sources: m.payload.sources } : {}),
         })
@@ -936,6 +950,19 @@ const server = http.createServer(async (req, res) => {
     // 单本模式（?book=）不截窗口 —— 它本来就是"把被挤出去的那本捞回来"。
     const chatSorted = chatItems.sort((a, b) => (a._ts || 0) - (b._ts || 0))
     const chatWindow = bookFilter ? chatSorted : chatSorted.slice(-HISTORY_RECENT_LIMIT)
+    const includedIds = new Set(chatWindow.map(m => m.id))
+    const sourceMessages = new Map(chatSorted.filter(m => m.role === 'assistant').map(m => [m.id, m]))
+    const draftSourceIds = String(u.searchParams.get('replySources') || '').split(',').slice(0, 32).map(Number)
+    for (const id of draftSourceIds) {
+      const source = sourceMessages.get(id)
+      if (source && !includedIds.has(id)) { chatWindow.push(source); includedIds.add(id) }
+    }
+    for (const item of [...chatWindow]) {
+      for (const annotation of item.replyAnnotations || []) {
+        const source = sourceMessages.get(annotation.source.messageId)
+        if (source && !includedIds.has(source.id)) { chatWindow.push(source); includedIds.add(source.id) }
+      }
+    }
     // 标注 + 聊天按时间戳交错排序：让标注与其自动回复相邻，
     // 侧栏既按时间顺序展示，也能据此为回复继承正确的书籍书签（AI-001）
     const allItems = [...annItems, ...chatWindow]
@@ -1638,11 +1665,28 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ ok: true, bookId: bookId, bookTitle: title }))
       return
 
+    } else if (url === '/chat-retry') {
+      if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+      const msg = chatStore().retryFailedReply(Number(data.replyId))
+      res.writeHead(msg ? 200 : 409, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(msg ? {
+        ok: true, timestamp: msg.timestamp, content: msg.content, bookKey: msg.bookKey, replyAnnotations: msg.payload?.replyAnnotations || [],
+        ref: msg.selectedText ? { bookId: msg.bookId, bookTitle: msg.bookTitle, chapter: msg.chapter, chapterUid: msg.chapterUid, selectedText: msg.selectedText } : null,
+      } : { error: '这条问题已在处理或已完成，无需重复重试。' }))
+      return
+
     } else if (url === '/chat') {
       // 来自侧栏或共读弹窗的用户消息
-      const { content, bookId, bookTitle, chapter, chapterUid, selectedText, refs } = data
-      if (!content) { res.writeHead(400); res.end(); return }
-      const entry = { role: 'user', content, timestamp: Date.now() }
+      const { content: rawContent, bookId, bookTitle, chapter, chapterUid, selectedText, refs } = data
+      const content = String(rawContent || '')
+      let replyAnnotations
+      try {
+        replyAnnotations = normalizeReplyAnnotations(data.replyAnnotations, { store: chatStore(), conv: bookId ? baseBookId(bookId) : '_common', normalizeConv: baseBookId })
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: e.message })); return
+      }
+      if (!String(content || '').trim() && !replyAnnotations.length) { res.writeHead(400); res.end(); return }
+      const entry = { role: 'user', content: String(content || ''), timestamp: Date.now() }
       if (bookId) {
         entry.bookId = bookId
         entry.bookTitle = bookTitle || ''
@@ -1659,7 +1703,8 @@ const server = http.createServer(async (req, res) => {
         try {
           return chatStore().insertMessage({
             conv: bookId ? baseBookId(bookId) : '_common',
-            role: 'user', content, ts: entry.timestamp, status: 'pending',
+            role: 'user', content: entry.content, ts: entry.timestamp, status: 'pending',
+            payload: replyAnnotations.length ? { replyAnnotations } : undefined,
             bookId, bookTitle: bookTitle || '', chapter: chapter || '', chapterUid: chapterUid || '',
             selectedText: selectedText || '', refs: Array.isArray(refs) ? refs : undefined,
           })
@@ -1699,7 +1744,7 @@ const server = http.createServer(async (req, res) => {
       // 返回落库 timestamp：侧栏据此把本地渲染的提问注册为"历史已渲染"（_histKeys），
       // 使面板打开期间的增量历史重拉（回复恢复轮询）不会把用户刚发的提问重复渲染一遍
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ ok: true, timestamp: entry.timestamp }))
+      res.end(JSON.stringify({ ok: true, id: msgId, timestamp: entry.timestamp }))
       return
 
     } else if (url === '/session-stop') {

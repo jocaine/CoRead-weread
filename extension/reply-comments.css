@@ -1,0 +1,46 @@
+#reply-comment-popover, #reply-comment-editor, #reply-comment-list { position: fixed; z-index: 10000; box-sizing: border-box; background: #fff; color: #202123; border: 1px solid #e8e8e8; box-shadow: 0 2px 6px #00000012; }
+#reply-comment-popover { padding: 4px; border-radius: 12px; }
+#reply-comment-popover[hidden], #reply-comment-drafts[hidden], #reply-comment-editor[hidden], #reply-comment-list[hidden], .reply-comment-badge[hidden] { display: none; }
+#reply-comment-popover button { display: block; border: 0; border-radius: 8px; background: transparent; color: inherit; font: inherit; font-size: 12px; padding: 7px 12px; cursor: pointer; }
+#reply-comment-popover button:hover { background: #f3f3f3; }
+#input-wrap.has-reply-comments { flex-direction: column-reverse; border: 1px solid #e3e3e3; border-radius: 20px; background: #fff; padding: 8px; gap: 5px; }
+#input-wrap.has-reply-comments:focus-within { border-color: #ccc; }
+#input-wrap.has-reply-comments #input { border: 0; box-shadow: none; background: transparent; width: 100%; box-sizing: border-box; min-height: 38px; }
+#input-wrap.has-reply-comments #cmd-chip { position: static; align-self: flex-start; }
+#reply-comment-drafts { display: flex; align-items: center; align-self: flex-start; border: 1px solid #e5e5e5; border-radius: 18px; padding: 3px 4px 3px 9px; background: #fff; }
+.rc-summary { border: 0; background: transparent; font: inherit; font-size: 12px; color: #333; padding: 2px 5px 2px 0; cursor: pointer; }
+.rc-clear { border: 0; background: #202123; color: white; font: 15px/22px sans-serif; width: 22px; height: 22px; padding: 0; border-radius: 50%; cursor: pointer; }
+#reply-comment-list { width: min(480px, calc(100vw - 16px)); max-height: min(420px, calc(100vh - 24px)); overflow-y: auto; padding: 5px 7px; border-radius: 17px; }
+.rc-list-row { display: flex; align-items: flex-start; gap: 8px; padding: 12px 9px; font-size: 13px; line-height: 1.55; }
+.rc-list-row + .rc-list-row { border-top: 1px solid #ededed; }
+.rc-list-number { flex: none; min-width: 20px; color: #999; font-size: 12px; }
+.rc-list-content { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.rc-list-label { color: #999; font-size: 12px; font-weight: 600; margin-bottom: 2px; }
+.rc-list-quote, .rc-list-note { white-space: pre-wrap; }
+.rc-list-note { margin-top: 6px; color: #777; }
+.rc-icon, .rc-delete { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 23px; height: 25px; padding: 3px; background: transparent; border: 0; border-radius: 5px; color: #999; cursor: pointer; }
+.rc-icon svg, .rc-delete svg { width: 17px; height: 17px; }
+.rc-icon:hover, .rc-delete:hover { background: #f3f3f3; color: #333; }
+#reply-comment-editor { width: min(370px, calc(100vw - 16px)); padding: 13px 16px 10px; border-radius: 25px; }
+#reply-comment-editor textarea { display: block; box-sizing: border-box; width: 100%; min-height: 32px; max-height: 160px; resize: vertical; padding: 0 2px; border: 0; outline: none; background: transparent; color: inherit; font: inherit; font-size: 13px; line-height: 1.5; }
+#reply-comment-editor textarea::placeholder { color: #bbb; }
+.rc-editor-actions { display: flex; align-items: center; gap: 7px; margin-top: 4px; }
+.rc-editor-actions > span { flex: 1; }
+.rc-editor-actions .rc-delete { color: #333; }
+.rc-cancel, .rc-save { border-radius: 20px; padding: 5px 12px; font: inherit; font-size: 12px; cursor: pointer; }
+.rc-cancel { border: 1px solid #ebebeb; color: #222; background: #fff; }
+.rc-save { border: 1px solid #202123; color: #fff; background: #202123; }
+.reply-comment-badge { position: fixed; z-index: 20; min-width: 26px; height: 26px; padding: 0 5px; box-sizing: border-box; border: 0; border-radius: 50% 50% 50% 3px; background: #0784ff; color: #fff; font: 600 13px/26px sans-serif; cursor: pointer; }
+.reply-comment-badge:focus-visible, #reply-comment-popover button:focus-visible, #reply-comment-drafts button:focus-visible, #reply-comment-list button:focus-visible, #reply-comment-editor button:focus-visible { outline: 2px solid #1683ff; outline-offset: 2px; }
+
+::highlight(reply-comment-focus) { background: #78baff; color: #111; text-decoration: underline #0784ff 2px; }
+
+.reply-comment-badge { opacity: .5; transition: opacity 120ms ease; }
+.reply-comment-badge:hover, .reply-comment-badge:focus-visible, .reply-comment-badge.is-active { opacity: 1; }
+
+.rc-question-annotations { margin-top: 8px; padding-top: 6px; border-top: 1px solid #0001; font-size: 12px; }
+.rc-question-annotations summary { cursor: pointer; }
+.rc-sent-annotation { padding: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.rc-sent-annotation button { background: transparent; border: 0; color: inherit; text-align: left; padding: 0; font: inherit; cursor: pointer; }
+.rc-sent-annotation > div { opacity: .8; margin-top: 3px; }
+#reply-comment-editor button[hidden] { display: none; }

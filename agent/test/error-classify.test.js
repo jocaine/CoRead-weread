@@ -70,7 +70,7 @@ test('canRetryError：已经吐出过内容 → 一律不重试（重发会造�
 test('networkErrorMessage：中文可诊断文案 + 底层 cause.code，不重复包装', () => {
   const m1 = networkErrorMessage(fetchFailed('ECONNRESET'))
   assert.match(m1, /^连不上模型 API（ECONNRESET）：/)
-  assert.match(m1, /已重试 3 次仍失败，稍后重发即可/)
+  assert.match(m1, /本次连接失败.*点击.*重试.*原问题和引用会保留.*不会自动重试/)
   assert.match(networkErrorMessage(new TypeError('fetch failed')), /^连不上模型 API：/, '取不到 code 时不带空括号')
   const m2 = networkErrorMessage(new Error('fetch failed'))
   assert.equal(networkErrorMessage(new Error(m2)), m2, '重试循环里第二次包装应原样返回')

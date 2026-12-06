@@ -18,6 +18,15 @@ import { traceHeader, renderTraceEvent, localStamp, openL3Trace, pruneTraces } f
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'coread-trace-'))
 
+test('dispatch：用不上时展示简短理由，并转义表格分隔符', () => {
+  const md = renderTraceEvent({ type: 'dispatch', kid: '草稿', tasks: [
+    { kid: 'K-1', task: '', reason: '草稿已解释机制|无需重复' }, { kid: 'K-2', task: '补充实例' },
+  ] })
+  assert.match(md, /2 个候选 → 1 个有题/)
+  assert.ok(md.includes('— 用不上：草稿已解释机制\\|无需重复'))
+  assert.match(md, /K-2 \| 补充实例/)
+})
+
 test('traceHeader：一眼看清这是哪一轮（对话/路径/命中/提问）', () => {
   const md = traceHeader({
     ts: '2026-10-24 14:12:03',

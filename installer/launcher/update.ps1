@@ -123,10 +123,11 @@ if ($curVer -and ([version]($newVer + '.0') -lt [version]($curVer + '.0'))) {
 function Test-CoReadRunning([string]$r) {
   $hits = 0
   try {
-    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -EA SilentlyContinue)) {
+    # 后台训练使用随包 Python。即使 agent 已退出，也必须等其子进程释放训练运行组件。
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='python.exe' OR Name='pythonw.exe'" -EA SilentlyContinue)) {
       $exe = $null
       try { $exe = $p.ExecutablePath } catch {}
-      if ($exe -and $exe.StartsWith($r, [StringComparison]::OrdinalIgnoreCase)) { $hits++ }
+      if ($exe -and $exe.StartsWith($r.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $hits++ }
     }
     foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -EA SilentlyContinue)) {
       $cl = $null
@@ -148,7 +149,7 @@ if ($wasRunning) {
   # 再等一小会儿：stop.bat 杀掉进程后，文件句柄不一定立刻释放
   for ($i = 0; $i -lt 20; $i++) { if (-not (Test-CoReadRunning $root)) { break }; Start-Sleep -Milliseconds 500 }
   if (Test-CoReadRunning $root) {
-    Fail "还有 CoRead 进程占着这些文件，没法替换。`n  请右键托盘图标退出（或用 internal\stop.bat），然后重新跑一遍。"
+    Fail "还有 CoRead 或本地训练进程占着这些文件，没法替换。`n  请等待训练结束，右键托盘图标退出（或用 internal\stop.bat），然后重新跑一遍。"
   }
   Step '已停机'
 } else {

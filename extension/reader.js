@@ -1,3 +1,4 @@
+import { findUniqueText } from './reader-search.js'
 /**
  * CoRead 阅读器：读 PDF，划词翻译，译文按字符偏移锚回原文。
  *
@@ -856,10 +857,9 @@ function scrollRefLine() {
 
 /** 每一页的盒子（按页序），喂给 reader-position.js 的纯函数 */
 function pageBoxes() {
-  const c = els.scroll.getBoundingClientRect()
   return state.pages.map((p) => {
     const r = p.wrap.getBoundingClientRect()
-    return { page: p.num, top: r.top - c.top, height: r.height }
+    return { page: p.num, top: r.top, height: r.height }
   })
 }
 
@@ -1031,6 +1031,7 @@ function onScroll() {
   // 页跟着滚走了，上一处链接的高亮位置已经不对；等下一次 mousemove 再重新算
   clearLinkHover()
   if (state.restore) applyPosition(state.restore.pos)
+  else if (document.visibilityState !== 'hidden') scheduleSave()
 }
 
 async function loadDocument(bytes, name) {
@@ -1168,6 +1169,7 @@ async function loadDocument(bytes, name) {
 }
 
 function closeDoc() {
+  flushSave()
   const hadBook = hasBook()
   cancelRestore('换书 / 关书')       // 换书时别让上一本的落位纠偏继续拽滚动条
   clearLinkHover()                  // 上一本的链接高亮不能留给下一本
@@ -1184,6 +1186,7 @@ function closeDoc() {
   state.refsSeen = []
   // 引用落在书里的锚点同理：那是**上一本**的页内偏移，留下来会把线画到新书的错页
   state.refMarks = []
+  state.locateAnchors = []
   state.pendingLocate = null   // 上一本书没画完的跳引用目标，换书后作废
   state.activeId = ''
   state.revealId = ''
@@ -1492,6 +1495,7 @@ async function renderPage(num) {
   updateStatus()
 
   refreshHighlights()
+  refreshLocateHighlights()
   // 这一页刚把占位高度换成真实高度（上面那两行 style.width/height）→ 页序上方的几何变了，
   // 正在恢复位置的话要按新几何补落一次（见 restorePosition 的注释）
   restoreOnLayoutChange()
@@ -1504,7 +1508,7 @@ async function renderPage(num) {
   if (state.pendingLocate && Number(state.pendingLocate.page) === p.num) {
     const a = state.pendingLocate
     state.pendingLocate = null
-    const ok = scrollToAnchor(a)
+    const ok = scrollToAnchor(a, a.anchors)
     postDebug({ stage: 'locate-after-render', page: p.num, ok })
   }
 }
@@ -3401,6 +3405,7 @@ function onReaderClick(ev) {
   if (el && el.closest && el.closest('button, a, input, textarea, .rd-tip, .rd-toc, .rd-del-box, #rd-toast')) return
   const sel = window.getSelection()
   if (sel && !sel.isCollapsed && String(sel.toString() || '').trim()) return
+  if (els.scroll.contains(el)) clearLocateHighlight()
   const hit = entryAtPoint(ev.clientX, ev.clientY)
   if (!hit) return
   requestNotesOpen()
@@ -3651,7 +3656,10 @@ async function onReaderCommand(msg) {
    * 2026-10-25：改走 locateRef —— **先按锚点**（划线那一刻的位置）跳，不再一上来按文字找。
    * 按文字找会把"同一句话的另一个出现位置"当成目标（详见 locateRef 的头注释）。
    */
-  if (type === 'locate') return locateRef(String(msg.text || ''))
+  if (type === 'locate') {
+    if (msg.bookId && msg.bookId !== currentBookId()) return { ok: true, found: false, reason: 'wrong-book' }
+    return locateRef(String(msg.text || ''))
+  }
   // 快捷键由后台中继过来：侧栏有焦点时页面收不到按键，只能走这条路
   if (type === 'boxSelect') { startBoxSelect(); return { ok: true } }
   if (type === 'translateSelection') { await translateSelection(); return { ok: true } }
@@ -3906,7 +3914,27 @@ function locateText(text) {
  * @param {{page:number,start:number,end:number}} anchor
  * @returns {boolean} 是否受理（true = 已滚过去，或已排进"画好就定位"）
  */
-function scrollToAnchor(anchor) {
+/** 取消临时跳转提示，同时取消还在查找或等待绘制的旧任务，防止稍后又亮回来。 */
+function clearLocateHighlight() {
+  state.locateSeq = (state.locateSeq || 0) + 1
+  activeLocate = null
+  state.pendingLocate = null
+  state.locateAnchors = []
+  if (window.CSS && CSS.highlights) CSS.highlights.delete('rd-locate')
+  for (const p of state.pages) {
+    clearTimeout(p._flashTimer)
+    p.wrap.classList.remove('rd-flash')
+  }
+}
+
+function refreshLocateHighlights() {
+  if (!(window.CSS && CSS.highlights)) return
+  const ranges = (state.locateAnchors || []).map(resolveAnchor).filter(Boolean)
+  if (ranges.length) CSS.highlights.set('rd-locate', new Highlight(...ranges))
+  else CSS.highlights.delete('rd-locate')
+}
+
+function scrollToAnchor(anchor, anchors = [anchor]) {
   const page = Math.trunc(Number(anchor && anchor.page))
   const start = Math.trunc(Number(anchor && anchor.start))
   const end = Math.trunc(Number(anchor && anchor.end))
@@ -3916,9 +3944,10 @@ function scrollToAnchor(anchor) {
   if (!p) return false
   const a = { page, start, end }
   // 上一次跳引用留下的标记不留给这一次（否则屏幕上会同时有两条"你在这儿"）
-  if (window.CSS && CSS.highlights) CSS.highlights.delete('rd-locate')
+  state.locateAnchors = anchors
+  refreshLocateHighlights()
   if (!p.rendered || !p.layer) {
-    state.pendingLocate = a
+    state.pendingLocate = { ...a, anchors }
     // force：这是用户**明确要跳到这里**，不能被"布局沉降期只画附近页"的省电闸门挡掉
     //（挡掉的表现是：滚到了那一页，但那一页一直空着，定位也永远不会发生）
     enqueueRender(page, true)
@@ -3949,7 +3978,7 @@ function scrollToAnchor(anchor) {
   state.pendingLocate = null
   // 用**自己的**高亮名（rd-locate）：复用 rd-src-active 的话，下一次 refreshHighlights
   // 在没有选中条目时会把这条删掉 —— 实测"跳过去的高亮活不过一次重绘"。
-  if (window.CSS && CSS.highlights) CSS.highlights.set('rd-locate', new Highlight(r))
+  refreshLocateHighlights()
   postDebug({ stage: 'locate-applied', page, inSight, scrollTop: Math.round(els.scroll.scrollTop) })
   return true
 }
@@ -3969,33 +3998,51 @@ function scrollToAnchor(anchor) {
  *   ① refMarks（真的那笔）—— 设引用那一刻记下的位置（用户划的就是它）
  *   ② entries  —— 这条引用出身的那张译文卡的位置
  *   ③ refsSeen[].anchors —— 接收端存档随引用带回来的位置（活得过本地缓存上限）
- *   ④ refMarks（guess=true）—— 早先按文字**猜**出来的位置：可能是别的出现处，
- *      所以排在最后（它至少稳定，不随用户翻页而变）
- * 都没有（老数据）才退回"从当前页 ±3 页里按文字找"，并如实回报。
+ * 早先只按前64字猜的位置不用于跳转：它既可能不完整，也可能是另一处同文。
+ * 都没有（老数据）才读取全书文字，只在完整原文唯一命中时跳转。
  */
+let activeLocate = null
 function locateRef(text) {
+  if (activeLocate && activeLocate.doc === state.doc && activeLocate.text === text) return activeLocate.promise
+  const request = { doc: state.doc, text, promise: null }
+  request.promise = locateRefImpl(text).finally(() => { if (activeLocate === request) activeLocate = null })
+  activeLocate = request
+  return request.promise
+}
+
+async function locateRefImpl(text) {
+  const seq = state.locateSeq = (state.locateSeq || 0) + 1
   const want = String(text || '').trim()
   if (!want) return { ok: true, found: false, reason: 'empty' }
   const marks = Array.isArray(state.refMarks) ? state.refMarks : []
-  const a = pickLocateAnchor(want, [
+  const sources = [
     // ① 用户划的那一下记下的位置（最准）
     { from: 'mark', items: marks.filter((m) => !(m && m.guess)).map((m) => ({ text: m && m.text, anchors: m && m.anchors })) },
     // ② 这条引用出身的那张译文卡（同一次划词的另一份记录，也是准的）
     { from: 'entry', items: state.entries.map((e) => ({ text: e && e.source, anchors: e && e.anchors })) },
     // ③ 接收端存档随引用带回来的位置（2026-10-25 起才有；活得过本地缓存上限）
     { from: 'record', items: refsSeen().map((r) => ({ text: r && r.selectedText, anchors: r && r.anchors })) },
-    // ④ 按文字猜出来的位置（见 refRanges ③）：可能是同一句话的另一个出现位置，
-    //    所以排在最后 —— 但总比"从当前页 ±3 页里再猜一次"稳（它至少不随用户翻页而变）
-    { from: 'guess', items: marks.filter((m) => m && m.guess).map((m) => ({ text: m && m.text, anchors: m && m.anchors })) },
-  ])
-  if (a && scrollToAnchor(a)) {
+  ]
+  const a = pickLocateAnchor(want, sources)
+  const matched = a && sources.find(src => src.from === a.from).items.find(it => compactRefText(it.text) === compactRefText(want))
+  if (a && scrollToAnchor(a, matched.anchors)) {
     postDebug({ stage: 'locate-anchor', from: a.from, page: a.page, text: want.slice(0, 16) })
     return { ok: true, found: true, page: a.page, via: a.from }
   }
-  // 老数据（本地与存档都没有锚点）：只能按文字在附近找。这条路上"找错"是可能的，
-  // 所以上面的锚点优先，且这里如实回报 found —— 找不到就交给调用方退回按章打开。
-  const r = locateText(want)
-  postDebug({ stage: 'locate-text', found: !!(r && r.found), page: (r && r.page) || 0, text: want.slice(0, 16) })
+  // 老引用读取全书文字，不要求目标页已经画出来；重复原文不猜位置。
+  const doc = state.doc
+  if (!doc) return { ok: true, found: false, reason: 'no-book' }
+  const result = await findUniqueText(doc, want, () => state.doc === doc && state.locateSeq === seq)
+  const r = { ok: true, found: false, reason: result.reason }
+  if (result.found && scrollToAnchor(result.anchor, result.anchors)) {
+    // 全书完整匹配得到的每页位置也供绿线使用，并覆盖旧的64字猜测记录。
+    noteRefMark({ source: want, anchors: result.anchors })
+    refreshHighlights()
+    scheduleSave()
+    r.found = true
+    r.page = result.anchor.page
+  }
+  postDebug({ stage: 'locate-text', search: 'whole-book-cross-page', reason: r.reason || '', found: !!(r && r.found), page: (r && r.page) || 0, text: want.slice(0, 16) })
   return r
 }
 
@@ -4224,6 +4271,8 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
      * 没有这条记录就**不响应**（返回 undefined，让 Chrome 把机会留给别的页面）；
      * 所有页面都没有时，后台会得到"阅读器未返回结果"，那是诚实的失败。
      */
+    // 多本书同时开着时，让正确的阅读器回答，避免另一页抢先回报失败。
+    if (msg.type === 'locate' && msg.bookId && msg.bookId !== currentBookId()) return
     if (msg.id && ENTRY_SCOPED_COMMANDS.has(msg.type) && !state.entries.some((e) => e.id === msg.id)) return
     // ⚠️ 必须带 catch：onReaderCommand 里一旦抛错（不是 return ok:false），
     // Promise 会静默 reject，sendResponse 永不执行 —— 后台的 await 只能超时，
@@ -4242,7 +4291,7 @@ function scheduleSave() {
   const key = state.hash ? STORE_PREFIX + state.hash : ''
   if (!key) return
   if (!state.saveTimer) state.saveTimer = setTimeout(() => { state.saveTimer = null; saveRecord() }, 600)
-  state.savePending = { key, name: state.name }
+  state.savePending = { key, name: state.name, pos: state.restore ? state.restore.pos : currentPosition() }
 }
 
 async function saveRecord() {
@@ -4250,8 +4299,10 @@ async function saveRecord() {
   state.savePending = null
   // 没有排队记录（直接调用/自测）时按当前书现算一份
   const key = (pending && pending.key) || (state.hash ? STORE_PREFIX + state.hash : '')
-  if (!key || !hasBook()) return
-  const pos = currentPosition()          // 唯一定义：第几页 + 页内比例
+  if (!key || !hasBook() || key !== STORE_PREFIX + state.hash) return
+  // 恢复未落定、或页面已隐藏时不重新量位置，避免把中间状态写成阅读进度。
+  if (state.restore || (document.visibilityState === 'hidden' && !(pending && pending.pos))) return
+  const pos = (pending && pending.pos) || currentPosition() // 唯一定义：第几页 + 页内比例
   touchLibraryMeta(pos)                  // 顺手更新书库里的页数/译文条数/读到第几页
   if (typeof chrome === 'undefined' || !chrome.storage) return
   const record = {
@@ -4463,6 +4514,7 @@ document.addEventListener('keydown', (e) => {
     if (e.key === '0') { e.preventDefault(); fitWidth() }
   }
   if (e.key === 'Escape') {
+    clearLocateHighlight()
     if (state.boxMode) endBoxSelect('esc')
     else hideTip()
     // 一次性模式（Alt+S）框完已经退出了，但动作条可能还开着：Esc 也要能收掉

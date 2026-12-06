@@ -1,0 +1,406 @@
+// 角标固定在选区最后一个字的右上方，不避让、不改变正文宽度。
+function chooseReplyCommentBadge({ anchor, height, bounds }) {
+  if (anchor.top < bounds.top || anchor.bottom > bounds.bottom) return null
+  return { left: anchor.right + 2, top: anchor.top - height + 8 }
+}
+
+// 角标表示本条回复中的第几处划线，不累加其他回复的历史注释。
+function replyCommentNumbers(entries) {
+  const groups = new Map(), numbers = new Map()
+  for (const entry of entries) {
+    const key = entry.source.messageId
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(entry)
+  }
+  for (const group of groups.values()) {
+    group.sort((a, b) => a.source.startOffset - b.source.startOffset || a.source.endOffset - b.source.endOffset)
+    group.forEach((entry, i) => numbers.set(entry.id, i + 1))
+  }
+  return numbers
+}
+
+// 回复选区只绘制高亮，不改动正文中的链接、代码和排版。
+(() => {
+  const drafts = new Map(), turns = new Map(), sent = new Map(), replies = new Map(), cancelled = new Set()
+  const storage = globalThis.chrome?.storage?.local
+  const storageKey = 'replyCommentDraftsV1'
+  let scopeFor = key => key || '', writeQueue = Promise.resolve()
+  let context = () => '', active = '', selection = null, frame = 0, editing = null
+  const msgs = document.getElementById('msgs'), wrap = document.getElementById('input-wrap')
+  const panel = document.createElement('div')
+  panel.id = 'reply-comment-popover'; panel.hidden = true
+  const add = document.createElement('button')
+  add.type = 'button'; add.textContent = '添加到对话'
+  panel.appendChild(add); document.body.appendChild(panel)
+  const tray = document.createElement('div')
+  tray.id = 'reply-comment-drafts'; tray.hidden = true; wrap.prepend(tray)
+  const badges = document.createElement('div')
+  badges.id = 'reply-comment-badges'; document.body.appendChild(badges)
+
+  const list = document.createElement('div')
+  list.id = 'reply-comment-list'; list.hidden = true
+  list.setAttribute('aria-label', '对话注释')
+  document.body.appendChild(list)
+  const editorPanel = document.createElement('form')
+  editorPanel.id = 'reply-comment-editor'; editorPanel.hidden = true
+  editorPanel.setAttribute('aria-label', '编辑注释')
+  editorPanel.innerHTML = '<textarea rows="2" placeholder="添加可选评论…" aria-label="评论内容"></textarea><div class="rc-editor-actions"><button type="button" class="rc-delete" aria-label="删除注释"></button><span></span><button type="button" class="rc-cancel">取消</button><button type="submit" class="rc-save">保存</button></div>'
+  document.body.appendChild(editorPanel)
+  const commentInput = editorPanel.querySelector('textarea')
+  const icons = {
+    edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m16 3 5 5-12 12-6 1 1-6Z"/><path d="m14 5 5 5"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/></svg>',
+  }
+  editorPanel.querySelector('.rc-delete').innerHTML = icons.trash
+
+  const current = () => drafts.get(context()) || []
+  const asData = entry => ({
+    id: entry.id, text: entry.quote, comment: entry.comment,
+    source: { ...entry.source },
+  })
+  const fromData = (data, key, sentMessageId) => ({
+    id: data.id, quote: data.text, comment: data.comment || '', source: { ...data.source },
+    key, range: null, sentMessageId,
+  })
+  const markers = () => {
+    const merged = new Map([...sent.values()].filter(e => e.key === context()).map(e => [e.id, e]))
+    current().forEach(e => merged.set(e.id, e))
+    return [...merged.values()]
+  }
+  function textNodes(bubble) {
+    const nodes = [], walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT)
+    while (walker.nextNode()) {
+      const node = walker.currentNode
+      if (!node.parentElement.closest('.cite-box, .ref-quote-preview, .retry-answer, .rc-question-annotations')) nodes.push(node)
+    }
+    return nodes
+  }
+  function captureSource(bubble, range) {
+    const messageId = Number(bubble.closest('.msg-assistant').dataset.messageId)
+    if (!messageId) return null
+    const nodes = textNodes(bubble)
+    let text = '', start = null, end = null
+    for (const node of nodes) {
+      const offset = text.length
+      text += node.textContent
+      if (!range.intersectsNode(node)) continue
+      const a = node === range.startContainer ? range.startOffset : 0
+      const b = node === range.endContainer ? range.endOffset : node.length
+      if (b <= a) continue
+      if (start === null) start = offset + a
+      end = offset + b
+    }
+    if (start === null || end === null) return null
+    while (start < end && /\s/.test(text[start])) start++
+    while (end > start && /\s/.test(text[end - 1])) end--
+    if (start === end) return null
+    return { messageId, startOffset: start, endOffset: end, text, format: 'rendered-text-v1' }
+  }
+  function resolveRange(entry) {
+    const message = replies.get(Number(entry.source?.messageId))
+    const bubble = message?.isConnected && message.querySelector('.bubble')
+    if (!bubble) { entry.range = null; return }
+    const nodes = textNodes(bubble), text = nodes.map(n => n.textContent).join('')
+    const { startOffset, endOffset } = entry.source
+    // 原回复有变化时不按相似文字猜位置；同一句话可能出现多次。
+    if (text !== entry.source.text || text.slice(startOffset, endOffset) !== entry.quote) { entry.range = null; return }
+    const range = document.createRange()
+    let offset = 0, started = false
+    for (const node of nodes) {
+      const end = offset + node.length
+      if (!started && startOffset < end) { range.setStart(node, startOffset - offset); started = true }
+      if (started && endOffset <= end) { range.setEnd(node, endOffset - offset); entry.range = range; return }
+      offset = end
+    }
+    entry.range = null
+  }
+  function rebind() { markers().forEach(resolveRange) }
+  function persistDrafts() {
+    writeQueue = writeQueue.then(() => ready).then(() => storage?.set({ [storageKey]: Object.fromEntries([...drafts].map(([key, entries]) => [key, entries.map(asData)])) })).catch(e => console.warn('[CoRead] 注释草稿保存失败', e))
+    return writeQueue
+  }
+  const ready = Promise.resolve(storage?.get(storageKey)).then(data => {
+    for (const [key, entries] of Object.entries(data?.[storageKey] || {})) {
+      if (!drafts.has(key) && Array.isArray(entries)) drafts.set(key, entries.filter(e => e?.source && typeof e.text === 'string').map(e => fromData(e, key)))
+    }
+    rebind(); paint()
+  }).catch(e => console.warn('[CoRead] 注释草稿读取失败', e))
+
+  function closeEditor() {
+    editorPanel.hidden = true; editing = null
+    if (globalThis.CSS?.highlights) CSS.highlights.delete('reply-comment-focus')
+    badges.querySelectorAll('.is-active').forEach(b => b.classList.remove('is-active'))
+  }
+  function place(popup, rect) {
+    popup.hidden = false
+    popup.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - popup.offsetWidth - 8)) + 'px'
+    const above = rect.top - popup.offsetHeight - 10
+    popup.style.top = Math.max(8, Math.min(above >= 8 ? above : rect.bottom + 10, window.innerHeight - popup.offsetHeight - 8)) + 'px'
+  }
+  function openEditor(entry, anchor) {
+    const rect = anchor.getBoundingClientRect()
+    close(); closeEditor(); list.hidden = true
+    if (entry.range && globalThis.CSS?.highlights && globalThis.Highlight) CSS.highlights.set('reply-comment-focus', new Highlight(entry.range))
+    const index = markers().findIndex(e => e.id === entry.id)
+    if (index >= 0) badges.children[index]?.classList.add('is-active')
+    editing = entry; commentInput.value = entry.comment
+    commentInput.readOnly = !!entry.sentMessageId
+    editorPanel.querySelector('.rc-save').hidden = !!entry.sentMessageId
+    editorPanel.querySelector('.rc-delete').hidden = !!entry.sentMessageId
+    editorPanel.querySelector('.rc-cancel').textContent = entry.sentMessageId ? '关闭' : '取消'
+    place(editorPanel, rect)
+    commentInput.focus()
+  }
+  function removeEntry(entry) {
+    drafts.set(context(), current().filter(e => e !== entry))
+    closeEditor(); persistDrafts(); paint()
+  }
+  editorPanel.addEventListener('submit', event => {
+    event.preventDefault()
+    if (!editing || !current().includes(editing)) return
+    editing.comment = commentInput.value.trim()
+    closeEditor(); persistDrafts(); paint()
+  })
+  editorPanel.querySelector('.rc-cancel').addEventListener('click', closeEditor)
+  editorPanel.querySelector('.rc-delete').addEventListener('click', () => { if (editing) removeEntry(editing) })
+  commentInput.addEventListener('keydown', event => {
+    event.stopPropagation()
+    if (event.key === 'Escape') { event.preventDefault(); closeEditor() }
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault(); editorPanel.requestSubmit()
+    }
+  })
+
+  function close() { panel.hidden = true; selection = null }
+  function endRect(range) {
+    if (!range?.startContainer.isConnected) return null
+    const root = range.commonAncestorContainer
+    const nodes = []
+    if (root.nodeType === Node.TEXT_NODE) nodes.push(root)
+    else {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+      while (walker.nextNode()) if (range.intersectsNode(walker.currentNode)) nodes.push(walker.currentNode)
+    }
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const node = nodes[i]
+      const start = node === range.startContainer ? range.startOffset : 0
+      let end = node === range.endContainer ? range.endOffset : node.length
+      while (end > start && /\s/.test(node.textContent[end - 1])) end--
+      if (end <= start) continue
+      const tail = document.createRange()
+      tail.setStart(node, Math.max(start, end - 1)); tail.setEnd(node, end)
+      const rect = Array.from(tail.getClientRects()).find(r => r.width > 0 && r.height > 0)
+      if (rect) return rect
+    }
+    return null
+  }
+  function positionBadges() {
+    const visibleMarkers = markers()
+    if (!visibleMarkers.length) return
+    const outer = msgs.getBoundingClientRect()
+    const bounds = { left: outer.left, right: outer.left + msgs.clientWidth, top: outer.top, bottom: outer.bottom }
+    Array.from(badges.children).forEach((badge, i) => {
+      const anchor = endRect(visibleMarkers[i].range)
+      badge.hidden = false
+      const placed = anchor && chooseReplyCommentBadge({ anchor, height: badge.offsetHeight, bounds })
+      badge.hidden = !placed
+      if (!placed) return
+      badge.style.left = placed.left + 'px'; badge.style.top = placed.top + 'px'
+    })
+  }
+  function queuePosition() {
+    if (!frame) frame = requestAnimationFrame(() => { frame = 0; positionBadges() })
+  }
+  function paint() {
+    const entries = current()
+    const listWasOpen = !list.hidden
+    if (globalThis.CSS?.highlights) CSS.highlights.delete('reply-comment-focus')
+    tray.replaceChildren(); badges.replaceChildren(); list.replaceChildren(); tray.hidden = !entries.length
+    list.hidden = !entries.length || !listWasOpen
+    wrap.classList.toggle('has-reply-comments', !!entries.length)
+    const summary = document.createElement('button')
+    summary.type = 'button'; summary.className = 'rc-summary'
+    summary.textContent = '▤  ' + entries.length + ' 条注释'
+    summary.setAttribute('aria-expanded', String(!list.hidden))
+    summary.addEventListener('click', () => {
+      closeEditor(); close()
+      if (!list.hidden) { list.hidden = true; summary.setAttribute('aria-expanded', 'false') }
+      else { place(list, summary.getBoundingClientRect()); summary.setAttribute('aria-expanded', 'true') }
+    })
+    const clear = document.createElement('button')
+    clear.type = 'button'; clear.className = 'rc-clear'; clear.textContent = '×'
+    clear.setAttribute('aria-label', '移除全部注释')
+    clear.addEventListener('click', () => { drafts.set(context(), []); closeEditor(); persistDrafts(); paint() })
+    tray.append(summary, clear)
+    entries.forEach((entry, i) => {
+      const row = document.createElement('div'); row.className = 'rc-list-row'
+      const number = document.createElement('span'); number.className = 'rc-list-number'; number.textContent = (i + 1) + '。'
+      const content = document.createElement('div'); content.className = 'rc-list-content'
+      const label = document.createElement('div'); label.className = 'rc-list-label'; label.textContent = '所选文本：'
+      const quote = document.createElement('div'); quote.className = 'rc-list-quote'; quote.textContent = entry.quote
+      content.append(label, quote)
+      if (entry.comment) {
+        const note = document.createElement('div'); note.className = 'rc-list-note'; note.textContent = entry.comment
+        content.appendChild(note)
+      }
+      const edit = document.createElement('button'); edit.type = 'button'; edit.className = 'rc-icon'
+      edit.innerHTML = icons.edit; edit.setAttribute('aria-label', '编辑第 ' + (i + 1) + ' 条注释')
+      edit.addEventListener('click', () => openEditor(entry, edit))
+      const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'rc-icon'
+      remove.innerHTML = icons.trash; remove.setAttribute('aria-label', '删除第 ' + (i + 1) + ' 条注释')
+      remove.addEventListener('click', () => removeEntry(entry))
+      row.append(number, content, edit, remove); list.appendChild(row)
+    })
+    const numberedMarkers = markers()
+    const numbers = replyCommentNumbers(numberedMarkers)
+    numberedMarkers.forEach(entry => {
+      const number = numbers.get(entry.id)
+      const badge = document.createElement('button')
+      badge.type = 'button'; badge.className = 'reply-comment-badge'; badge.textContent = number
+      badge.dataset.annotationId = entry.id
+      badge.setAttribute('aria-label', (entry.sentMessageId ? '查看' : '编辑') + '本条回复的第 ' + number + ' 条评论')
+      badge.addEventListener('click', () => openEditor(entry, badge))
+      badges.appendChild(badge)
+    })
+    if (!list.hidden) place(list, summary.getBoundingClientRect())
+    if (editing) {
+      const entry = markers().find(e => e.id === editing.id)
+      if (entry?.range && globalThis.CSS?.highlights && globalThis.Highlight) CSS.highlights.set('reply-comment-focus', new Highlight(entry.range))
+      Array.from(badges.children).find(b => b.dataset.annotationId === editing.id)?.classList.add('is-active')
+    }
+    queuePosition()
+  }
+  msgs.addEventListener('mouseup', event => {
+    if (event.button !== 0) return
+    const picked = window.getSelection()
+    if (!picked || picked.isCollapsed || !picked.rangeCount) { close(); return }
+    const range = picked.getRangeAt(0).cloneRange()
+    const element = node => node.nodeType === 1 ? node : node.parentElement
+    const bubble = element(range.startContainer)?.closest('.msg-assistant .bubble')
+    if (!bubble || !bubble.contains(range.endContainer) || bubble.closest('[hidden]')) { close(); return }
+    if (element(range.startContainer)?.closest('.ref-quote-preview, .cite-box') || element(range.endContainer)?.closest('.ref-quote-preview, .cite-box')) { close(); return }
+    const quote = range.toString().trim()
+    if (!quote) return
+    closeEditor(); list.hidden = true
+    const source = captureSource(bubble, range)
+    if (!source) {
+      document.getElementById('toast').textContent = '请等这条回复保存完成后再添加注释'
+      const toast = document.getElementById('toast'); toast.classList.add('on')
+      setTimeout(() => toast.classList.remove('on'), 3000)
+      return
+    }
+    active = context(); selection = { id: crypto.randomUUID(), quote: source.text.slice(source.startOffset, source.endOffset), range, comment: '', source, key: context() }; panel.hidden = false
+    const rect = range.getBoundingClientRect()
+    panel.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - panel.offsetWidth - 8)) + 'px'
+    panel.style.top = Math.max(8, Math.min(rect.top - panel.offsetHeight - 8, window.innerHeight - panel.offsetHeight - 8)) + 'px'
+    // 选字不转移焦点，也不立即进入评论编辑。
+  })
+  panel.addEventListener('mousedown', event => event.preventDefault())
+  add.addEventListener('click', () => {
+    if (!selection || active !== context()) { close(); return }
+    const entry = selection
+    const entries = current(); entries.push(entry); drafts.set(context(), entries)
+    close(); persistDrafts(); paint(); window.getSelection()?.removeAllRanges()
+    positionBadges()
+    const badge = Array.from(badges.children).find(b => b.dataset.annotationId === entry.id)
+    openEditor(entry, badge && !badge.hidden ? badge : { getBoundingClientRect: () => entry.range.getBoundingClientRect() })
+  })
+  document.addEventListener('keydown', event => { if (event.key === 'Escape') { close(); closeEditor(); list.hidden = true } })
+  document.addEventListener('mousedown', event => {
+    if (!panel.contains(event.target)) close()
+    if (!editorPanel.contains(event.target) && !event.target.closest('.reply-comment-badge, .rc-icon')) closeEditor()
+    if (!list.contains(event.target) && !tray.contains(event.target)) list.hidden = true
+  })
+  document.addEventListener('scroll', event => { if (event.target === msgs || event.target === document) { close(); closeEditor(); list.hidden = true; queuePosition() } }, true)
+  window.addEventListener('resize', () => { close(); closeEditor(); list.hidden = true; queuePosition() })
+  new MutationObserver(() => {
+    if (active !== context()) { active = context(); close(); closeEditor(); list.hidden = true; rebind(); paint() }
+    else { rebind(); queuePosition() }
+  }).observe(msgs, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] })
+  window.CoreadReplyComments = {
+    ready,
+    configure(getContext, getScope) { context = getContext; if (getScope) scopeFor = getScope; active = context(); rebind(); paint() },
+    bindReply(el, id) {
+      if (!el || !Number(id)) return
+      el.dataset.messageId = String(id); replies.set(Number(id), el)
+      rebind(); queuePosition()
+    },
+    serialize(snapshot) { return snapshot.entries.map(asData) },
+    sourceIds() { return [...new Set(current().map(e => e.source.messageId))] },
+    attachToQuestion(el, annotations) {
+      if (!el || !annotations.length) return
+      const details = document.createElement('details')
+      details.className = 'rc-question-annotations'
+      const summary = document.createElement('summary'); summary.textContent = annotations.length + ' 条注释'
+      details.appendChild(summary)
+      annotations.forEach((data, i) => {
+        const item = document.createElement('div'); item.className = 'rc-sent-annotation'
+        const quote = document.createElement('button'); quote.type = 'button'
+        quote.textContent = (i + 1) + '. ' + (data.text || data.quote)
+        quote.title = '查看原回复中的选中文字'
+        quote.addEventListener('click', () => {
+          const entry = sent.get(data.id) || current().find(e => e.id === data.id)
+          if (!entry) return
+          resolveRange(entry)
+          if (entry.range) entry.range.startContainer.parentElement.scrollIntoView({ block: 'center' })
+          const badge = Array.from(badges.children).find(b => b.dataset.annotationId === data.id)
+          openEditor(entry, badge || quote)
+        })
+        const note = document.createElement('div'); note.textContent = data.comment || '未填写评论'
+        item.append(quote, note); details.appendChild(item)
+      })
+      ;(el.querySelector('.bubble') || el).appendChild(details)
+    },
+    importHistory(items) {
+      for (const message of items) {
+        if (message.role !== 'user' || !message.replyAnnotations?.length) continue
+        const key = scopeFor(message.bookKey || message.bookId || '_common')
+        const entries = message.replyAnnotations.filter(data => !cancelled.has(data.id)).map(data => fromData(data, key, message.id || 'sent'))
+        entries.forEach(entry => sent.set(entry.id, entry))
+        const pendingDrafts = drafts.get(key) || []
+        if (pendingDrafts.some(e => entries.some(s => s.id === e.id))) {
+          drafts.set(key, pendingDrafts.filter(e => !entries.some(s => s.id === e.id)))
+          persistDrafts()
+        }
+        if (message.pending) {
+          const plain = message.content || ''
+          const snap = { key, entries }
+          const turnKey = key + '\0' + plain
+          if (!turns.has(turnKey)) turns.set(turnKey, { snapshot: snap, plainContent: plain })
+        }
+      }
+      rebind(); paint()
+    },
+    snapshot() { return { key: context(), entries: [...current()] } },
+    prepareStop(content, stopText) {
+      const key = context() + '\0'
+      const turn = turns.get(key + content)
+      if (turn) { turn.plainContent = stopText; turns.set(key + stopText, turn) }
+    },
+    stageTurn(snapshot, plainContent, content) {
+      if (!snapshot.entries.length) return
+      snapshot.entries.forEach(e => cancelled.delete(e.id))
+      turns.set(snapshot.key + '\0' + content, { snapshot, plainContent })
+      if (turns.size > 20) turns.delete(turns.keys().next().value)
+    },
+    restoreStopped(content) {
+      const turn = turns.get(context() + '\0' + content)
+      if (!turn) return null
+      const { snapshot, plainContent } = turn
+      // 停止先于发送回执时，迟到的 commit 不能删除刚恢复的卡片。
+      snapshot.stopped = true
+      snapshot.entries.forEach(e => { cancelled.add(e.id); sent.delete(e.id); delete e.sentMessageId })
+      const entries = drafts.get(snapshot.key) || []
+      drafts.set(snapshot.key, [...snapshot.entries, ...entries.filter(e => !snapshot.entries.some(s => s.id === e.id))])
+      persistDrafts(); rebind(); paint()
+      return plainContent
+    },
+    commit(snapshot) {
+      if (snapshot.stopped) return
+      closeEditor(); list.hidden = true
+      snapshot.entries.forEach(e => { if (!sent.has(e.id)) sent.set(e.id, { ...e, sentMessageId: 'sent' }) })
+      drafts.set(snapshot.key, (drafts.get(snapshot.key) || []).filter(e => !snapshot.entries.some(s => s.id === e.id)))
+      persistDrafts(); rebind(); paint()
+    },
+  }
+})()

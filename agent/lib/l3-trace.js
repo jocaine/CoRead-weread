@@ -47,7 +47,13 @@ export function traceHeader(meta = {}) {
     `- 路径：${str(meta.path) || '—'}（装配模式 \`${str(meta.mode) || '—'}\`）`,
     `- 本轮命中：${points.length} 个（编号即下文的根）`,
   ]
-  for (const p of points) lines.push(`  - ${p.kid} 「${str(p.point)}」`)
+  for (const p of points) {
+    lines.push(`  - ${p.kid} 「${str(p.point)}」`)
+    if (p.matchedText && Number.isFinite(p.score)) {
+      lines.push(`    - 命中说法：${str(p.matchedText)}`, `    - 相似分数：${p.score}（不是概率）`)
+    }
+  }
+  if (meta.retrievalQuery) lines.push('', '**改写后的查询**', '', fence(meta.retrievalQuery))
   if (meta.question) lines.push('', '**本轮提问**（用户原话）', '', fence(clip(meta.question, 1200)))
   lines.push('', '> 这份文件是程序写的调试记录：每一步的输入/输出都照实抄，没有整理过。', '')
   return lines.join('\n') + '\n'
@@ -165,9 +171,10 @@ export function renderTraceEvent(evt) {
         '',
       ]
       if (tasks.length) {
-        lines.push('| 候选 | 派给它的题 |', '|---|---|')
+        lines.push('| 候选 | 派给它的题 / 不使用理由 |', '|---|---|')
         for (const t of tasks) {
-          lines.push(`| ${t.kid} | ${t.task ? clip(t.task, 300).replace(/\|/g, '\\|') : '— 用不上（这一轮不参与）'} |`)
+          const detail = t.task ? clip(t.task, 300) + (t.purpose ? '；用途：' + clip(t.purpose, 120) : '') : `— 用不上${t.reason ? '：' + clip(t.reason, 120) : '（这一轮不参与）'}`
+          lines.push(`| ${t.kid} | ${detail.replace(/\|/g, '\\|')} |`)
         }
       } else {
         lines.push('（这次派题没有给出任何一行——空了）')

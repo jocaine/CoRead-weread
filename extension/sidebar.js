@@ -430,6 +430,7 @@ try { document.getElementById('rc-del-btn').innerHTML = ICON_TRASH } catch {}
 // 为什么不在发送那一刻才探：那样用户打完字、按了发送才知道，字还可能被清掉。
 //   常驻轮询让用户在**打字之前**就看见。
 // 绿灯要同时满足两条：问得出去（轮询通过）+ 答得回来（SSE 连着）。
+let _replyAnnotationsSupported = false
 let _backendAlive = false   // 轮询结果：接收端答不答得上来（决定能不能发送）
 let _sseOpen = false        // SSE 连接：回复能不能实时推过来（决定灯够不够绿）
 let _pingTimer = null
@@ -474,6 +475,9 @@ async function pingOnce() {
   const timer = setTimeout(() => ctl.abort(), 2000)   // 卡住的请求也要有个头，否则轮询会堆积
   try {
     const r = await fetch(RECEIVER + '/ping', { signal: ctl.signal, cache: 'no-store' })
+    let info
+    try { info = await r.json() } catch {}
+    _replyAnnotationsSupported = r.ok && info?.replyAnnotationsVersion === 1
     setBackendAlive(r.ok)
   } catch {
     setBackendAlive(false)
@@ -2877,6 +2881,13 @@ function hideThinking() {
 
 // 去重：跟踪已显示的 assistant 消息（前 200 字指纹）
 const _seenFingerprints = new Set()
+const _seenReplyIds = new Set()
+function rememberReplyIdentity(el, messageId) {
+  if (!el || !Number(messageId)) return
+  _seenReplyIds.add(Number(messageId))
+  el.dataset.messageId = String(messageId)
+  window.CoreadReplyComments?.bindReply?.(el, messageId)
+}
 
 // 系统提示气泡（2026-09）：/收口 等系统反馈——区别于普通消息的小号灰字样式。
 // 2026-11：可传 bookId 显式归属（自由模式的多对话提示要挂在当前那场对话下，
@@ -3158,11 +3169,11 @@ function syncIntro() {
  * @returns {HTMLElement|null} 新建的气泡（被去重/就地升级吸收时返回 null）——
  *   调用方（submit）要靠它记住"本轮提问的气泡"，停止时才能精确删掉那一颗。
  */
-function addBubble(role, content, extra, note, bookId, sources) {
+function addBubble(role, content, extra, note, bookId, sources, messageId) {
   // assistant 消息去重
   if (role === 'assistant') {
     const fp = (content || '').slice(0, 200)
-    if (_seenFingerprints.has(fp)) return null
+    if (messageId ? _seenReplyIds.has(Number(messageId)) : _seenFingerprints.has(fp)) return null
     _seenFingerprints.add(fp)
     if (_seenFingerprints.size > 200) _seenFingerprints.clear()  // 防止无限增长
   }
@@ -3194,14 +3205,14 @@ function addBubble(role, content, extra, note, bookId, sources) {
         // 流式已显示但最终记录走了兜底路径（-1 标记丢失等）：就地升级/补齐，
         // 避免在已显示的气泡旁再渲染一个重复气泡
         const entry = _pendingRefs.shift()
-        if (entry && entry.ref) upgradeStreamToRefReply(_streamEl, entry.ref, content, sources)
-        else patchStreamedComplete(_streamEl, content, sources)
+        if (entry && entry.ref) upgradeStreamToRefReply(_streamEl, entry.ref, content, sources, messageId)
+        else patchStreamedComplete(_streamEl, content, sources, messageId)
         _streamEl = null
         finishWaiting()   // 答案补齐进已显示的气泡 = 这一轮结束，按钮回「发送」
         return null
       }
       // 非流式的完整渲染（历史回放 / 兜底）：直接渲染
-      _renderRefReply(content, sources, bookId)
+      _renderRefReply(content, sources, bookId, messageId)
       return null
     }
     hideThinking()
@@ -3212,6 +3223,7 @@ function addBubble(role, content, extra, note, bookId, sources) {
     el.innerHTML = mdBubble(content, sources)
   }
 
+  if (role === 'assistant') rememberReplyIdentity(el, messageId)
   msgs.appendChild(el)
   msgsRecord('bubble:' + role, el)
   dropIntroIfReal(el)   // 会话开张了：这场对话的开场卡（若有）到此为止
@@ -3229,6 +3241,7 @@ function addBubble(role, content, extra, note, bookId, sources) {
 const _seenMsgs = new Set()
 
 function _msgKey(d) {
+  if (d.role === 'assistant' && d.id) return 'assistant|id:' + d.id
   // 标注事件无 timestamp，content 是《书名》章节——同章节两条标注 content 相同，
   // 若沿用统一 key 会被去重误杀第 2 条起。改用原文+批注区分（AI-006）。
   if (d.role === 'annotation') {
@@ -3288,7 +3301,8 @@ let _recoverAnswerSeen = false  // 本会话是否已有回复开始渲染（此
 
 // 历史条目 key：与 /history 条目（role/_ts）及 SSE 最终记录（timestamp）对齐，
 // 让「历史增量渲染」与「实时流收尾渲染」对同一条记录互斥。
-function msgHistKey(role, ts, content) {
+function msgHistKey(role, ts, content, messageId) {
+  if (role === 'assistant' && messageId) return role + '|id:' + messageId
   return `${role}|${ts || 0}|${String(content || '').slice(0, 40)}`
 }
 
@@ -3377,7 +3391,7 @@ function bindRefReplyClicks(el, ref) {
 
 // 渲染一条队列条目对应的完整气泡（非流式路径 / 流式气泡缺失时的兜底）。
 // 队列条目统一为 { ref: 引用信息|null }；ref 非空渲染引用条气泡，null（自由提问）渲染普通气泡。
-function _renderEntry(entry, content, sources, bookId) {
+function _renderEntry(entry, content, sources, bookId, messageId) {
   if (!entry) return
   hideThinking()
   const msgs = document.getElementById('msgs')
@@ -3393,32 +3407,35 @@ function _renderEntry(entry, content, sources, bookId) {
     el.className = 'msg-assistant'
     el.innerHTML = mdBubble(content, sources)
   }
+  rememberReplyIdentity(el, messageId)
   msgs.appendChild(el)
   msgsRecord('entry:' + (ref ? 'quoted' : 'plain'), el)
   applyBookFilter()
   maybeAutoScroll(msgs)
 }
 
-function _renderRefReply(content, sources, bookId) {
-  _renderEntry(_pendingRefs.shift(), content, sources, bookId)  // AI-006：按提交顺序 shift，避免串槽
+function _renderRefReply(content, sources, bookId, messageId) {
+  _renderEntry(_pendingRefs.shift(), content, sources, bookId, messageId)  // AI-006：按提交顺序 shift，避免串槽
 }
 
 // 流式路径收尾：引用回复把流式普通气泡就地升级成带引用条的气泡（引用条此时才显示）
-function upgradeStreamToRefReply(el, ref, content, sources) {
+function upgradeStreamToRefReply(el, ref, content, sources, messageId) {
   if (!el) return
   hideThinking()
   el.classList.add('ref-reply')
   el.innerHTML = refReplyHTML(ref, content, sources)
   bindRefReplyClicks(el, ref)
+  rememberReplyIdentity(el, messageId)
 }
 
 // 流式路径收尾：普通回复用最终完整记录补齐气泡（修复流式节流可能丢尾）
-function patchStreamedComplete(el, content, sources) {
+function patchStreamedComplete(el, content, sources, messageId) {
   if (!el) return
   const b = el.querySelector('.bubble')
   if (!b) return
   b.classList.add('md')  // 上游若建的是纯文本气泡，这里一并升级成 markdown 排版
   b.innerHTML = mdToHtml(content, sources)
+  rememberReplyIdentity(el, messageId)
 }
 
 // ── SSE ──────────────────────────────────────────────────────────────────────
@@ -3525,6 +3542,18 @@ function connect() {
         return
       }
 
+      if (d.role === 'assistant' && d.failed && d.retryReplyId) {
+        const key = msgHistKey('assistant', d.timestamp, d.content, d.id)
+        if (_histKeys.has(key)) return
+        _histKeys.add(key)
+        if (_streamEl) { _streamEl.remove(); _streamEl = null }
+        _streamDone = false
+        _pendingRefs.shift()
+        renderCompleteAssistant(d.content, d.bookKey, null, d.sources, d.retryReplyId, d.id)
+        finishWaiting()
+        return
+      }
+
       // 流结束后的最终完整记录：引用回复把流式气泡就地升级出引用条；
       // 普通回复用完整内容补齐（修复流式节流可能丢尾）。
       if (_streamDone && d.role === 'assistant') {
@@ -3533,25 +3562,26 @@ function connect() {
         // 指纹去重检查必须在 rememberAssistant 登记之前：若这条回复已由
         // 「未回复提问恢复轮询」的历史增量渲染过（完整气泡已在屏），这里只丢弃
         // 流式占位气泡即可——不得再 shift 队列（配对条目已被增量渲染消费）
-        const dupAlreadyRendered = _seenFingerprints.has(String(d.content || '').slice(0, 200))
+        const dupAlreadyRendered = d.id ? _seenReplyIds.has(Number(d.id)) : _seenFingerprints.has(String(d.content || '').slice(0, 200))
         // 登记历史/指纹：恢复轮询的增量历史重拉不会把这条回复再渲染一遍
-        _histKeys.add(msgHistKey('assistant', d.timestamp, d.content))
+        _histKeys.add(msgHistKey('assistant', d.timestamp, d.content, d.id))
         rememberAssistant(d.content)
         if (dupAlreadyRendered) {
           if (_streamEl) { _streamEl.remove(); _streamEl = null }
           finishWaiting()   // 答案已由恢复轮询渲染过：这一轮同样结束了
           return
         }
-        const entry = _pendingRefs.shift()  // 队列非空才渲染引用气泡，内部按序 shift
+        const queuedEntry = _pendingRefs.shift()
+        const entry = d.replyRef ? { ref: d.replyRef } : queuedEntry
         if (entry && entry.ref) {
-          if (_streamEl) upgradeStreamToRefReply(_streamEl, entry.ref, d.content, d.sources)
-          else _renderEntry(entry, d.content, d.sources, d.bookKey)  // 空回复等无流式气泡时兜底
+          if (_streamEl) upgradeStreamToRefReply(_streamEl, entry.ref, d.content, d.sources, d.id)
+          else _renderEntry(entry, d.content, d.sources, d.bookKey, d.id)  // 空回复等无流式气泡时兜底
         } else if (_streamEl) {
-          patchStreamedComplete(_streamEl, d.content, d.sources)
+          patchStreamedComplete(_streamEl, d.content, d.sources, d.id)
         } else {
           // 流式分片全部错过（面板关闭期间落库 / loadHistory↔SSE 间隙）、只收到
           // -1 + 最终记录：没有气泡可补齐，直接按完整回复渲染，避免本次打开漏答案
-          addBubble('assistant', d.content, null, null, d.bookKey, d.sources)
+          addBubble('assistant', d.content, null, null, d.bookKey, d.sources, d.id)
         }
         _streamEl = null
         finishWaiting()   // 最终完整记录到齐 = 这一轮结束，按钮回「发送」
@@ -3616,7 +3646,7 @@ function connect() {
         // 不传 bookId 的气泡在读书模式下会被整条藏起来（`l3 both` 的第二份答案正是走这条路，
         // 2026-10-26 实测：库里写进去了、屏上没有）。
         // sources：终稿正文里 [编号] 点开要看的那几条（2026-10-27，跟着消息从 receiver 来）
-        addBubble('assistant', d.content, null, null, d.bookKey, d.sources)
+        addBubble('assistant', d.content, null, null, d.bookKey, d.sources, d.id)
         finishWaiting()   // 没有流式气泡可补、答案直接落库到了 = 这一轮结束
       } else if (d.role === 'user-popup') {
         // 来自共读弹窗的用户消息（AI-001：引用回复绑定该书）
@@ -3856,7 +3886,9 @@ function finishStoppedTurn({ content, bookKey, timestamp, force = false } = {}) 
   try {
     const inp = document.getElementById('input')
     if (inp) {
-      if (content) inp.value = content
+      const restoredText = window.CoreadReplyComments?.restoreStopped(content)
+      if (restoredText != null) inp.value = restoredText
+      else if (content) inp.value = content
       _inputPrevValue = inp.value
       inp.style.height = 'auto'
       inp.style.height = Math.min(inp.scrollHeight, 120) + 'px'
@@ -3876,15 +3908,18 @@ function finishStoppedTurn({ content, bookKey, timestamp, force = false } = {}) 
 
 // ── 发送 ─────────────────────────────────────────────────────────────────────
 async function submit() {
+  if (window.CoreadReplyComments?.ready) await window.CoreadReplyComments.ready
   const input = document.getElementById('input')
   const typed = stripInvisibleBidi(input.value).trim()  // 双向控制字符不进正文（见 esc 注释）
   // 框里挂着命令块时，把它拼在正文前面（形如「/相处 以后别老用比喻」）；
   // 用户自己手打了斜杠命令（正文以 / 开头）就忽略块——以他手打的为准
   const useCmd = _pendingCmd && !typed.startsWith('/')
-  const content = useCmd ? (_pendingCmd + (typed ? ' ' + typed : '')) : typed
+  const plainContent = useCmd ? (_pendingCmd + (typed ? ' ' + typed : '')) : typed
+  const replyComments = window.CoreadReplyComments?.snapshot()
+  const content = plainContent
   const attach = _pendingAttachment
   // 允许只有附件、没有正文；也允许只有命令块（「/相处」单独回车 = 只列清单）
-  if (!content && !attach) return
+  if (!content && !attach && !replyComments?.entries.length) return
   // /归档（2026-11）：自由模式下的斜杠命令，直接弹出归档确认窗（要勾选产物去向，
   // 不能像普通消息那样直接发出）。不发消息、不入队，输入框照常保留原文本。
   if (_freeMode && content === '/归档') {
@@ -3898,6 +3933,13 @@ async function submit() {
     showSendFailedNotice('CoRead 本机服务未运行，消息未发送。\n双击 Start-CoRead.vbs 启动后重试。')
     pingOnce()   // 立刻复探一次，把灯刷成真实状态
     return
+  }
+  if (replyComments?.entries.length && !_replyAnnotationsSupported) {
+    await pingOnce()
+    if (!_replyAnnotationsSupported) {
+      showSendFailedNotice('请先从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用回复注释。正文和注释已保留。')
+      return
+    }
   }
   input.value = ''
   _inputPrevValue = ''
@@ -3930,13 +3972,16 @@ async function submit() {
     : content
   const bubbleText = quoteHead + attachText
   const userEl = addBubble('user', bubbleText, null, null, msgBook)
+  window.CoreadReplyComments?.attachToQuestion?.(userEl, replyComments?.entries || [])
   showThinking(msgBook)
   // 发送成功即进入"等回答"态：按钮变「停止」，并记住这颗提问气泡（停止时连它一起删）
+  if (replyComments) window.CoreadReplyComments.stageTurn(replyComments, plainContent, content)
   startWaiting(userEl, msgBook, content)
 
   // 附件块：作为本次讨论上下文喂给 AI；用后即弃，不落盘、不生成文档书、不建已上传列表
   const attachBlock = attach ? ('[附件]《' + attach.fileName + '》\n' + attach.text) : ''
   const body = {}
+  if (replyComments?.entries.length) body.replyAnnotations = window.CoreadReplyComments.serialize(replyComments)
 
   // 自由模式强制走自由消息路径（测试对话不绑定引用；进入自由模式时已清空选中引用，
   // 这里双保险：即使 selectedAnn 残留也不让消息带 [引用] 前缀/划线上下文）。
@@ -3991,6 +4036,7 @@ async function submit() {
       throw new Error(error?.error || `请求失败（HTTP ${resp.status}）`)
     }
     // 用接收端落库的时间戳给气泡去重，并让停止请求能指向这一轮。
+    if (replyComments) window.CoreadReplyComments.commit(replyComments)
     const receipt = await resp.json().catch(() => null)
     if (receipt?.timestamp) {
       _histKeys.add(msgHistKey('user', receipt.timestamp, body.content))
@@ -4005,7 +4051,7 @@ async function submit() {
     // 原文放回输入框：用户启动 CoRead 后可以直接重发，不用重打一遍。
     try {
       const inp = document.getElementById('input')
-      if (inp && !inp.value) { inp.value = content; inp.style.height = 'auto' }
+      if (inp && !inp.value) { inp.value = plainContent; inp.style.height = 'auto' }
     } catch {}
     const reason = e instanceof TypeError ? 'CoRead 本机服务未响应。' : e.message
     showSendFailedNotice(`${reason}\n原文已保留在输入框，可再次发送。`)
@@ -4570,12 +4616,17 @@ async function jumpToAnnotation(ann) {
     if (base.indexOf('rd_') === 0 && !fromWebPage) {
       try {
         const r = await chrome.runtime.sendMessage({
-          action: 'readerCommand', type: 'locate', text: String(ann.selectedText || ''),
+          action: 'readerCommand', type: 'locate', bookId: base, text: String(ann.selectedText || ''),
         }).catch(() => null)
         postSidebarDebug({
           stage: 'jump-rd', located: !!(r && r.ok && r.found), text: String(ann.selectedText || '').slice(0, 20),
         })
         if (r && r.ok && r.found) return
+        if (r && r.reason === 'cancelled') return
+        if (r && r.ok && !['no-book', 'wrong-book'].includes(r.reason)) {
+          showToast(r.reason === 'ambiguous' ? '原文在书中出现多次，无法确定这条旧引用的位置' : '未找到引用原文，已保留当前阅读位置', true)
+          return
+        }
       } catch (e) {}
       // 同页定位没成（阅读器没开、或者这段不在这一本里）：退回按章打开
       try {
@@ -5095,13 +5146,45 @@ function stopRecoverPoll() {
 // 若走 addBubble / _renderRefReply 会把历史里较早的回复错补到当前流式气泡上、
 // 或把实时队列里新提问的配对条目错误消费掉。引用条配对只接受本趟历史遍历内部
 // 的局部条目（histRef），绝不从全局队列取。指纹与实时流收尾渲染互斥。
-function renderCompleteAssistant(content, bookId, histRef, sources) {
+// 失败回复的快捷重试：服务端重新处理原问题，不依赖当前输入框和引用选择。
+function addRetryButton(el, replyId) {
+  if (!el || !replyId) return
+  const button = document.createElement('button')
+  button.className = 'retry-answer'
+  button.textContent = '重试'
+  button.addEventListener('click', async () => {
+    if (isAnswerInFlight()) { button.title = '请等待当前回答结束后重试'; return }
+    button.disabled = true
+    button.textContent = '正在重试…'
+    try {
+      const response = await fetch(RECEIVER + '/chat-retry', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ replyId }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || '重试未提交，请稍后再试')
+      _pendingRefs.push({ ref: result.ref || parseRefFromContent(result.content) || null })
+      globalThis.CoreadReplyComments?.importHistory?.([{ ...result, role: 'user', pending: true }])
+      startWaiting(null, result.bookKey, result.content)
+      _awaitTs = result.timestamp
+      _recoverAnswerSeen = false
+      showThinking(result.bookKey)
+      button.textContent = '已提交重试'
+    } catch (e) {
+      button.disabled = false
+      button.textContent = '重试'
+      button.title = e.message
+    }
+  })
+  ;(el.querySelector('.bubble') || el).appendChild(button)
+}
+
+function renderCompleteAssistant(content, bookId, histRef, sources, retryReplyId, messageId) {
   const fp = String(content || '').slice(0, 200)
-  if (_seenFingerprints.has(fp)) return  // 已被实时流/历史渲染过
+  if (messageId ? _seenReplyIds.has(Number(messageId)) : (!retryReplyId && _seenFingerprints.has(fp))) return  // 失败按消息身份去重，不能吞掉其他轮的同文错误
   _seenFingerprints.add(fp)
   if (_seenFingerprints.size > 200) _seenFingerprints.clear()
-  if (histRef) {
-    _renderEntry({ ref: histRef }, content, sources)  // 本趟局部配对：历史里的引用回复带引用条
+  if (histRef && !retryReplyId) {
+    _renderEntry({ ref: histRef }, content, sources, bookId, messageId)  // 本趟局部配对：历史里的引用回复带引用条
     return
   }
   hideThinking()
@@ -5110,7 +5193,9 @@ function renderCompleteAssistant(content, bookId, histRef, sources) {
   el.className = 'msg-assistant'
   if (bookId) el.dataset.book = baseBookId(bookId)
   el.innerHTML = mdBubble(content, sources)
+  rememberReplyIdentity(el, messageId)
   msgs.appendChild(el)
+  addRetryButton(el, retryReplyId)
   msgsRecord('assistant:complete', el, { via: histRef ? 'hist' : 'direct' })
   dropIntroIfReal(el)   // 历史/轮询补渲染出第一条回复 → 开场卡该摘了（限当前上下文）
   applyBookFilter()
@@ -5134,10 +5219,14 @@ async function loadHistory(opts) {
   let loadFailed = false  // /history 抓取失败（接收端暂不可用）：轮询不能停，等恢复
   try {
     // 单本补拉只取这一本（receiver 侧不截全局窗口，见 receiver/index.js 的 /history）
-    const url = scopedBook
+    if (window.CoreadReplyComments?.ready) await window.CoreadReplyComments.ready
+    let url = scopedBook
       ? `${RECEIVER}/history?book=${encodeURIComponent(scopedBook)}`
       : `${RECEIVER}/history`
+    const replySources = window.CoreadReplyComments?.sourceIds?.() || []
+    if (replySources.length) url += (url.includes('?') ? '&' : '?') + 'replySources=' + replySources.join(',')
     const items = await fetch(url).then(r => r.json())
+    window.CoreadReplyComments?.importHistory?.(items)
     // 引用列表已由 loadState() 从本地恢复；这里把历史里尚未加入的标注补进来
     // （例如侧栏关闭期间新增的标注）。addRecentAnn 内部按 bookId+selectedText 去重，
     // 已存在的引用不会重排/重新编号，select:false 也不会覆盖恢复的选中状态。
@@ -5177,6 +5266,7 @@ async function loadHistory(opts) {
           // 文本走 quotedQuestionText：弹窗来的提问引用在 selectedText 字段里，
           // 不拼回来气泡就只剩提问、横幅不见了（2026-11）
           userEl = addBubble('user', quotedQuestionText(d), null, null, d.bookId || histBook)
+          window.CoreadReplyComments?.attachToQuestion?.(userEl, d.replyAnnotations || [])
         }
         // 在途提问（receiver 标了 pending = 回复还没落库，agent 还在回答）。
         // 2026-11 用户报的 bug：这种提问原先被 receiver 整个滤掉，于是"思考中关掉面板、
@@ -5202,8 +5292,9 @@ async function loadHistory(opts) {
         }
       }
       else if (d.role === 'assistant') {
-        pendingUser = null  // 此前的提问已有回复落库
-        const key = msgHistKey('assistant', d._ts, d.content)
+        // 重试沿用原提问：旧失败回复不代表这次已经答完。
+        if (!(d.failed && pendingUser?.inFlight)) pendingUser = null
+        const key = msgHistKey('assistant', d._ts, d.content, d.id)
         if (_histKeys.has(key)) continue
         _histKeys.add(key)
         // 归属（2026-10-02）：优先用回复自带的 bookKey（receiver 按库里 conv 打标）——
@@ -5213,7 +5304,7 @@ async function loadHistory(opts) {
         const replyBook = (d.bookKey && d.bookKey !== '_common') ? baseBookId(d.bookKey) : histBook
         // 走 renderCompleteAssistant：历史渲染不碰实时流气泡与实时队列（见上），
         // 引用条配对只用本趟局部 histPendingRef；指纹与实时流收尾渲染互斥
-        renderCompleteAssistant(d.content, replyBook, histPendingRef, d.sources)
+        renderCompleteAssistant(d.content, replyBook, d.replyRef || histPendingRef, d.sources, d.retryReplyId, d.id)
         histPendingRef = null
       }
     }
@@ -5296,6 +5387,7 @@ async function loadHistory(opts) {
         showThinking(pendingUser.bookId)
         // 提问正文（剥掉 [引用] 头与 > 原文行）做停止收尾的"原文回填"，
         // 否则库里那串前缀会被灌进输入框
+        window.CoreadReplyComments?.prepareStop?.(pendingUser.content, questionTextFrom(pendingUser.content))
         startWaiting(pendingUser.el || _awaitUserEl, pendingUser.bookId, questionTextFrom(pendingUser.content))
         // startWaiting 会把 _awaitTs 清 0（实时那条要等 POST /chat 的响应才填），
         // 但恢复的这条**现在就知道** ts：它是"哪一轮"的身份证，停止请求与
@@ -6897,7 +6989,7 @@ async function refreshEmbeddingStatus() {
     document.getElementById('api-embedding-model').textContent = info.model
     document.getElementById('api-embedding-size-row').hidden = info.modelBytes == null
     document.getElementById('api-embedding-size').textContent = info.modelBytes == null ? '' : `约 ${Math.round(info.modelBytes / 1e6)} MB`
-    document.getElementById('api-embedding-rule').textContent = `相似度达 ${info.threshold} 才入选，最多 ${info.maxCandidates} 个节点`
+    document.getElementById('api-embedding-rule').textContent = `按相似度取前 ${info.maxCandidates} 个节点，不设分数门槛；再由大模型判断相关性`
     details.hidden = false
   } catch {
     status.dataset.state = 'unavailable'
@@ -7763,3 +7855,6 @@ document.getElementById('tr-clear-btn')?.addEventListener('click', async functio
   }
   trSetErr(trErrorText(resp, '清除失败'))
 })
+
+// 回复评论按当前书或自由对话隔离；选字不改变书中原有划线。
+window.CoreadReplyComments?.configure(() => _freeMode ? _freeKey : ('book:' + (effectiveBookBase() || '')), conv => isFreeConvKey(conv) ? conv : ('book:' + baseBookId(conv === '_common' ? '' : conv)))

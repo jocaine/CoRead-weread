@@ -163,7 +163,7 @@ function loadSidebar({ books = [], failFirst = 0 } = {}) {
 };`
   vm.createContext(ctx)
   vm.runInContext(fs.readFileSync(JS, 'utf8') + expose, ctx, { filename: 'sidebar.js' })
-  return { X: ctx.__X, getById, calls: () => bookCalls }
+  return { X: ctx.__X, getById, calls: () => bookCalls, setFailures: (count) => { failures = count } }
 }
 
 const flush = async (n = 8) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)) }
@@ -212,7 +212,7 @@ test('搜索框只在书多时出现（书少时白占一行）', async () => {
 })
 
 test('本机服务没起来：说明 + 「重试」，重试后书单能起来', async () => {
-  const { X, getById } = loadSidebar({ books: BOOKS, failFirst: 1 })
+  const { X, getById, setFailures } = loadSidebar({ books: BOOKS, failFirst: Infinity })
   X.renderNoBookView()
   await flush()
   const msg = getById('nb-empty')
@@ -222,6 +222,7 @@ test('本机服务没起来：说明 + 「重试」，重试后书单能起来',
   assert.match(msg.innerHTML, /重试/, '给一个重试按钮')
   assert.equal(getById('nb-list').hidden, true, '书单让位给说明')
 
+  setFailures(0)  // 本机服务恢复，之后的请求才允许成功。
   await X.refreshNoBookBooks()   // 等于用户点了「重试」（按钮的点击处理就是它）
   await flush()
   assert.equal(getById('nb-list').children.length, 2, '重试后书单起来了')

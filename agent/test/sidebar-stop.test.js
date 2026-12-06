@@ -52,7 +52,7 @@ function makeEl(id = '') {
   return el
 }
 
-function loadSidebar({ graphViewStub = null, stackHits = [], stackUsed = null } = {}) {
+function loadSidebar({ graphViewStub = null, stackHits = [], stackUsed = null, replyComments = null, annotationVersion = 1 } = {}) {
   const html = fs.readFileSync(HTML, 'utf8')
   const ids = new Set([...html.matchAll(/id="([A-Za-z0-9_-]+)"/g)].map((m) => m[1]))
   const cache = new Map()
@@ -78,7 +78,7 @@ function loadSidebar({ graphViewStub = null, stackHits = [], stackUsed = null } 
     const u = String(url); const body = opts.body ? JSON.parse(opts.body) : null
     calls.push({ url: u, method: opts.method || 'GET', body })
     const json = (o, ok = true) => ({ ok, status: ok ? 200 : 400, json: async () => o })
-    if (u.endsWith('/ping')) return json({ ok: true })
+    if (u.endsWith('/ping')) return json({ ok: true, replyAnnotationsVersion: annotationVersion })
     if (u.endsWith('/chat')) { const ts = 1770000000000 + (++chatSeq) * 1000; chatStamps.push(ts); return json({ ok: true, timestamp: ts }) }
     if (u.endsWith('/session-stop')) return json({ ok: true })
     if (u.includes('/stack-hits')) return json({ hits: stackHits, used: stackUsed })
@@ -88,7 +88,7 @@ function loadSidebar({ graphViewStub = null, stackHits = [], stackUsed = null } 
     return json({})
   }
   const ctx = {
-    document: doc, window: { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
+    document: doc, window: { CoreadReplyComments: replyComments, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
     chrome: { storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
       tabs: { query: async () => [], sendMessage: async () => null, onActivated: { addListener() {} }, onUpdated: { addListener() {} } },
       runtime: { sendMessage() {}, onMessage: { addListener() {} } } },
@@ -99,7 +99,7 @@ function loadSidebar({ graphViewStub = null, stackHits = [], stackUsed = null } 
     CoReadGraphView: graphViewStub ? { GraphView: graphViewStub } : undefined,
   }
   ctx.globalThis = ctx; ctx.self = ctx
-  const expose = '\n;globalThis.__X = { submit, finishStoppedTurn, isCurrentTurn, requestStop, handleStream: _handleStream, toggleFreeMode, addFreeRef, emit: (d) => sseConn && sseConn.onmessage && sseConn.onmessage({ data: JSON.stringify(d) }), getState: () => ({ awaiting: _awaitingStop, userEl: _awaitUserEl, awaitTs: _awaitTs, streamEl: _streamEl, streamDone: _streamDone, discarded: _discardedTurnTs, content: _awaitContent, hitBook: _hitBook, freeMode: _freeMode, freeRefs: _freeRefs.map((r) => ({ id: r.id, auto: !!r.auto })) }), applyBookFilter, renderNoBookView, effectiveBookBase };'
+  const expose = '\n;globalThis.__X = { addBubble, renderCompleteAssistant, submit, finishStoppedTurn, isCurrentTurn, requestStop, handleStream: _handleStream, toggleFreeMode, addFreeRef, emit: (d) => sseConn && sseConn.onmessage && sseConn.onmessage({ data: JSON.stringify(d) }), getState: () => ({ awaiting: _awaitingStop, userEl: _awaitUserEl, awaitTs: _awaitTs, streamEl: _streamEl, streamDone: _streamDone, discarded: _discardedTurnTs, content: _awaitContent, hitBook: _hitBook, freeMode: _freeMode, freeRefs: _freeRefs.map((r) => ({ id: r.id, auto: !!r.auto })) }), applyBookFilter, renderNoBookView, effectiveBookBase };'
   vm.createContext(ctx)
   vm.runInContext(fs.readFileSync(JS, 'utf8') + expose, ctx, { filename: 'sidebar.js' })
   return { X: ctx.__X, calls, chatStamps, getById }
@@ -437,4 +437,69 @@ test('回归：停止后高亮回退到停之前的栈命中，而不是清空',
   assert.deepEqual([...reverted[0].hits], ['prev-1', 'prev-2'], '累积 cites 也一并交回（老栈兜底用）')
   assert.deepEqual([...reverted[0].used], ['prev-2'], '最近一轮真用上的那份也要交回（图按它画）')
   assert.equal(cleared.length, 0, '栈里还有命中时不该调 clearHighlight')
+})
+
+test('回复备注：停止后正文回输入框，备注恢复成卡片（包括只有备注的提问）', async () => {
+  for (const plain of ['继续解释', '']) {
+    const snapshot = { entries: [{ quote: '回复原句', comment: '为什么？' }] }
+    let saved, restored = false
+    const comments = {
+      configure() {},
+      snapshot: () => snapshot,
+      serialize: () => [{ id: 'annotation-1', text: '回复原句', comment: '为什么？', source: { messageId: 1, startOffset: 0, endOffset: 4, text: '回复原句' } }],
+      stageTurn: (s, text, content) => { saved = { s, text, content } },
+      commit: s => { assert.equal(s, snapshot) },
+      restoreStopped: content => {
+        assert.equal(content, saved.content)
+        restored = true
+        return saved.text
+      },
+    }
+    const { X, getById, calls } = loadSidebar({ replyComments: comments })
+    await flush()
+    getById('input').value = plain
+    await X.submit()
+    assert.equal(saved.text, plain)
+    assert.equal(calls.find(c => c.url.endsWith('/chat')).body.content, plain)
+    assert.equal(calls.find(c => c.url.endsWith('/chat')).body.replyAnnotations[0].text, '回复原句')
+    await X.requestStop()
+    assert.equal(restored, true)
+    assert.equal(getById('input').value, plain, '正文框不应该包含展开的备注')
+  }
+})
+
+test('回复身份：同文回复各自保留编号，重复收到同一编号才去重', async () => {
+  const bound = []
+  const { X, getById } = loadSidebar({ replyComments: { configure() {}, bindReply: (el, id) => { bound.push(id) } } })
+  await flush()
+  const one = X.addBubble('assistant', '相同的回答', null, null, 'bookA', null, 101)
+  const two = X.addBubble('assistant', '相同的回答', null, null, 'bookA', null, 102)
+  assert.equal(one.dataset.messageId, '101')
+  assert.equal(two.dataset.messageId, '102')
+  assert.equal(X.addBubble('assistant', '相同的回答', null, null, 'bookA', null, 102), null)
+  assert.deepEqual(bound, [101, 102])
+  assert.equal(getById('msgs').children.filter(el => el.className === 'msg-assistant').length, 2)
+})
+
+test('历史引用回复也带原回复编号，供重开侧栏后恢复角标', async () => {
+  let identity
+  const { X } = loadSidebar({ replyComments: { configure() {}, bindReply: (el, id) => { identity = { el, id } } } })
+  await flush()
+  X.renderCompleteAssistant('带书中引用的回复', 'bookA', { bookId: 'bookA', bookTitle: '一本书', selectedText: '书中划线' }, [], null, 103)
+  assert.equal(identity.id, 103)
+  assert.equal(identity.el.dataset.messageId, '103')
+})
+
+test('主程序尚未升级时保留正文和注释，不让旧接口静默丢掉评论', async () => {
+  const comments = {
+    configure() {},
+    snapshot: () => ({ entries: [{ quote: '原文', comment: '为什么' }] }),
+    stageTurn() { throw new Error('不应进入发送状态') },
+  }
+  const { X, getById, calls } = loadSidebar({ replyComments: comments, annotationVersion: 0 })
+  await flush()
+  getById('input').value = '正文'
+  await X.submit()
+  assert.equal(getById('input').value, '正文')
+  assert.equal(calls.filter(c => c.url.endsWith('/chat')).length, 0)
 })

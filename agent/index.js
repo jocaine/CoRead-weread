@@ -30,10 +30,13 @@ import { splitQuotedQuestion } from './lib/chat-input.js'
 import { resolveApiConfig, isConfigured } from './lib/api-config.js'
 import { createGraphVectorSearch } from './lib/graph-vector-search.js'
 import { localGraphEmbedding } from './lib/local-embedding.js'
+import { createEmbeddingTraining } from './lib/embedding-training.js'
+import { judgeEmbeddingCandidates } from './lib/embedding-feedback.js'
 import { retrievalTurn, retrieveDiscussion } from './lib/retrieval-query.js'
 // 聊天存储（2026-10-02 方案 B）：SQLite 取代 chat_input/chat_output.jsonl + 游标 + 指纹台账。
 // id = 队列游标；status = 已回复/待重试；reply_to = 提问↔回答的直接引用。见 lib/chat-store.js 头部。
 import { openChatStore } from './lib/chat-store.js'
+import { withReplyAnnotations, replyAnnotationsOf } from './lib/reply-annotations.js'
 // 自由模式多对话（2026-11 用户定调）：每个自由对话 = 一个独立 bookKey（隔离链路复用
 // "按书隔离"），注册表管标题/活跃时间/归档状态；归档时可选择保存记忆、收编进正式拓扑图。
 import { isFreeKey, LEGACY_FREE_KEY, archiveConversation } from './lib/free-conversation.js'
@@ -59,8 +62,7 @@ import { stopTargetsTurn, isStaleStop } from './lib/session-stop.js'
 // 记账点只有两个（callLLMOnce / callLLMStream），见 lib/usage-log.js 头部。
 import { recordUsage, readUsage, inferKind } from './lib/usage-log.js'
 // L3 装配（2026-10-24）：旧路径（全量来路，每轮重发）保留，新路径（课题组分包）并列加，
-// 用 data\config\l3-mode 切换——切换不需要重启，每轮现读。旧路径一行没删。
-import { readL3Mode, assembleCallHist, l3Path } from './lib/l3-driver.js'
+import { assembleCallHist } from './lib/l3-driver.js'
 // L3 新路径（2026-10-24）：课题组分包 R1 草稿 → 派课题 → R3 判父 → R4 汇总。
 // 纯逻辑（材料渲染、提示词、报告解析、流水线），LLM 调用与图查询都由 say() 注入，
 // 所以能拿假模型跑整条链路（test/l3-tasks.test.js）。
@@ -76,7 +78,6 @@ import { openL3Trace, localStamp } from './lib/l3-trace.js'
 // 同一份事件的**脑图**版本（自包含 HTML + 内联 SVG，无外部依赖）：跑完自动在浏览器里打开。
 // 为什么要两份：脑图看形状（哪枝断了），Markdown 看细节（报告原文、R4 的输入全文）。
 import { openL3Tree } from './lib/l3-tree.js'
-// `/l3` 指令（2026-10-24）：切 full/tasks/both/off + 开关调试。开关本来是文件，
 // 但"找目录、写对、记住下一句生效"这套太麻烦——收进一条指令，回执还会念一遍当前状态。
 import { handleL3Command } from './lib/l3-cmd.js'
 // 收件箱去重台账 + 游标语义（2026-09-30 机制级修复）已随 SQLite 存储层退役：
@@ -92,7 +93,7 @@ import {
   AGENT_STATE_FILE, STOP_FILE, JOURNAL_FILE, TOPIC_STACK_FILE, GRAPH_FILE, GRAPH_VECTOR_CACHE_FILE,
   BUILTIN_GRAPH_RESULTS_FILE, PROFILE_FILE, AGREEMENT_FILE,
   HIST_CURSOR_FILE, SESSIONS_DIR, LOGS_DIR, LAYOUT_KIND, layoutSummary,
-  L3_DUMP_FILE, L3_DUMP_JSON, L3_DEBUG_FILE, L3_TRACE_DIR, L3_MODE_FILE,
+  L3_DUMP_FILE, L3_DUMP_JSON, L3_DEBUG_FILE, L3_TRACE_DIR,
   ensureDirs, migrateRenamedFiles, detectUnmigrated, scriptCommand,
   sessionStopFile, listSessionStopFiles,
   PACKAGE_ROOT,
@@ -302,7 +303,6 @@ function appendChatOutput(role, content, bookKey, opts = {}) {
     replyTo: opts.replyTo,
     bookId: opts.bookId, bookTitle: opts.bookTitle, chapter: opts.chapter,
     chapterUid: opts.chapterUid, selectedText: opts.selectedText,
-    // payload：只在 `l3 both` 的 B 答案上用（{ l3variant:'B' } 标"只给看、不进历史"）
     ...(opts.payload ? { payload: opts.payload } : {}),
   }
   try {
@@ -411,8 +411,8 @@ function appendAgentState(step, bookKey) {
   } catch {}
 }
 // 侧栏消息队列 = 库里"待处理"的行。旧实现读文件 + 游标 + 指纹台账三件套来判断"哪条还没答"，
-// 现在就是一条 SQL：status IN ('pending','failed') 按 id 升序（id 即到达顺序）。
-// failed 也入队 = 失败会重试（旧实现"调用前记指纹"导致失败的消息永不重试，2026-09-28 的 213 条就是这样）。
+// 现在就是一条 SQL：status = 'pending' 按 id 升序（id 即到达顺序）。
+// failed 等待用户点击重试，不随网络恢复或重启自动入队。
 function readPendingMessages(limit = 10) {
   try { return chatStore().listPending({ limit }) } catch (e) {
     console.log(`  ⚠️ 读取待处理消息失败：${e.message}`)
@@ -795,8 +795,8 @@ function restoreHistories() {
     const convs = Object.keys(store.countByConv())
     // storeText 与 say() / 旧文件版完全同款构造（AI-017：不含章节窗口，防书摘录当用户的话）
     const storeTextOf = (u) => (u.selectedText
-      ? `【划线】《${u.bookTitle || ''}》${u.chapter || ''}\n划线原文：${u.selectedText}\n我的提问：${u.content}`
-      : u.content)
+      ? `【划线】《${u.bookTitle || ''}》${u.chapter || ''}\n划线原文：${u.selectedText}\n我的提问：${withReplyAnnotations(u.content, replyAnnotationsOf(u))}`
+      : withReplyAnnotations(u.content, replyAnnotationsOf(u)))
     for (const key of convs) {
       if (key === '_meta') continue
       const legacy = histCutCursors[key] != null && typeof histCutCursors[key] !== 'object'
@@ -859,6 +859,9 @@ async function callLLMOnce(maxTokens = 8192, hist = [], opts = {}) {
   // 用量记账的类型：判定类调用共用这一个入口（judgeLLM），拿不到调用方名字 → 按指令首句认。
   // 只影响报表分档，不影响任何判定（见 lib/usage-log.js 的 inferKind）。
   const usageKind = opts.kind || inferKind(hist.map((m) => m.content).join('\n'))
+  // 已验证 DeepSeek 可显式开启。其他模型保留服务端的默认行为。
+  const thinkingType = opts.thinking === false ? 'disabled'
+    : opts.thinking === true && /\bdeepseek\b/i.test(model) ? 'enabled' : undefined
   // 截断机制（2026-08-28，lib/llm-api.js 同款）：finish_reason:length 视为失败——
   // 预算不足 → 升级到 MAX_JUDGE_TOKENS 重发同 body 一次；仍截断 → 抛错（宁漏勿误，
   // 截断产物/思考草稿绝不当作输出，d_14 point="..." 教训）。
@@ -871,10 +874,11 @@ async function callLLMOnce(maxTokens = 8192, hist = [], opts = {}) {
       messages: [{ role: 'system', content: system }, ...apiMessages(hist)],
       max_tokens: budget,
       ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+      ...(opts.json ? { response_format: { type: 'json_object' } } : {}),
       // 机械调用（课题报告/派题）关掉思考：实测同一份报告，思考占 93% 的输出、耗时从 1.5s 涨到 14s，
       // 而正文长度几乎不变（235 → 232 字）。只有 `thinking.type=disabled` 有效，
       // `reasoning_effort: low` 反而想得更多（见 docs §9.1）。
-      ...(opts.thinking === false ? { thinking: { type: 'disabled' } } : {}),
+      ...(thinkingType ? { thinking: { type: thinkingType } } : {}),
       tool_choice: 'none',
     })
 
@@ -899,6 +903,9 @@ async function callLLMOnce(maxTokens = 8192, hist = [], opts = {}) {
     }
 
     const raw = await resp.text()
+    // 相关性反馈保留完整响应以便分析错误；不记录请求头，并去掉可能被服务端回显的密钥。
+    opts.onResponse?.({ status: resp.status, raw: apiKey ? raw.replaceAll(apiKey, '[REDACTED]') : raw,
+      model, round, maxTokens: budget })
     let data
     try { data = JSON.parse(raw) } catch { data = null }
 
@@ -917,6 +924,7 @@ async function callLLMOnce(maxTokens = 8192, hist = [], opts = {}) {
       err.status = resp.status
       throw err
     }
+    if (!data || typeof data !== 'object') throw new Error('LLM API 响应不是合法 JSON 对象')
     if (data.error) throw new Error(data.error.message || JSON.stringify(data.error))
     const msg = data.choices?.[0]?.message
     const finish = data.choices?.[0]?.finish_reason
@@ -928,6 +936,7 @@ async function callLLMOnce(maxTokens = 8192, hist = [], opts = {}) {
       }
       throw new Error('LLM 输出被截断（finish_reason: length，16384 预算仍不够）')
     }
+    if (opts.json && finish !== 'stop') throw new Error(`相关性判断未正常结束：${finish || '缺少 finish_reason'}`)
 
     // content 优先作为回复；若为空则回退到 reasoning_content（少数推理模型会把回复放这里）。
     // 注意：截断分支已提前返回——reasoning_content 只允许在**完整输出**时作回退。
@@ -1062,6 +1071,7 @@ async function callLLM(maxTokens = 8192, hist = [], opts = {}) {
       // 网络层失败原样抛出 → 抛前换成中文可诊断文案（带 cause.code），
       // 否则侧栏只会出现 `⚠️ fetch failed` 这种既看不懂也无法定位的串
       lastErr = isNetworkError(e) ? new Error(networkErrorMessage(e)) : e
+      if (isNetworkError(e)) break  // 连接失败直接交给用户手动重试，避免连等三轮超时。
       // 超时、网络错误、服务端错误均可重试（判定见 lib/error-classify.js）
       if (!canRetryError(e) || attempt === 3) break
       console.log(`  ⚠️ API 调用失败 (attempt ${attempt}/3): ${e.message}`)
@@ -1099,6 +1109,7 @@ async function* callLLMStreamWithRetry(maxTokens, hist, opts = {}) {
       if (yielded) throw e  // 中途失败：不重试（canRetryError 的 yielded 形参同样兜底）
       // 网络层失败：抛前换成中文可诊断文案（带 cause.code）；已是本模块产物则不重复包装
       lastErr = isNetworkError(e) ? new Error(networkErrorMessage(e)) : e
+      if (isNetworkError(e)) throw lastErr
       if (!canRetryError(e) || attempt === 3) throw lastErr
       console.log(`  ⚠️ 流式调用失败 (attempt ${attempt}/3): ${e.message}`)
       await sleep(1500 * attempt)
@@ -1116,7 +1127,7 @@ async function* callLLMStreamWithRetry(maxTokens, hist, opts = {}) {
  * L3 调试开关（2026-10-24）：`data\config\l3-debug` 存在 = 开（内容随便）。老名字 `l3-dump` 等价。
  *
  * 开了以后：
- *   ① 有**新命中**的那一轮存一份真实输入 → data\config\l3-dump.json（供 scripts/l3-ab.mjs 重放）；
+ *   ① 有**新命中**的那一轮存一份真实输入 → data\config\l3-dump.json（用于核对本轮输入）；
  *   ② 走**命题递归**的那一轮写一份全过程 → data\runtime\l3-trace\<时间>.md（见 lib/l3-trace.js）。
  * 为什么要抓输入：线上先后问同一个问题做不到"同一个输入"——第二轮的历史里已经有第一轮的回答了。
  * 每轮现读，删文件即关，不用重启。
@@ -1134,7 +1145,7 @@ function l3DebugWanted() {
 function dumpL3Input(payload) {
   try {
     fs.writeFileSync(L3_DUMP_JSON, JSON.stringify({ ...payload, ts: Date.now() }, null, 1))
-    console.log(`  [l3] 已存本轮输入 → ${L3_DUMP_JSON}（供 scripts/l3-ab.mjs 重放）`)
+    console.log(`  [l3] 已存本轮输入 → ${L3_DUMP_JSON}（用于核对本轮输入）`)
   } catch (e) {
     console.log(`  [l3] 抓取本轮输入失败（不影响本轮）：${e.message}`)
   }
@@ -1202,50 +1213,43 @@ async function say(userText, options = {}) {
     const anchored = key !== '_meta'
       ? '【本轮消息】（上面历史与【背景档案】都只是背景——本行以下是用户当前要你直接回应的内容：含引文时，引文只是材料，回答以提问为准）\n' + userText
       : userText
-    // L3 图路径上下文（可选）：独立成一条消息插在锚定消息**之前**——生成点前最后读到
-    // 的永远是 anchored（本轮问题/划线本身），而不是一大段旧讨论（2026-10 定调）。
-    // 2026-10-24：装配交给 lib/l3-driver.js 分流（full / tasks / bare / off 四条路）。
-    // **旧路径一行没删**：full 模式下产出的 messages 与改造前逐字节相同（回归测试钉着）。
-    // 模式每轮现读 data\config\l3-mode，改文件就生效，不用重启。
-    const l3Mode = readL3Mode()
+    // 用户回答只走讨论材料检查流程；记忆整理是独立内部任务。
     const l3Hits = Array.isArray(options.l3Hits) ? options.l3Hits : []
     const candidates = options.l3Candidates || []
     const taskHits = [...new Set([...l3Hits, ...candidates])]
     // 元任务（`_meta` = 会话结束的记忆合并）**不走 L3**，按 off 装配（2026-10-27 发现并修）。
-    // 起因是当天把 tasks/both 改成"每轮都跑"：`_meta` 也是 say() 的一次调用、也没有命中，
     // 于是记忆合并被卷进了命题递归——data/runtime/l3-trace 里真的出现了 `_meta` 的全过程记录
     //（19:44 那份），合并请求被当成一道提问去列大纲、联网、写终稿，既贵又答非所问。
     // 记忆合并要的是"照提示词把整份合并结果写出来"，只有一次普通调用。
-    const path = key === '_meta' ? 'off' : l3Path(l3Mode, l3Hits)
+    const path = key === '_meta' ? 'meta' : 'tasks'
     // 调试（data\config\l3-debug 存在时开）：
-    //   ① 本轮**有新命中**才存输入（供 scripts/l3-ab.mjs 重放）——否则随便一句追问就会把它
+    //   ① 本轮**有新命中**才存输入（用于核对本轮输入）——否则随便一句追问就会把它
     //     覆盖掉，A/B 抓到的就成了"没有命中的那一轮"；
     //   ② 只在走命题递归时开全过程记录（一轮一份，不像 ① 会互相覆盖）。
-    // 2026-10-26：`both` 本身就产出脑图（它本来就是对比用的调试模式），不必再开 debug；
     // 区别只在**要不要每轮自动用浏览器打开**——那个仍然只由 debug 开关决定，免得弹窗打断阅读。
     // 2026-10-27 晚：`tasks` 成了正式路径（旧路径关闭），所以它也每轮写记录——以前这份记录是
-    // `both` 顺手带来的，模式一关就会悄悄没有，事后想问"它当时看到什么"就没得查了。
     const debugOn = l3DebugWanted()
-    const recordOn = debugOn || path === 'both' || path === 'tasks'
+    const recordOn = debugOn || path === 'tasks'
     let trace = null
     let tree = null
     if (recordOn) {
       if (taskHits.length) {
-        dumpL3Input({ conv: key, mode: l3Mode, path, hist, persona, anchored, l3: options.l3, hits: taskHits })
+        dumpL3Input({ conv: key, mode: 'tasks', path, hist, persona, anchored, l3: options.l3, hits: taskHits })
       }
-      if (path === 'tasks' || path === 'both') {
+      if (path === 'tasks') {
         // 编号必须与流水线里的课题号一致（命中顺序 → K-1、K-2），否则记录里的 K-1 对不上
         const tracePoints = taskHits
           .map((id) => graph.nodes.find((n) => n.id === id))
           .filter(Boolean)
-          .map((n, i) => ({ kid: `K-${i + 1}`, point: n.point }))
+          .map((n, i) => ({ kid: `K-${i + 1}`, point: n.point,
+            ...(options.retrievalMatches || []).find(m => m.id === n.id) }))
         // 两份产物共用一个时间戳（脑图里那个"同名 .md"链接就是靠它指过去的）
         const st = localStamp()
         trace = openL3Trace({
           dir: L3_TRACE_DIR, stamp: st.file,
-          meta: { ts: st.human, conv: key, mode: l3Mode, path, points: tracePoints, question: storeText },
+          meta: { ts: st.human, conv: key, mode: 'tasks', path, points: tracePoints, question: storeText, retrievalQuery: options.retrievalQuery },
         })
-        tree = openL3Tree({ dir: L3_TRACE_DIR, stamp: st.file, meta: { conv: key, question: storeText } })
+        tree = openL3Tree({ dir: L3_TRACE_DIR, stamp: st.file, meta: { conv: key, question: storeText, points: tracePoints, retrievalQuery: options.retrievalQuery } })
         if (trace.file) console.log(`  [l3] 全过程记录 → ${trace.file}`)
       } else {
         console.log(`  [l3] 记录已开，但本轮不是命题递归（path=${path}）——只存输入，不写全过程`)
@@ -1255,9 +1259,7 @@ async function say(userText, options = {}) {
     // 否则画像重写那几笔大输入会被算进"读书问答"里，看不出是哪一类在花钱）
     const usageKind = key === '_meta' ? '记忆固化' : '主回复'
     // 图命中事件（2026-10-27 改口径）：**图上只亮这一轮真读过、交了料的节点**。
-    // 新路径（tasks/both）要等流水线判完才知道"哪几个真用上了"——事件由流水线发出（见下面
-    // onEvent 的 used 分支），写到终稿流式之前；这里只处理旧路径（full/off）：它没有逐节点判定，
-    // 这一轮交给模型的命中（含同栈继承）就是全部，照旧立刻写。
+    // 等材料检查完成后，由 used 事件统一记录实际使用的讨论节点。
     //   inheritedHits：同一段讨论继续时从上轮继承来的节点 → reason 里标「（上轮继承）」
     //   citeHits     ：其中属于本轮引用命中的（自由模式引用窗体只并这些，不并追读到的父节点）
     const inheritedHits = new Set(Array.isArray(options.inheritedHits) ? options.inheritedHits : [])
@@ -1267,25 +1269,7 @@ async function say(userText, options = {}) {
       const p = n ? `「${n.point}」` : id
       return inheritedHits.has(id) ? p + '（上轮继承）' : p
     }
-    if (l3Hits.length && (path === 'full' || path === 'off')) {
-      appendGraphHit(l3Hits, l3Hits.map(hitLabel).join('、'), key, options.replyToTs)
-      // 旧路径没有逐节点判定：交给模型的就是全部命中。也记一份给讨论栈（图关掉再打开还画这一份）。
-      options.turnUsed = l3Hits.slice()
-    }
-    // 这一轮联网查到的材料条目（终稿正文里的 [编号] 点开看的就是它们，2026-10-27）。
-    // 由流水线通过 sources 事件交出来；没联网就一直是空数组，消息上不带 payload。
     let roundSources = []
-    const fullHist = () => {
-      const entries = candidates
-        .filter(id => !l3Hits.includes(id))
-        .map(id => graph.nodes.find(n => n.id === id))
-        .filter(Boolean)
-        .map(node => ({ node }))
-      const optionalMaterial = entries.length ? l3Block(entries, { candidates: true }) : ''
-      const l3 = [optionalMaterial, options.l3].filter(Boolean).join('\n\n')
-      return assembleCallHist({ hist, persona, agreement, l3, anchored, mode: 'full' })
-    }
-    // 新路径的依赖（tasks / both 共用一份，保证两条路吃到的输入完全一样）
     const tasksDeps = {
       hist, persona, agreement, anchored,
       // 当前提问（用户这一轮真的问的那句）：整套课题都锚在它上面，不是节点里的旧问题
@@ -1293,7 +1277,7 @@ async function say(userText, options = {}) {
       retrievalQuery: options.retrievalQuery,
       answerForm: options.answerForm,
       hits: taskHits,
-      fallbackHits: l3Hits,
+      relevanceConfirmedIds: options.relevanceConfirmedIds || [],
       // 图查询：节点在图上才派课题（命中 id 可能来自已删节点，这里再校验一次）
       nodeOf: (id) => graph.nodes.find((n) => n.id === id) || null,
       parentsOf: (id) => userParents(graph, id),
@@ -1307,19 +1291,16 @@ async function say(userText, options = {}) {
         return callLLM(o.maxTokens, o.messages, {
           ...(o.system !== undefined ? { system: o.system } : {}),
           ...(o.temperature !== undefined ? { temperature: o.temperature } : {}),
-          // 这两个开关由流水线按"这是哪种调用"传进来：机械调用不思考、只要正文
+          // 流水线为草稿启用思考，为派题和报告关闭思考，内部步骤只收正文。
           ...(o.contentOnly ? { contentOnly: true } : {}),
-          ...(o.thinking === false ? { thinking: false } : {}),
+          ...(o.thinking !== undefined ? { thinking: o.thinking } : {}),
           kind: o.kind, conv: key,
         })
       },
       stream: (o) => callLLMStreamWithRetry(options.maxTokens || 8192, o.messages, {
-        // both 模式下主路径（新的那条）给用户看，算「主回复」；对照的那条另记一档，
         // 报表里才看得出"两份各花了多少"
         kind: usageKind, conv: key,
       }),
-      // 兜底：R1 起不来（网络/截断/空流）就退回旧路径的整段注入——引用轮不能没有答案
-      fallback: () => callLLMStreamWithRetry(options.maxTokens || 8192, fullHist(), { kind: usageKind, conv: key }),
       judgeSystem: JUDGE_SYSTEM,
       // 联网搜索（2026-10-27）：R1 的「验」行逐条查网页。它在流水线内部启动，与派题并行跑，
       // 这里只负责把地址/Key 递进去。失败一律不抛——返回空串，终稿那块整块不出现，
@@ -1333,7 +1314,6 @@ async function say(userText, options = {}) {
         })
       },
       checkStop: () => {
-        // both 模式下停止信号归**主路径**（2026-10-27 起是新的那条）。信号是"读到即删"
         // （见 consumeSessionStop），副路径那条是普通调用、根本不读它，所以这里不用再挡。
         if (consumeSessionStop(key, options.replyToTs)) throw abortedError()
       },
@@ -1356,7 +1336,7 @@ async function say(userText, options = {}) {
         // 图命中（2026-10-27）：新路径判完才知道"哪几个真用上了"——顶层派题判「用不上」的、
         // 读了材料但交付被拒的都不在里面（它们这一轮没起作用，画上去等于说"这一轮用了它"）。
         // 事件在终稿流式之前到达：此刻写库 → receiver 轮询 → 侧栏点亮，用户开始读答案时图已经亮着。
-        if (e && e.type === 'used' && (path === 'tasks' || path === 'both')) {
+        if (e && e.type === 'used' && (path === 'tasks')) {
           const ids = Array.isArray(e.nodes) ? e.nodes.filter(Boolean) : []
           // 这一轮的「真用上」清单交给讨论栈（applyStackTurn 记在 user 条目上）：
           // 回答结束后图关掉再打开、刷新、切书回来，都按这一份画，而不是按累积的 cites。
@@ -1373,35 +1353,11 @@ async function say(userText, options = {}) {
       // 追加一条，但那份文件从来没生成过，也没有任何地方读它。等 R2 的判据改成
       // "有没有能接上的材料"（拒绝只剩"一句都接不上"那一档）之后再定要不要留。
       // 库里的 onRefusal 钩子还在（不传 = 空操作），要落盘时接回来即可。
-      opts: {
-        // both：主路径（新的那条）就是用户看到的那份，记录里标"已显示"；
-        // 副路径（旧的）在下面手动写一条 final，标明它只是对照。
-        ...(path === 'both' ? { finalLabel: 'B 新路径（用户看到的就是这段）', finalShown: true } : {}),
-      },
     }
-    let altTask = null
-    let altAnswer = ''
-    // both：**新路径为主、旧路径为副**（2026-10-27 用户定，之前是反过来的）。
-    //   主 = 流式给用户看的那份，落库、进历史、算作「主回复」；
-    //   副 = 跑完后另起一条气泡〔A · 旧路径〕，只显示、不进历史（payload l3variant:'A'）。
-    // 副那条不走流式：它没有用户在等，攒完一次性写就行。
-    if (path === 'both') {
-      altTask = (async () => {
-        let text = ''
-        for await (const piece of callLLMStreamWithRetry(options.maxTokens || 8192, fullHist(), { kind: '对照·旧路径', conv: key })) {
-          if (piece && piece.accumulated) text = piece.accumulated
-        }
-        return text
-      })().catch((e) => {
-        console.log(`  [l3] A/B：旧路径那份失败（不影响这一轮回答）：${e.message}`)
-        return ''
-      })
-    }
-    const stream = path === 'tasks' || path === 'both'
+    const stream = path === 'tasks'
       ? runTasksPipeline(tasksDeps)
       : callLLMStreamWithRetry(options.maxTokens || 8192,
-        path === 'full' ? fullHist() : assembleCallHist({ hist, persona, agreement, l3: options.l3, anchored, mode: 'off' }),
-        { kind: usageKind, conv: key })
+        assembleCallHist({ hist, persona, agreement, anchored }), { kind: usageKind, conv: key })
     let lastWrite = 0
     let result
     while (true) {
@@ -1432,19 +1388,6 @@ async function say(userText, options = {}) {
       }
     }
 
-    // 调试：这一轮的命题递归已经跑完，脑图直接在浏览器里打开（只有 data\config\l3-debug 开着时才走到这里）
-    // both 模式要等后台那条（旧路径）跑完再开图，否则图上只有一半
-    if (altTask) {
-      const ALT_WAIT_MS = 120_000
-      const alt = await Promise.race([altTask, sleep(ALT_WAIT_MS).then(() => '')])
-      altAnswer = String(alt || '').trim()
-      if (tree) tree.write({ type: 'final', label: 'A 旧路径（对照，另起一条气泡）', text: altAnswer || '（没跑完）', coverage: [], shown: !!altAnswer })
-      // 2026-10-27 修：这里原来用 displayContent，而它要到下面（落库前）才赋值——
-      // both 模式下这条日志永远报"0 字"，写进脑图的那份终稿也永远是空的。
-      // 此刻拿得到的是流式累积的 fullContent。
-      console.log(`  [l3] A/B 同输入：新路径（给用户）${String(fullContent || '').length} 字｜旧路径（对照）${altAnswer ? `${altAnswer.length} 字` : '没跑完（超时）'}`)
-    }
-    // 自动打开只有 debug 开关说了算：`both` 每轮都写脑图，但每轮都弹一次浏览器会打断阅读。
     if (tree && tree.file && debugOn) openInBrowser(tree.file)
     else if (tree && tree.file) console.log(`  [l3] 脑图已写（未自动打开）：${tree.file}（想每轮自动打开就 /l3 debug on）`)
 
@@ -1485,18 +1428,6 @@ async function say(userText, options = {}) {
         replyTo: options.replyTo,
         ...(roundSources.length ? { payload: { sources: roundSources } } : {}),
       })
-      // both：主路径（新的那条）已经落库；副路径（旧的）紧跟其后补一条**只显示、不进历史**的气泡。
-      // 2026-10-27 对调：以前是 A 旧路径先落库、B 新路径补一条，现在反过来。
-      // 两句话分别是谁，靠正文第一行标出来——用户要一眼能分。
-      if (altAnswer) {
-        try {
-          appendChatOutput('assistant', '〔A · 旧路径〕\n\n' + altAnswer, key, {
-            replyTo: options.replyTo, payload: { l3variant: 'A' },
-          })
-        } catch (e) {
-          console.log(`  [l3] 旧路径那份没写成气泡（不影响回答）：${e.message}`)
-        }
-      }
     }
   } catch (e) {
     // 用户停止（2026-02 用户定调"当没问过"）：不写失败气泡、不加 ⚠️、不标作废入库，
@@ -1566,6 +1497,12 @@ const graphVectorSearch = createGraphVectorSearch({
   cacheFile: GRAPH_VECTOR_CACHE_FILE,
   localEmbedding: localGraphEmbedding,
   log: (m) => console.log(`  [会意检索] ${m}`),
+})
+let embeddingUserBusy = true // 图和消息队列初始化完成前，不启动训练。
+const embeddingTraining = createEmbeddingTraining({
+  embedding: localGraphEmbedding,
+  canTrain: () => !embeddingUserBusy && !fs.existsSync(STOP_FILE) && chatStore().listPending({ limit: 1 }).length === 0,
+  log: m => console.log(`  [本地训练] ${m}`),
 })
 //（2026-11 自由模式多对话：自由对话不再有独立沙盒图——收编进正式图与否由归档弹窗
 //  决定，见 archiveFreeConversation；沙盒只服务引用解析的只读基线，已无写入方）
@@ -1667,8 +1604,8 @@ async function resolveCitations(msg, bookKey) {
   if (!graph.nodes.length) return { hits: [], candidates: [], l3: '' }
   const prepared = await graphVectorSearch.ready(graph.nodes)
   try {
-    const turn = retrievalTurn(msg, histories.get(bookKey))
-    const { hits, candidates, retrievalQuery, answerForm } = await retrieveDiscussion(turn, {
+    const turn = retrievalTurn({ ...msg, content: withReplyAnnotations(msg.content, replyAnnotationsOf(msg)) }, histories.get(bookKey))
+    const result = await retrieveDiscussion(turn, {
       search: prepared?.entries.length ? (query) => graphVectorSearch.search(query, prepared) : null,
       rewrite: (prompt) => callLLMOnce(1024, [{ role: 'user', content: prompt }], {
         system: JUDGE_SYSTEM, temperature: 0, contentOnly: true, thinking: false, kind: '检索改写', conv: bookKey,
@@ -1676,6 +1613,27 @@ async function resolveCitations(msg, bookKey) {
       }),
       log: (m) => console.log(`  [会意检索] ${m}`),
     })
+    const { hits, retrievalQuery, retrievalMatches, answerForm } = result
+    const points = (result.candidates || []).map(id => {
+      const node = graph.nodes.find(n => n.id === id)
+      const match = (retrievalMatches || []).find(m => m.id === id)
+      return { id, point: node?.point || '', aliases: node?.aliases || [],
+        descriptions: node?.descriptions || [], ...match }
+    })
+    // 第一阶段只判原始问题的直接相关性并留训练反馈；后续派题仍独立判断当前是否需要。
+    const related = await judgeEmbeddingCandidates({
+      question: turn.question, retrievalQuery, points,
+      modelId: prepared.state.embedding?.id || localGraphEmbedding.id,
+      training: embeddingTraining,
+      complete: ({ system, prompt }) => callLLMOnce(1800, [{ role: 'user', content: prompt }], {
+        system, json: true, temperature: 0, contentOnly: true, thinking: false, kind: '候选相关性', conv: bookKey,
+        onResponse: response => embeddingTraining.diagnostic({ stage: 'relevance-response',
+          question: turn.question, retrievalQuery, ...response }),
+        signal: AbortSignal.timeout(60_000),
+      }),
+    })
+    const candidates = related.map(p => p.id)
+    const relevanceConfirmedIds = related.filter(p => p.related === true).map(p => p.id)
     const valid = hits.filter((id) => graph.nodes.some((n) => n.id === id))
     // AI-020 命中事件**不在这里写**（2026-10-26 用户定）：图上要显示的是"这一轮真正交给模型的"
     // ——本轮引用命中 ∪ 同栈继承来的来路节点，而继承要等判栈之后才知道。统一由调用方写一次。
@@ -1684,7 +1642,7 @@ async function resolveCitations(msg, bookKey) {
     // 同一个节点的 user 边，所以不是两类东西。种子非空就注入：这场讨论有引用 → 每轮都带上它的来路。
     const seeds = [...new Set([...valid, ...collectStackCites(topicStacks[bookKey || currentBookKey])])]
     const ancestry = seeds.length ? userAncestry(graph, seeds) : []
-    return { hits: valid, candidates, retrievalQuery, answerForm, l3: ancestry.length ? l3Block(ancestry) : '' }
+    return { hits: valid, candidates, relevanceConfirmedIds, retrievalQuery, retrievalMatches, answerForm, l3: ancestry.length ? l3Block(ancestry) : '' }
   } catch (e) {
     console.log(`  [引用解析] 本轮跳过（不影响主回复）: ${e.message}`)
     return { hits: [], candidates: [], l3: '' }
@@ -1763,7 +1721,7 @@ function lastAssistantByBookFromJournal() {
 
 // 把聊天消息组装成栈模块协议：{ userNote, selected?, bookId?, bookTitle?, chapter?, assistantContext? }
 function buildTopicUnit(msg, lastReply, lastReplySelected) {
-  const unit = { userNote: msg.content }
+  const unit = { userNote: withReplyAnnotations(msg.content, replyAnnotationsOf(msg)) }
   const sel = selectionFromMsg(msg)
   if (sel) unit.selected = sel
   // 这条消息当时在读哪本书：收口时节点靠它记"属于哪本书"（图上一个节点的颜色 = 那本书的颜色）。
@@ -2532,13 +2490,11 @@ function enrichChatMessage(msg) {
 
 // ── 主循环（每 300ms 轮询侧栏消息）──────────────────────────────────────────
 // 2026-10-26：终端 REPL 那条入口已删（托盘模式下 stdin 不是终端，那个 `> ` 提示符从未可用）。
-// 现在进程只做一件事：读库里 status IN ('pending','failed') 的提问 → 逐条 say() → 写回答。
+// 现在进程只做一件事：读库里 status = 'pending' 的提问 → 逐条 say() → 写回答。
 async function main() {
   console.log('📖 CoRead 共读 agent 已启动')
   console.log(`   ${layoutSummary()}`)
-  // L3 装配模式（2026-10-24）：每轮现读 data\config\l3-mode，这里只把"当前生效的是哪种"打出来，
-  // 免得改完文件不知道有没有生效。缺文件/写错按 full（= 今天的行为）。
-  console.log(`   L3 装配模式：${readL3Mode()}（data\\config\\l3-mode；full=旧路径整段注入，tasks=课题组分包，both=两条同跑，off=不发；侧栏发 /l3 切换）`)
+  console.log('   回答流程：提纲 → 检查讨论材料 → 联网查证 → 汇总回答（/l3 debug on|off 控制调试）')
   // 升级告警（2026-10 目录重构）：老用户的数据还在旧位置、还没迁移时，新库会**静默地空**——
   // 用户只会觉得"我的记录没了"。所以这里显式拦住并指路，别让人对着空历史猜。
   const unmigrated = detectUnmigrated()
@@ -2588,11 +2544,11 @@ async function main() {
   lastReplyByBook = lastAssistantByBookFromJournal()
 
   let busy = false
+  embeddingUserBusy = false
   // 致命故障（401/402/403：余额不足 / 鉴权失败）后暂停队列的截止时间戳。逐条重试只会把同一句
   // 错误刷满整本书的历史（2026-09-28：重放的 213 条各写一个 ⚠️ 气泡），所以识别到这类错误就
   // 中止本轮并暂停：充值/改配置后自动继续，重启 agent 立即恢复。
   const FATAL_PAUSE_MS = 10 * 60 * 1000
-  const RETRY_PAUSE_MS = 60 * 1000   // 非致命失败（网络/截断/空流）也歇一会儿，避免热循环
   let queuePausedUntil = 0
 
   // 清掉上次残留的停机哨兵（2026-10 修）。哨兵是"请求**正在跑的** agent 停机"的信号；
@@ -2608,16 +2564,19 @@ async function main() {
     }
   } catch {}   // 文件不存在 = 正常情况（绝大多数启动都是这样）
 
-  // 每 300ms 轮询：读库里 status IN ('pending','failed') 的提问（侧栏发来的），逐条作答
+  // 每 300ms 轮询：读库里 status = 'pending' 的提问（侧栏发来的），逐条作答
   const poller = setInterval(async () => {
     if (busy) return
 
     // 优雅停机：stop.bat 写入 .stop 哨兵 → 保存记忆后退出（"正在保存，请稍候"）。
     // 放在 busy 判断之后：若正在调 LLM，等这条回复收尾才保存，避免并发写。
     if (fs.existsSync(STOP_FILE)) {
+      embeddingUserBusy = true
+      const trainingStopped = embeddingTraining.close()?.catch(e => console.log(`⚠️ 本地训练未完成，保留当前模型与反馈: ${e.message}`))
       clearInterval(poller)
       console.log('\n🛑 收到停止请求，正在保存记忆，请稍候…')
       try { await saveSessionMemory({ minMsgs: 2 }) } catch (e) { console.log(`⚠️ 记忆固化失败: ${e.message}`) }
+      await trainingStopped // 训练提交 active.json、浮点权重和反馈游标后，才允许升级替换运行组件。
       // 关闭不做收口固化：进行中的讨论留在栈里（topic_stack.json 已实时保存），下次恢复
       try { fs.unlinkSync(STOP_FILE) } catch {}
       closeChatStore()
@@ -2629,12 +2588,13 @@ async function main() {
     // 停机哨兵在上面已处理，所以暂停期间 stop.bat 照常工作。
     if (Date.now() < queuePausedUntil) return
 
-    // 处理来自侧栏的用户消息 = 库里 status IN ('pending','failed') 的行（按 id 升序）。
+    // 处理来自侧栏的用户消息 = 库里 status = 'pending' 的行（按 id 升序）。
     // 旧实现要读文件 + 比游标 + 查指纹台账，还要防"读到空文件→游标归零→全量重放"；
     // 现在"哪条没答"是数据库查询，"答到哪了"是自增 id，那一整类事故从结构上消失。
     const pending = readPendingMessages()
-    if (!pending.length) return
+    if (!pending.length) { embeddingTraining.notifyIdle(); return }
     busy = true
+    embeddingUserBusy = true
     try {
       for (const msg of pending) {
         // AI-001：消息归属当前书——有 bookId 用其书（自由消息也带书签，见 sidebar submit），
@@ -2664,7 +2624,7 @@ async function main() {
         if (/^\/l3(?:\s|$)/.test(String(msg.content || '').trim())) {
           const arg = String(msg.content || '').trim().replace(/^\/l3\s*/, '')
           const r = handleL3Command(arg, {
-            modeFile: L3_MODE_FILE, debugFile: L3_DEBUG_FILE,
+            debugFile: L3_DEBUG_FILE,
             log: (m) => console.log(`  [l3] ${m}`),
           })
           appendChatOutput('system', r.reply, key, { replyTo: msg.id })
@@ -2728,11 +2688,11 @@ async function main() {
             discardStoppedTurn({ conv: msg.conv, questionId: msg.id, turnTs: msg.timestamp })
             continue
           }
-          const note = '旧讨论查找准备失败，本轮尚未开始回答，将稍后重试。'
-          appendChatOutput('system', note, key, { replyTo: msg.id })
+          const note = '⚠️ 旧讨论查找准备失败，本轮尚未开始回答。请点击下方“重试”，原问题和引用会保留。'
+          appendChatOutput('assistant', note, key, { replyTo: msg.id, status: 'failed' })
           markMessage(msg.id, { status: 'failed', error: String(e.message).slice(0, 200) })
           console.log('  [会意检索] ' + note + ' 原因：' + e.message)
-          queuePausedUntil = Date.now() + RETRY_PAUSE_MS
+          // 该问题停在 failed，用户点击失败回复中的重试才重新入队。
           break
         }
         if (consumeSessionStop(key, msg.timestamp)) {
@@ -2744,13 +2704,13 @@ async function main() {
           citesFinal = msg.refs.filter((id) => graph.nodes.some((n) => n.id === id))
           console.log(`  [自由模式] 引用以窗体为准（${citesFinal.length} 条）${citesFinal.length ? '：' + citesFinal.join('、') : ''}`)
         }
-        const userMsg = enrichChatMessage(msg)
+        const userMsg = withReplyAnnotations(enrichChatMessage(msg), replyAnnotationsOf(msg))
         // AI-017：侧栏入库只留"划线原文(引用) + 你的提问"，不含 [正在共读] 章节窗口；自由消息保持原话。
         // bookTitle 用 || '' 兜底——与 restoreHistories 的 storeText 构造完全一致（否则缺书名时
         // 在线历史《undefined》与恢复历史《》不同，跨会话缓存前缀断裂，2026-10）
         const storeText = msg.selectedText
-          ? `【划线】《${msg.bookTitle || ''}》${msg.chapter || ''}\n划线原文：${msg.selectedText}\n我的提问：${msg.content}`
-          : msg.content
+          ? `【划线】《${msg.bookTitle || ''}》${msg.chapter || ''}\n划线原文：${msg.selectedText}\n我的提问：${withReplyAnnotations(msg.content, replyAnnotationsOf(msg))}`
+          : withReplyAnnotations(msg.content, replyAnnotationsOf(msg))
         appendAgentState('answer', key)
         // 判栈提到**生成回答之前**（2026-10-26 用户定）：这一问会不会弹栈，决定要不要继承
         // 上一轮的有效来路节点。判栈只判不落盘，落盘在回答之后（applyStackTurn）。
@@ -2763,7 +2723,6 @@ async function main() {
         const hitsThisRound = [...new Set([...citesFinal, ...inherited])]
         // 图上亮哪些**不在这里定**（2026-10-27 改口径）：新路径要等流水线判完才知道哪几个
         // 真用上了（判「用不上」的、交付被拒的都不算），所以命中事件由 say() 在流水线里写；
-        // 旧路径（full/off）没有逐节点判定，由 say() 立刻写。这里只把两样东西递进去：
         //   inheritedHits = 同栈继承来的节点（reason 里标「（上轮继承）」）
         //   citeHits      = 本轮引用命中（自由模式引用窗体只并这些，不并 L3 追读到的父节点）
         // replyTo = 这条提问的 id：回答入库时直接挂上引用（配对从"时间序推断"变成"外键"）
@@ -2774,7 +2733,8 @@ async function main() {
         // `turnUsed`，下面 applyStackTurn 把它记进讨论栈——图关掉再开、刷新之后也按这一份画。
         const sayOpts = {
           bookKey: key, storeText, assistantSelected: selectionFromMsg(msg), l3: citesR.l3,
-          l3Hits: hitsThisRound, l3Candidates: citesR.candidates, retrievalQuery: citesR.retrievalQuery, answerForm: citesR.answerForm, inheritedHits: inherited, citeHits: citesFinal,
+          l3Hits: hitsThisRound, l3Candidates: citesR.candidates, retrievalQuery: citesR.retrievalQuery, retrievalMatches: citesR.retrievalMatches, answerForm: citesR.answerForm, inheritedHits: inherited, citeHits: citesFinal,
+          relevanceConfirmedIds: citesR.relevanceConfirmedIds,
           replyTo: msg.id, replyToTs: msg.timestamp,
         }
         const reply = await say(userMsg, sayOpts)
@@ -2797,10 +2757,10 @@ async function main() {
           break
         }
         if (/^⚠️/.test(reply)) {
-          // 非致命失败（网络/截断/空流）：status=failed → 下一轮/下次启动仍会重试；
-          // 歇 60s 再继续，避免对着一台坏掉的 API 热循环。
+          // 非致命失败（网络/截断/空流）：status=failed → 等待用户手动重试；
+          // 不再自动重发这一轮。
           markMessage(msg.id, { status: 'failed', error: String(reply).slice(0, 200) })
-          queuePausedUntil = Date.now() + RETRY_PAUSE_MS
+          // 失败后等待用户手动重试。
           break
         }
         markMessage(msg.id, { status: 'ok' })
@@ -2814,14 +2774,19 @@ async function main() {
       }
     } catch (e) { console.log(`⚠️ ${e.message}\n`) }
     busy = false
+    embeddingUserBusy = false
+    embeddingTraining.notifyIdle()
   }, 300)
 
   async function shutdown() {
+    embeddingUserBusy = true
+    const trainingStopped = embeddingTraining.close()?.catch(e => console.log(`⚠️ 本地训练未完成，保留当前模型与反馈: ${e.message}`))
     clearInterval(poller)
     // 若正在调 LLM，等它收尾再固化，避免并发写 profile
     let waited = 0
     while (busy && waited < 15000) { await sleep(100); waited += 100 }
     try { await saveSessionMemory({ minMsgs: 2 }) } catch (e) { console.log(`⚠️ 记忆固化失败: ${e.message}`) }
+    await trainingStopped
     // 关闭不做收口固化：进行中的讨论留在栈里（已实时保存），下次恢复
     closeChatStore()
     console.log('👋 共读会话结束。')

@@ -79,15 +79,20 @@ test('描述逐条查找、同节点合并；重启不用重算，改描述只�
   await cold.waitForIndex()
   assert.deepEqual(requests, [['first', 'duplicate', 'other']])
   const restarted = createGraphVectorSearch({ cacheFile, fetchImpl })
-  assert.deepEqual((await restarted.search('query', restarted.prepare(nodes, config))).map(n => n.id), ['A', 'B'])
+  const matches = await restarted.search('query', restarted.prepare(nodes, config))
+  assert.deepEqual(matches.map(n => n.id), ['A', 'B'])
+  assert.equal(matches[0].matchedText, 'first')
+  assert.ok(Math.abs(matches[0].score - 40 / Math.sqrt(1601)) < 1e-6)
+  assert.equal(matches[1].matchedText, 'other')
+  assert.ok(Math.abs(matches[1].score - 0.6) < 1e-6)
   nodes[0].descriptions = ['edit']
   assert.equal(restarted.prepare(nodes, config), null)
   await restarted.waitForIndex()
-  assert.deepEqual((await restarted.search('query', restarted.prepare(nodes, config))).map(n => n.id), ['B'])
+  assert.deepEqual((await restarted.search('query', restarted.prepare(nodes, config))).map(n => n.id), ['A', 'B'])
   assert.deepEqual(requests, [['first', 'duplicate', 'other'], ['query'], ['edit'], ['query']])
 })
 
-test('0.48 门槛和 8 条上限分开生效，超额时按每个节点的最高分取舍', async () => {
+test('不设分数门槛，取最高分八个节点；不足八个全取，负分也不提前过滤', async () => {
   const vector = score => [score, Math.sqrt(1 - score ** 2)]
   const embeddings = {
     above: vector(0.4848), below: vector(0.479), moderate: vector(0.6), strong: [1, 0], query: [1, 0], unrelated: [-1, 0],
@@ -108,9 +113,10 @@ test('0.48 门槛和 8 条上限分开生效，超额时按每个节点的最高
   await search.waitForIndex()
   const prepared = search.prepare(nodes, config)
   const sixNodes = search.prepare(nodes.slice(0, 7), config)
-  assert.deepEqual((await search.search('query', sixNodes)).map(n => n.id), ['above', 'strong-0', 'strong-1', 'strong-2', 'strong-3', 'strong-4'])
+  assert.deepEqual((await search.search('query', sixNodes)).map(n => n.id), ['above', 'below', 'strong-0', 'strong-1', 'strong-2', 'strong-3', 'strong-4'])
   assert.deepEqual((await search.search('query', prepared)).map(n => n.id), [...Array.from({ length: 7 }, (_, i) => `strong-${i}`), 'multiple'])
-  assert.deepEqual(await search.search('unrelated', prepared), [])
+  assert.deepEqual((await search.search('unrelated', prepared)).map(n => n.id),
+    ['above', 'below', 'strong-0', 'strong-1', 'strong-2', 'strong-3', 'multiple', 'moderate'])
 })
 
 test('服务返回重复的序号时拒绝整批，避免把向量配到错误描述上', async () => {
@@ -118,7 +124,7 @@ test('服务返回重复的序号时拒绝整批，避免把向量配到错误�
   await assert.rejects(requestEmbeddings(config, ['a', 'b'], fetchImpl), /向量序号无效/)
 })
 
-test('本地模型按 0.59 筛选，不读取已有的云端向量，也不访问云端接口', async (t) => {
+test('本地模型不按旧门槛过滤，不读取已有的云端向量，也不访问云端接口', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coread-local-vectors-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const cacheFile = path.join(dir, 'cache.json')
@@ -132,6 +138,7 @@ test('本地模型按 0.59 筛选，不读取已有的云端向量，也不访�
   const requests = []
   const local = createGraphVectorSearch({ cacheFile, fetchImpl: () => assert.fail('不应调用云端'), localEmbedding: {
     ...localGraphEmbedding,
+    snapshot: undefined, // 本例用下面的确定性向量替代真实模型。
     embed: async (input) => {
       requests.push(input)
       return input.map(text => {
@@ -142,6 +149,6 @@ test('本地模型按 0.59 筛选，不读取已有的云端向量，也不访�
   } })
   assert.equal(local.prepare(nodes), null)
   await local.waitForIndex()
-  assert.deepEqual((await local.search('query', local.prepare(nodes))).map(node => node.id), ['near'])
+  assert.deepEqual((await local.search('query', local.prepare(nodes))).map(node => node.id), ['near', 'far'])
   assert.deepEqual(requests, [['near', 'far'], ['query']])
 })

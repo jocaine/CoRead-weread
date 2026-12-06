@@ -8,9 +8,9 @@
   },
   "scripts": {
     "start": "node --env-file-if-exists=../data/config/env index.js",
-    "test": "node --test",
-    "test:once": "node --test --test-reporter=spec",
-    "test:watch": "node --test --watch",
+    "test": "node --test test/*.test.js",
+    "test:once": "node --test --test-reporter=spec test/*.test.js",
+    "test:watch": "node --test --watch test/*.test.js",
     "smoke": "node --env-file-if-exists=../data/config/env scripts/smoke-topicize.mjs",
     "smoke:stack": "node --env-file-if-exists=../data/config/env scripts/smoke-stack.mjs",
     "judge:real": "node --env-file-if-exists=../data/config/env scripts/judge-real.mjs",

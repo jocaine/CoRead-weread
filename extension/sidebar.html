@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <title>CoRead 共读</title>
   <style>
+    .retry-answer { display: block; margin-top: 12px; padding: 5px 12px; border: 1px solid #b9c8bb; border-radius: 6px; color: #33583b; background: #f4f8f4; cursor: pointer; }
+    .retry-answer:disabled { opacity: .6; cursor: default; }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     /* AI-019：全局细滚动条——所有滚动容器统一：细(6px) + 半透明浅色圆角 thumb，轨道透明。
        #jump-fab-btn 原有隐藏规则（display:none / scrollbar-width:none）特异性更高，不受影响。 */
@@ -3695,6 +3697,8 @@
   <script src="graph-orbit.js"></script>
   <!-- 模型 API 弹窗的预设联动（2026-10-21）：必须在 sidebar.js 之前，它要给 window.CoreadApiPresets 赋值 -->
   <script src="api-presets.js"></script>
+  <link rel="stylesheet" href="reply-comments.css">
+  <script src="reply-comments.js"></script>
   <script src="sidebar.js"></script>
 </body>
 </html>

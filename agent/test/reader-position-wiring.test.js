@@ -66,7 +66,11 @@ test('记录里除了"第几页"还存**页内比例** frac（老记录按 0 兼
   const save = bodyOf(SRC, 'async function saveRecord()')
   assert.ok(/page:\s*pos\.page/.test(save) && /frac:\s*pos\.frac/.test(save),
     '记录里少了 frac → 又变成"只记到第几页"')
-  assert.ok(/const pos = currentPosition\(\)/.test(save), '保存的位置必须来自 currentPosition()')
+  const schedule = bodyOf(SRC, 'function scheduleSave()')
+  assert.ok(/pos: state\.restore \? state\.restore\.pos : currentPosition\(\)/.test(schedule),
+    '排队时必须记住当前位置，页面隐藏后不能重新量第一页')
+  assert.ok(/const pos = \(pending && pending\.pos\) \|\| currentPosition\(\)/.test(save),
+    '保存应优先采用排队时的位置，直接调用时才现场测量')
   // 恢复侧：老记录没有 frac 时要当成 0（= 旧行为"回到那一页顶端"），不能变成 NaN
   const load = bodyOf(SRC, 'async function loadDocument')
   assert.ok(/frac:\s*saved\.frac/.test(load), '恢复时没把 frac 交给 restorePosition')

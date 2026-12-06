@@ -21,8 +21,11 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { createHash } from 'node:crypto'
+import { createLocalGraphEmbedding, LOCAL_EMBEDDING_FILES } from '../lib/local-embedding.js'
+import { createEmbeddingTraining } from '../lib/embedding-training.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(__dirname, '..', '..')
@@ -67,6 +70,8 @@ function makeNewZip(srcDir, zipPath) {
   w(path.join(srcDir, 'internal', 'node.exe'), 'FAKE-NODE-NEW')
   w(path.join(srcDir, 'internal', 'agent', 'index.js'), '// new agent')
   w(path.join(srcDir, 'internal', 'receiver', 'index.js'), '// new receiver')
+  w(path.join(srcDir, 'internal', 'agent', 'models', 'local-training', 'python', 'python.exe'), 'NEW-TRAINING-RUNTIME')
+  w(path.join(srcDir, 'internal', 'agent', 'models', 'local-training', 'model', 'model.safetensors'), 'NEW-GENERIC-BASE')
   w(path.join(srcDir, 'extension', 'manifest.json'), JSON.stringify({ manifest_version: 3, name: 'CoRead — AI 共读', version: '1.0.1', description: '微信读书划线共读、框选与划词翻译' }))
   w(path.join(srcDir, 'extension', 'sidebar.js'), '// new sidebar')
   w(path.join(srcDir, 'assets', 'icons', 'coread.ico'), 'new-ico')
@@ -81,13 +86,31 @@ function makeNewZip(srcDir, zipPath) {
   assert.equal(r.status, 0, '造测试 zip 失败：' + (r.stderr || r.stdout))
 }
 
-test('升级脚本：清掉旧版本残留、不碰用户数据、落成新版本', () => {
+test('升级脚本：保留全部个人模型文件，新运行组件继续使用和训练最新个人权重', async () => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'coread-update-test-'))
   const install = path.join(work, 'CoRead-old')
   const src = path.join(work, 'newpkg')
   const zip = path.join(work, 'CoRead-1.0.1-portable.zip')
   try {
     makeOldInstall(install)
+    const trainingDir = path.join(install, 'data', 'profile', 'embedding-training')
+    const latestModel = path.join(trainingDir, 'versions', 'personal-two', 'model')
+    const putModel = (dir, name) => {
+      for (const file of [...Object.keys(LOCAL_EMBEDDING_FILES), 'model.safetensors']) w(path.join(dir, file), Buffer.from(`${name}:${file}\0\xff`, 'utf8'))
+    }
+    for (const version of ['personal-one', 'personal-two']) {
+      putModel(path.join(trainingDir, 'versions', version, 'model'), version)
+      w(path.join(trainingDir, 'versions', version, 'job.json'), JSON.stringify({ parent: 'old-program-path', version }))
+      w(path.join(trainingDir, 'versions', version, 'worker.log'), 'previous worker output\n')
+    }
+    w(path.join(trainingDir, 'active.json'), JSON.stringify({ version: 'personal-two', trainedThrough: 2, recipeId: 'previous-recipe' }))
+    w(path.join(trainingDir, 'diagnostics.jsonl'), '{"stage":"previous-training"}\n')
+    const feedback = Array.from({ length: 4 }, (_, i) => ({ seq: i + 1, question: '问题 ' + i, trainingQuery: '检索问题 ' + i,
+      points: [{ id: 'A', matchedText: '相关材料', related: true }, { id: 'B', matchedText: '无关材料', related: false }] }))
+    w(path.join(trainingDir, 'feedback.jsonl'), feedback.map(r => JSON.stringify(r)).join('\n') + '\n')
+    const filesOf = dir => Object.fromEntries(fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter(e => e.isFile())
+      .map(e => { const file = path.join(e.parentPath, e.name); return [path.relative(dir, file), fs.readFileSync(file)] }))
+    const savedTraining = filesOf(trainingDir)
     makeNewZip(src, zip)
 
     const r = ps(['-File', UPDATE_PS1, '-Root', install, '-Zip', zip])
@@ -125,6 +148,41 @@ test('升级脚本：清掉旧版本残留、不碰用户数据、落成新版�
     // ④ 留痕：升级日志要写上（出问题时有据可查）
     const log = fs.readFileSync(path.join(install, 'logs', 'update.log'), 'utf8')
     assert.match(log, /update 1\.0\.0 -> 1\.0\.1/, '升级日志应记下版本变化')
+
+    assert.deepEqual(filesOf(trainingDir), savedTraining, '全部模型、浮点权重、配置、反馈和登记必须逐字节保留')
+    const runtimeDir = path.join(install, 'internal', 'agent', 'models', 'local-training')
+    const newBase = path.join(runtimeDir, 'model')
+    assert.equal(fs.readFileSync(path.join(runtimeDir, 'python', 'python.exe'), 'utf8'), 'NEW-TRAINING-RUNTIME')
+    assert.equal(fs.readFileSync(path.join(newBase, 'model.safetensors'), 'utf8'), 'NEW-GENERIC-BASE')
+    const loader = async dir => {
+      assert.equal(dir.includes(path.join('versions')), true, '应加载个人模型而非新包通用模型')
+      return async texts => ({ tolist: () => texts.map(() => Array.from({ length: 512 }, (_, j) => j === 0 ? 1 : 0)) })
+    }
+    const embedding = createLocalGraphEmbedding({ trainingDir, checkpointDir: newBase, baseDir: newBase, loader })
+    assert.equal(embedding.trainedThrough, 2)
+    assert.equal(embedding.checkpointDir, latestModel)
+    await embedding.embed(['升级后的检索'])
+    let idle = false, workerCalls = 0
+    const training = createEmbeddingTraining({ embedding, dir: trainingDir, runtimeDir, minQuestions: 2, canTrain: () => idle,
+      runWorker: async jobFile => {
+        workerCalls++
+        const job = JSON.parse(fs.readFileSync(jobFile, 'utf8'))
+        assert.equal(job.parent, latestModel, '继续训练必须以用户第二轮权重为父模型')
+        assert.equal(job.parentRecipeId, 'previous-recipe')
+        assert.equal(job.parentFloatWeightHash, createHash('sha256').update(fs.readFileSync(path.join(latestModel, 'model.safetensors'))).digest('hex'))
+        assert.deepEqual(job.records.map(r => r.seq), [3, 4], '已训练反馈不能重跑，未训练反馈不能漏掉')
+        putModel(job.output, 'personal-three')
+      } })
+    try {
+      assert.equal(training.pendingQuestions, 2)
+      idle = true
+      assert.equal(await training.trainNow(), true)
+      assert.equal(workerCalls, 1)
+      assert.equal(embedding.trainedThrough, 4)
+      assert.notEqual(embedding.checkpointDir, newBase)
+      assert.notEqual(embedding.checkpointDir, latestModel)
+      assert.deepEqual(fs.readFileSync(path.join(latestModel, 'model.safetensors')), savedTraining[path.join('versions', 'personal-two', 'model', 'model.safetensors')])
+    } finally { await training.close(); embedding.dispose() }
   } finally {
     fs.rmSync(work, { recursive: true, force: true })
   }
@@ -151,6 +209,38 @@ test('升级脚本：递进来一个不是 CoRead 包的 zip —— 拒绝，且
     assert.ok(fs.existsSync(path.join(install, 'internal', 'tray.ps1')), '老程序文件不能被删')
     assert.equal(fs.readFileSync(path.join(install, 'data', 'sessions', 'chat.db'), 'utf8'), 'USER-CHAT-DB-BYTES', '数据不能被删')
   } finally {
+    fs.rmSync(work, { recursive: true, force: true })
+  }
+})
+
+test('升级脚本：agent 已退出但随包 Python 仍运行时，中止替换并保留个人权重', async () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'coread-update-worker-'))
+  const install = path.join(work, 'CoRead'), src = path.join(work, 'newpkg'), zip = path.join(work, 'new.zip')
+  let worker
+  try {
+    makeOldInstall(install)
+    const weight = path.join(install, 'data', 'profile', 'embedding-training', 'versions', 'personal', 'model', 'model.safetensors')
+    w(weight, 'USER-FLOAT-WEIGHTS')
+    makeNewZip(src, zip)
+    // 用独立进程模拟遗留训练进程的可执行文件路径，不启动真实训练或接触当前用户目录。
+    const python = path.join(install, 'internal', 'agent', 'models', 'local-training', 'python', 'python.exe')
+    const ready = path.join(work, 'worker-ready')
+    fs.mkdirSync(path.dirname(python), { recursive: true })
+    fs.copyFileSync(process.execPath, python)
+    worker = spawn(python, ['-e', `require('fs').writeFileSync(${JSON.stringify(ready)},'ready');setInterval(()=>{},1000)`], { windowsHide: true, stdio: 'ignore' })
+    for (let i = 0; i < 100 && !fs.existsSync(ready); i++) await new Promise(resolve => setTimeout(resolve, 50))
+    assert.ok(fs.existsSync(ready), '模拟训练进程须实际启动')
+    const r = ps(['-File', UPDATE_PS1, '-Root', install, '-Zip', zip])
+    assert.notEqual(r.status, 0)
+    assert.match((r.stdout || '') + (r.stderr || ''), /本地训练进程/)
+    assert.equal(fs.readFileSync(path.join(install, 'internal', 'agent', 'index.js'), 'utf8'), '// old agent')
+    assert.equal(fs.readFileSync(weight, 'utf8'), 'USER-FLOAT-WEIGHTS')
+  } finally {
+    if (worker && worker.exitCode === null) {
+      const closed = new Promise(resolve => worker.once('close', resolve))
+      worker.kill()
+      await closed
+    }
     fs.rmSync(work, { recursive: true, force: true })
   }
 })

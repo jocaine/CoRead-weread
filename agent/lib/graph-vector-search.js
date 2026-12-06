@@ -4,8 +4,6 @@ import { writeFileAtomic } from './atomic-write.js'
 
 const BATCH_SIZE = 10
 const CONCURRENCY = 3
-// 余弦相似度的门槛。查询和描述都已归一化，越接近 1 表示越相似。
-const MIN_SIMILARITY = 0.48
 export const MAX_CANDIDATES = 8
 const RETRY_DELAY = 60_000
 
@@ -66,10 +64,15 @@ function readCache(file, namespace) {
 
 export function createGraphVectorSearch({ cacheFile, fetchImpl = fetch, localEmbedding, log = () => {} } = {}) {
   let active
-  const threshold = localEmbedding?.threshold ?? MIN_SIMILARITY
-  const embed = (config, input) => localEmbedding
-    ? localEmbedding.embed(input)
-    : requestEmbeddings(config, input, fetchImpl)
+  const embed = (state, input) => state.embedding
+    ? state.embedding.embed(input)
+    : requestEmbeddings(state.config, input, fetchImpl)
+  function releaseRetired(state) {
+    if (state?.retired && !state.pending && !state.searches) {
+      state.embedding?.dispose?.()
+      state.embedding = null
+    }
+  }
 
   // 启动/图变动时在后台补算；回答前用 ready 等待准备完整。
   function prepare(nodes, config) {
@@ -78,7 +81,9 @@ export function createGraphVectorSearch({ cacheFile, fetchImpl = fetch, localEmb
       ? JSON.stringify([1, 'local', localEmbedding.id])
       : JSON.stringify([1, config.embedBase, config.embedModel])
     if (!active || active.namespace !== namespace || active.config?.embedKey !== config?.embedKey) {
-      active = { namespace, config, vectors: readCache(cacheFile, namespace), pending: null, retryAt: 0, error: null }
+      if (active) { active.retired = true; releaseRetired(active) }
+      active = { namespace, config, embedding: localEmbedding?.snapshot?.() ?? localEmbedding,
+        searches: 0, vectors: readCache(cacheFile, namespace), pending: null, retryAt: 0, error: null }
     }
     const state = active
     const inputs = new Map()
@@ -88,7 +93,7 @@ export function createGraphVectorSearch({ cacheFile, fetchImpl = fetch, localEmb
       for (const text of graphSearchTexts(node)) {
         const hash = keyOf(text)
         inputs.set(hash, text)
-        entries.push({ node, hash })
+        entries.push({ node, hash, text })
       }
     }
     const missing = [...inputs].filter(([hash]) => !state.vectors.has(hash))
@@ -105,7 +110,7 @@ export function createGraphVectorSearch({ cacheFile, fetchImpl = fetch, localEmb
             next += BATCH_SIZE
             const batch = missing.slice(from, from + BATCH_SIZE)
             try {
-              const vectors = await embed(config, batch.map(([, text]) => text))
+              const vectors = await embed(state, batch.map(([, text]) => text))
               dims ??= vectors[0].length
               if (vectors[0].length !== dims) {
                 state.vectors.clear()
@@ -129,36 +134,40 @@ export function createGraphVectorSearch({ cacheFile, fetchImpl = fetch, localEmb
         state.error = e
         state.retryAt = Date.now() + RETRY_DELAY
         log(`向量索引暂不可用：${e.message}`)
-      }).finally(() => { state.pending = null })
+      }).finally(() => { state.pending = null; releaseRetired(state) })
     }
     return null
   }
 
   async function search(query, prepared) {
     const { state, entries } = prepared
-    if (!entries.length) return []
-    const [queryVector] = await embed(state.config, [query])
-    const matches = new Map()
-    for (const { node, hash } of entries) {
-      const vector = state.vectors.get(hash)
-      if (vector?.length !== queryVector.length) {
-        state.vectors.clear()
-        throw new Error('查询和索引的向量维数不同，将重建索引')
+    if (state.retired) throw Error('检索模型已切换，请重新准备向量索引')
+    state.searches++
+    try {
+      if (!entries.length) return []
+      const [queryVector] = await embed(state, [query])
+      const matches = new Map()
+      for (const { node, hash, text } of entries) {
+        const vector = state.vectors.get(hash)
+        if (vector?.length !== queryVector.length) {
+          state.vectors.clear()
+          throw new Error('查询和索引的向量维数不同，将重建索引')
+        }
+        let score = 0
+        for (let i = 0; i < vector.length; i++) score += vector[i] * queryVector[i]
+        if (score > (matches.get(node.id)?.score ?? -Infinity)) {
+          matches.set(node.id, { node, score, matchedText: text })
+        }
       }
-      let score = 0
-      for (let i = 0; i < vector.length; i++) score += vector[i] * queryVector[i]
-      if (score >= threshold && score > (matches.get(node.id)?.score ?? -Infinity)) {
-        matches.set(node.id, { node, score })
+      // 同节点取描述的最高分。超额才用分数决定入选名单，交付时仍沿用图里的顺序。
+      let selected = [...matches.values()]
+      if (selected.length > MAX_CANDIDATES) {
+        const strongest = [...selected].sort((a, b) => b.score - a.score).slice(0, MAX_CANDIDATES)
+        const ids = new Set(strongest.map(({ node }) => node.id))
+        selected = selected.filter(({ node }) => ids.has(node.id))
       }
-    }
-    // 同节点取描述的最高分。超额才用分数决定入选名单，交付时仍沿用图里的顺序。
-    let selected = [...matches.values()]
-    if (selected.length > MAX_CANDIDATES) {
-      const strongest = [...selected].sort((a, b) => b.score - a.score).slice(0, MAX_CANDIDATES)
-      const ids = new Set(strongest.map(({ node }) => node.id))
-      selected = selected.filter(({ node }) => ids.has(node.id))
-    }
-    return selected.map(({ node }) => ({ id: node.id, descriptions: graphSearchTexts(node) }))
+      return selected.map(({ node, score, matchedText }) => ({ id: node.id, descriptions: graphSearchTexts(node), score, matchedText }))
+    } finally { state.searches--; releaseRetired(state) }
   }
 
   async function ready(nodes, config) {

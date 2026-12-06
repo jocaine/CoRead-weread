@@ -231,8 +231,16 @@ export class ChatStore {
     return this.db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(id)) || null
   }
 
+  // 只允许失败的问题重新入队；重复点击或已经答完时不重复提交，原引用原样保留。
+  retryFailedReply(replyId) {
+    const reply = this.getMessage(replyId)
+    if (!reply || reply.role !== 'assistant' || reply.status !== 'failed' || !reply.reply_to) return null
+    const changed = this.db.prepare("UPDATE messages SET status = 'pending', error = NULL WHERE id = ? AND role = 'user' AND status = 'failed'").run(reply.reply_to)
+    return changed.changes ? rowToMessage(this.getMessage(reply.reply_to)) : null
+  }
+
   /** 队列：待处理（含失败可重试）的用户消息，按 id 升序 = 到达顺序。 */
-  listPending({ limit = 50, includeFailed = true } = {}) {
+  listPending({ limit = 50, includeFailed = false } = {}) {
     const statuses = includeFailed ? "('pending','failed')" : "('pending')"
     return this.db.prepare(
       `SELECT * FROM messages WHERE role = 'user' AND status IN ${statuses} ORDER BY id ASC LIMIT ?`,

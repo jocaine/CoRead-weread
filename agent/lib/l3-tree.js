@@ -76,7 +76,8 @@ export function buildTraceTree(events = [], meta = {}) {
   let aggregate = ''
   const ensureNode = (kid, fromKid) => {
     if (nodes.has(kid)) return nodes.get(kid)
-    const n = { kid, fromKid: fromKid || '', children: [], ghost: false }
+    const match = (meta.points || []).find(p => p.kid === kid) || {}
+    const n = { ...match, kid, fromKid: fromKid || '', children: [], ghost: false }
     nodes.set(kid, n)
     if (!fromKid) order.push(n)
     else {
@@ -100,7 +101,7 @@ export function buildTraceTree(events = [], meta = {}) {
       const n = ensureNode(e.kid, e.askedBy || e.fromKid || '')
       Object.assign(n, {
         ok: e.ok !== false && e.relation !== undefined,
-        point: e.point || '', depth: e.depth || 0,
+        point: e.point || n.point || '', depth: e.depth || 0,
         materialChars: e.materialChars || 0, truncated: !!e.truncated, ms: e.ms,
         relation: e.relation || '', conclusion: e.conclusion || '',
         task: e.task || '', taskFrom: e.taskFrom || '', body: e.body || '',
@@ -155,6 +156,10 @@ export function buildTraceTree(events = [], meta = {}) {
     }
   }
 
+  // 即使草稿阶段失败，仍保留本轮已经完成的检索证据。
+  for (const p of meta.points || []) if (!nodes.has(p.kid)) {
+    Object.assign(ensureNode(p.kid, ''), { ghost: true, unjudged: true })
+  }
   // 判了"要追"却没跑出报告的（撞兜底闸/调用失败）也要画出来：否则图上看不出"这里还有一枝"
   for (const [kid, p] of pendingKids) {
     if (nodes.has(kid)) continue
@@ -173,6 +178,7 @@ export function buildTraceTree(events = [], meta = {}) {
 
   return {
     question: meta.question || '',
+    retrievalQuery: meta.retrievalQuery || '',
     conv: meta.conv || '',
     stamp: meta.stamp || '',
     draft, tasks: order,
@@ -234,6 +240,11 @@ function linesOf(n) {
     for (const l of wrap(n.text, W(12), 3)) push(l, 12, C.draft.text)
     return out
   }
+  if (n.kind === 'retrieval') {
+    push('改写后的查询', 12, C.draft.sub, true)
+    for (const l of wrap(n.text, W(12))) push(l, 12, C.draft.text)
+    return out
+  }
   if (n.kind === 'answer') {
     const head = n.label || '④ 终稿'
     push(`${head} · ${nf.format(n.chars)} 字`, 12, C.answer.sub, true)
@@ -248,6 +259,10 @@ function linesOf(n) {
     ? (n.unjudged ? '未判' : n.pending ? '未跑' : '未追')
     : ((n.depth ?? 0) === 0 ? '命中' : `来路 ${n.depth} 跳${n.askedBy ? ` · ${n.askedBy} 点题` : ''}`)
   push(`${n.kid} 〔${tag}〕`, 11, n.ghost ? C.ghost.sub : C.none.sub, true)
+  if (n.matchedText && Number.isFinite(n.score)) {
+    push(`相似分数：${n.score.toFixed(4)}（不是概率）`, 11, C.none.sub)
+    for (const l of wrap(`命中说法：${n.matchedText}`, W(11))) push(l, 11, C.none.sub)
+  }
   if (n.ghost) {
     // 被剪掉的枝只留一行：图上要的是"这里断了一枝 + 断的是谁"，不是它的全文
     for (const l of wrap(n.point || '', W(12))) push(l, 12, C.ghost.text)
@@ -345,6 +360,7 @@ export function buildDisplayRoot(tree) {
   const t = tree || {}
   const root = { kind: 'root', text: t.question || '（没有抓到提问）', children: [] }
   const children = []
+  if (t.retrievalQuery) children.push({ kind: 'retrieval', text: t.retrievalQuery })
   const sp = t.draft && t.draft.spine && typeof t.draft.spine === 'object' ? t.draft.spine : {}
   const steps = Array.isArray(sp.steps) ? sp.steps.filter(Boolean) : []
   const hasSpine = Boolean(String(sp.thesis || '').trim() && steps.length)
@@ -406,13 +422,13 @@ function drawNode(n, out) {
 }
 
 /**
- * 全文区：图上放不下的**原文**都在这里（2026-10-24 用户要求：图可以看骨架，但内容要能看全）。
- * 每个课题一块，含：派给它的题、喂进去的材料原文、报告各字段、以及 R4 的输入与终稿全文。
+ * 详情区保留检索证据、草稿、报告和终稿，不重复展示旧讨论的材料原文。
  */
 function renderFullText(t) {
   const pre = (s) => `<pre>${esc(s)}</pre>`
   const block = (title, body, open = true) => `<details class="blk"${open ? ' open' : ''}><summary>${esc(title)}</summary>${body}</details>`
   const parts = ['<section class="full"><h2>全文</h2>']
+  if (t.retrievalQuery) parts.push(block('改写后的查询', pre(t.retrievalQuery)))
 
   if (t.draft?.assignment) parts.push(block('本轮作答范围', pre(t.draft.assignment)))
   if (t.draft && t.draft.raw) parts.push(block(`① R1 草稿（${nf.format(String(t.draft.raw).length)} 字）`, pre(t.draft.raw)))
@@ -422,7 +438,10 @@ function renderFullText(t) {
     const r = []
     const put = (k, v) => { if (v) r.push(`<dt>${esc(k)}</dt><dd>${v}</dd>`) }
     put('课题', esc(n.task || '（没给题）') + (n.taskFrom ? `（${esc(n.taskFrom)} 派）` : ''))
-    put('材料', n.material ? `<span class="dim">${nf.format(n.materialChars)} 字${n.truncated ? '（已截断，模型也只看到这一段）' : ''}</span>${pre(n.material)}` : esc(`${nf.format(n.materialChars)} 字（这一轮没留下材料原文）`))
+    if (n.matchedText && Number.isFinite(n.score)) {
+      put('命中说法', pre(n.matchedText))
+      put('相似分数', esc(String(n.score)) + '（不是概率；节点有多条描述时取最高分）')
+    }
     const rep = []
     if (n.aspect) rep.push(`<b>方面</b>：${esc(n.aspect)}`)
     if (n.refused) rep.push(`<b>🛑 拒绝交付</b>：${esc(n.refuseWhy || '这段没谈过这件事')}（point/alias 与实际内容不符，待修）`)

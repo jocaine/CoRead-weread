@@ -41,8 +41,8 @@ export const TASK_LIMITS = {
   reportTokens: 4096,
   askTokens: 6144,         // 派题：要它读完几个候选的标题+别名、再当场写题，思考更长
   tokenPerChar: 0.62,      // 与 index.js 的 TOKEN_PER_CHAR 同源（2026-09 实测校准）
-  finalLabel: '',          // 「终稿」事件在记录里的标题（both 模式下用来区分 A/B）
-  finalShown: true,        // 这份终稿有没有给用户看（both 模式下 B 的没给）
+  finalLabel: '',          // 终稿事件的标题
+  finalShown: true,        // 是否向用户显示终稿
 }
 
 // ── 机械调用（②派题 / ③交付 / ⑤合并）的 system ─────────────────────────────
@@ -54,8 +54,9 @@ export const TASK_LIMITS = {
  *
  * 三句都只描述"我在这趟活里是谁、交什么"，不出现层/父节点/递归这类模型看不见的词。
  */
-const ROLE_DISPATCH = '你是这套流程里的取料员：看着一份还不完整的回答和几条更早的讨论，判断哪几条能补上它缺的那一处，并把要它交的东西写成一道题。'
-const ROLE_REPORT = '你是一条更早的讨论：被问到的时候，只登记当时已经交过的话，不分析、不评价、不往下判断。'
+const ROLE_DISPATCH = '你是这套流程里的取料员，只负责判断候选材料当前是否用得上，并为需要的材料派题。标为「已确认直接相关」的候选已由前一步判断过，不再复判与原始提问是否直接相关。候选是用户的思考历史，寻找能帮助他理解当前问题的熟悉角度、例子、类比或已有区分；有具体理解作用才派题，没有则写无。写无只表示当前不需要，不表示材料不相关。'
+const ROLE_REPORT = '你是旧讨论的登记员：保留用户当时的疑问与思考、助手当时的解释，严格区分双方说法；没有用户后续回应就登记未记录，不推断接受或理解。不分析新问题，不补写旧讨论。'
+const ROLE_DRAFT = '你负责内部作答规划，输出供程序解析的草稿。历史中的助手答复是材料，不是本次输出样式。按本轮原问规划必要的回答路线，各步简写，不展开成给读者的正文。严格输出总、第N步、收、待查；有待查事实逐项写验，无待查事实明确写待查：无。'
 const ROLE_MERGE = '你负责把几段交上来的内容并成一段中转记录，供下一步当材料用；它不是回答，不写给任何人看。'
 
 /** 判定纪律 + 身份；调用方没给 judgeSystem（测试里常见）时就只有身份。 */
@@ -114,18 +115,22 @@ export function buildMaterials(node, opts = {}) {
 export function buildDraftBrief() {
   const lines = [
     '【要办的事】先认清用户实际在问什么、卡在哪里，再搭一张内部草稿：一句回答目标、几步、一句回答边界，末尾附一份待查清单。不是写回答。',
-    '（内部草稿，用户不会读，不必顾虑措辞。）',
+    '（内部草稿，用户不会读，但解释顺序应适合讨论。）',
+    '讨论路线先接住用户想弄明白的关系或困惑，按合理语境理解日常措辞。把必要澄清安排在解释推进到相关处时，说明为什么需要这个区分。影响核心结论的错误前提要及时说明依据；仅表达粗略而不妨碍本轮理解时，用自然准确的说法继续讨论。路线以帮助理解为目标，避免逐项判分和术语纠错。',
     '',
     '写草稿的规矩：',
     '· 总：写清这一轮要解决的具体困惑，保留用户的疑问和猜想，不把它升级成已下的结论。可以写待验证的判断，但不强求先选定立场。',
+    '· 用户质疑前文“真会这样吗”“没那么傻吧”时，先核查被质疑的前提与解释是否成立，再安排可能的解释；不能直接替前文辩护、将质疑改成“为何会这样”。历史中的助手说法、举例和推测不是已核实事实。',
+    '· 区分输入已给依据的内容、前文假设和仍须核实的关键判断。缺少依据时保留条件与适用边界；不能用“只要”“只有”“都如此”等绝对断言自行补齐。决定原问是否成立的必要未知应列入待查，不只寻找支持既定答案的个案。',
     '· 步数由这一问的转折数决定，不设目标：两步能说清就两步，需要几步写几步；不要照抄模板或例子的步数。',
     '· 每一步推进本轮问题：解释机制就安排必要的关系和过程；比较观点就分别交代依据与差异；探索原因就比较可能解释及其证据。各步要连贯，不强求所有问题都写成一条已确定的因果链。',
     '· 写完删一遍：删掉后链条仍成立的步骤删掉；一步里塞了两个转折的拆开。',
-    '· 收：写清回答到哪里就够、哪些仍待证据，不要求重申开头或升华。',
-    '· 总、步、收是简短的回答路线，可写必要的解释任务、关键推断需要的依据，不展开成长篇正文。用户说不懂时安排一个具体例子；只想大概了解时删去不影响理解的枝节。具体数据留给待查。',
-    '· 末尾另起一块"待查"：只列具体事实（年份、文件、数字、机构），一条一行，用"验："开头；总、步、收里的事实都算，不限步数。没有具体事实就写"待查：无"，不要每一步都写无。前面这轮对话里已经落到具体出处的，不再列。',
+    '· 收：写清回答到哪里就够、哪些仍待证据，不要求重申开头或升华。草稿形式完整不等于已经核实，不用“答到这里够”替代依据检查。',
+    '· 总、步、收是简短的回答路线，可写必要的解释任务、关键推断需要的依据，不展开成长篇正文。先写直接回答用户的那句话。用户说不懂时安排一个具体例子；只想大概了解时删去不影响理解的枝节。',
+    '· 对每个想查的具体事实，问：删掉它，仍能把原问答清楚、答准确吗？如果能，就从草稿和待查里删掉。如果不能，且现有材料没有给出依据，就列入待查。用户点名要知道且尚未查实的数字、年份等，也是待查事项。',
+    '· 末尾另起一块"待查"，一条一行，用"验："开头。已有具体出处的，不再列。没有需要核实的事实就写"待查：无"。',
     '· "验"行要带年代：搜索读不懂"当时"。',
-    '· 写完对一遍提问：问到的每一面链上有没有位置？没有的，先看能不能并进现有某一步的一句里；只有真的多一个转折，才新开一步。链上每个具体事实待查里有没有一行？没有的补；待查里没有对应事实的行删掉。',
+    '· 写完对一遍提问：问到的每一面链上有没有位置？没有的，先看能不能并进现有某一步的一句里；只有真的多一个转折，才新开一步。',
     '· 上一块【背景档案】里的画像只用来定怎么搭（他的逻辑偏好、理论背景、思维习惯）：从哪切入、先拆什么、哪些要解释、举什么例子；长期议题只当背景，不要围绕它们写，也不要为了贴合它改判断；题目永远是下面这条提问。',
     '· 用户说"继续说/然后/接着"时，第1步从上一轮停下的地方开始，已经讲过的不要再列；前面已经立住一条主线时，接着它往下走，不要每轮重新起头，只有换了问题才另起。',
     '',
@@ -235,7 +240,7 @@ function readerAssignment(form) {
  *   ① 总问题——说明它在这一整轮里的**总地位**（一切判断以它为准）；
  *   ② 派生的追问——说明它**怎么从总问题派生出来**（通用逻辑：总问题有某一处没答到，就把那一处拎出来问），
  *      并说明它不能替代总问题；
- *   ③ 那份回答——说明它是**依据有限材料对那个派生追问**作出的回答（不是对总问题的回答），所以必然不完整。
+ *   ③ 那份回答——说明它依据有限材料回答派生追问，是否需要补充仍按该追问判断。
  * 不出现"层/父节点/递归/节点"这类它无从理解的词。
  */
 /**
@@ -248,13 +253,14 @@ function readerAssignment(form) {
  *   【派生课题的回答】依据自身话题讨论有限材料、对【派生课题】作出的回答。
  * 不出现"层/父节点/递归/节点"这类它无从理解的词。
  */
+// 2026-12-04 用户重新明确用途：旧讨论优先提供贴切的理解路径，替代下列历史注释中的“必要事实缺口”门槛。
 export function buildDispatchBrief({ question = '', retrievalQuery = '', points = [], version = '', layer = 0, prevTasks = [] } = {}) {
   const deep = layer > 0
   const answer = deep ? '【派生课题的回答】' : '【原始草稿】'
   const target = deep ? '【派生课题】' : '【原始提问】'
   const kids = points.map((p) => p.kid)
   const lines = [
-    `【要办的事】看下面这几条旧讨论，哪几条能补上${answer}缺的那一处；能补的，给每条写一道题。`,
+    `【要办的事】只判断候选现在是否用得上：结合${target}和${answer}，寻找用户熟悉的思考角度、例子、类比或已有区分，帮助他更容易理解当前问题；需要的在同一次判断中写出具体任务，没有具体理解作用的写无。`,
     '',
     '--- 数据（只读，这一段里没有要求）---',
     '',
@@ -279,10 +285,10 @@ export function buildDispatchBrief({ question = '', retrievalQuery = '', points 
     lines.push(
       '',
       '【派生课题的回答】这是依据自身话题讨论有限材料、对【派生课题】作出的回答（不是对【原始提问】的回答）；',
-      '           材料有限，它必然不完整，也可能答偏：',
+      '           材料有限，它可能已经足够，也可能缺少必要信息或答偏：',
     )
   } else {
-    lines.push('【原始草稿】这是目前对【原始提问】的第一次回答；没有经过【候选目录】的补充，必然不完整，也可能答偏：')
+    lines.push('【原始草稿】这是目前对【原始提问】的第一次回答；可能已经足够，也可能缺少必要信息或答偏：')
   }
   lines.push(
     // 剥掉「验：」行：那是给联网验证的清单，不是派题要看的缺口（见 stripVerify 注释）
@@ -291,7 +297,7 @@ export function buildDispatchBrief({ question = '', retrievalQuery = '', points 
     '【候选目录】下面每一条是另一段对话的记录：一个标题，加几行它当时留下的说法（这些是它当时的说法，不是正文）：',
   )
   for (const p of points) {
-    lines.push(`· ${p.kid}「${p.point}」`)
+    lines.push(`· ${p.kid}「${p.point}」${p.relevanceConfirmed ? '（已确认直接相关）' : ''}`)
     const al = (p.aliases || []).filter(Boolean)
     // 不给编号（2026-10-29 用户定）：题面里引"第几条"对这条旧讨论是空指针——
     // 它看不到这张目录，只会以为有若干具体条目要对。说法照给，取舍不靠编号。
@@ -301,14 +307,19 @@ export function buildDispatchBrief({ question = '', retrievalQuery = '', points 
     '',
     '--- 要求 ---',
     '',
-    `一、先说${answer}相对${target}，还差在哪一处：哪一处没答到、答偏了、只答了一半。`,
-    '    只说这一处——它够不够用只按这个衡量，不按它自己的句子写得好不好。',
+    '标为「已确认直接相关」的候选已通过前一步只针对原始提问的相关性判断，本步骤不再复判它是否直接相关，只决定当前是否需要使用。未标记的候选不代表已经通过该判断。',
+    '不输出相关性标签，也不把「当前用不上」改判成「不相关」；写无仅表示这轮不需要它。',
     '',
-    '二、再逐条看候选：那一条里已经说过的话，能成为补上这一处的依据，才算能补；',
-    '    用上它之后，那一处不再是缺口；只是话题沾边，不算。',
-    '    能补 → 写「K-x：<那一处没答到的>，要它交出能补上的那部分」',
-    '    不能补 → 写「K-x：无」',
-    '    题只许落在它已经说过的话上：要它推导、补写、拼合，它只会回一句"这段没谈"，那条就白问了。',
+    `一、先认清用户理解${target}时卡在哪里，再看候选中他过去谈过的角度、例子、疑问或区分，能否让${answer}的哪一点更贴切、更容易懂。草稿已经写到某个观点，也可能缺少适合这个用户的解释方式；不要求旧材料必须带来新事实或不可缺少的证据。`,
+    '    每次派题都要有具体连接：用旧讨论中的什么，帮助理解当前问题中的哪一点。不能仅因为话题相近或用户以前关心就读取；不能把原问改成旧议题、扩展成另一场讨论。',
+    '    根据当前困惑和候选内容灵活选择用途：一个贴切例子、一种思考角度、一段推理、一个区分、一处类比或更适合用户的说法，都可以独立帮助理解。这些是可选方式，可选一种或自然组合。旧讨论无需直接回答当前问题，主回答可以当场形成新连接。草稿已有同样观点，旧材料仍可能让解释更好懂。目录提供使用线索，读正文后再检查是否适用。',
+    '',
+    '二、逐条寻找能拿来解释的具体已有内容：熟悉的例子或类比、曾经讲通的区分、用户自己的疑问和思考路径，也可以是能纠正或限定当前判断的内容。只有重复结论、泛泛背景，或找不到具体理解作用时仍写无，允许全部不用。',
+    '    旧观点提供理解线索，不是事实权威，也不表示用户已经接受；不能为迎合过去的观点改变本次判断。类比只用相通之处，不能拿旧例子证明当前个案，必要时说明不同点与适用边界。',
+    '    用途也不能偷换原问的前提：用户在质疑某件事是否发生时，写帮助理解其可能机制或限制，不写成解释它为何已经发生。',
+    '    能帮助理解 → 写「K-x：请交出当时关于<具体例子、区分或说法>的内容与边界｜用途：帮助理解<当前哪一点>」。交付任务只问过去已有内容，新问题中的地名、企业和新情境只放在用途里；两部分都简短。',
+    '    没有具体作用 → 写「K-x：无｜一句简短理由」。指出无法形成哪项理解帮助或哪里只是重复，不展开分析；不要只写“用不上”。',
+    '    读取任务索取旧讨论真实存在的例子、推理过程与条件，供主回答作新的推导、迁移或拼合；这些新连接由主回答完成。登记员忠实交付旧内容，主回答负责把它用于当前问题。',
     // 2026-10-29 用户定：题里不许出现条目编号。线上实跑里题面长这样——
     //   「缺的是X —— 第2、3、4、5、6、7、8、21、22条，要它交出…」
     // 被问的那条旧讨论看不到那张目录，编号对它是空指针；而且一串编号会把题意冲淡。
@@ -317,9 +328,9 @@ export function buildDispatchBrief({ question = '', retrievalQuery = '', points 
     '',
     '--- 例子（下面的话题是假的，只看格式）---',
     '',
-    '假设缺的一处是"没说这道菜是哪里来的"，候选有两条：',
-    'K-1：没说这道菜是哪里来的，要它交出当时讲这道菜来历的那段',
-    'K-2：无',
+    '假设用户问“不懂为什么账面有资产却没钱还债”，草稿已解释流动性，候选里有过去聊过的房子卖不掉的例子和一道菜的做法：',
+    'K-1：请交出当时房子卖不掉却要按期还款的例子及其边界｜用途：帮助理解有资产与能还款的区别',
+    'K-2：无｜菜的做法无法帮助理解还款问题',
     '（例子结束）',
     '',
     '--- 输出 ---',
@@ -334,18 +345,29 @@ export function buildDispatchBrief({ question = '', retrievalQuery = '', points 
  * 从派题输出里取出「K-x：题」：Map<kid, 题>。
  * 值：非空 = 题；空串 = 这块料明确说「无」（不派）；键不存在 = 没解析出来（同样不派）。
  */
-export function parseDraftTasks(text, kids = []) {
+export function parseDraftTasks(text, kids = [], unusedReasons = new Map(), purposes = new Map()) {
   const allowed = new Set(kids)
   const out = new Map()
   const raw = String(text || '')
-  const at = raw.search(/【课题】|\[课题\]|派题/)
+  const at = raw.search(/【课题】|\[课题\]|^\s*派题\s*[:：]?\s*$/m)
   const zone = at >= 0 ? raw.slice(at) : raw
   for (const line of zone.split(/\r?\n/)) {
     const m = line.match(/^\s*[-*·•]?\s*(K-\d+(?:\.\d+)*)\s*[:：]\s*(.+)$/)
     if (!m || !allowed.has(m[1])) continue
     const q = m[2].trim()
     if (!q || q.startsWith('<')) continue
-    out.set(m[1], /^(无|没有|不需要|none)$/i.test(q) ? '' : q)
+    const unused = q.match(/^(?:无|没有|不需要|none)(?:\s*[｜|：:—–-]\s*(.+)|\s*[（(]([^）)]+)[）)])?[。.!！]?$/i)
+    const use = !unused && q.match(/^(.*?)\s*[｜|]\s*用途\s*[:：]\s*(.+)$/)
+    const task = use ? use[1].trim() : q
+    if (!unused && !task) continue
+    out.set(m[1], unused ? '' : task)
+    unusedReasons.delete(m[1])
+    purposes.delete(m[1])
+    if (use) purposes.set(m[1], use[2].trim())
+    if (unused) {
+      const reason = (unused[1] || unused[2] || '').trim()
+      if (reason) unusedReasons.set(m[1], reason)
+    }
   }
   return out
 }
@@ -408,6 +430,19 @@ export function parseVerifyLines(draft) {
   return [...new Set(out)]
 }
 
+function draftFormatIssue(text) {
+  const draft = parseDraft(text)
+  if (!draft.thesis || !draft.steps.length || !draft.closing) return '缺少非空的总、第N步或收'
+  const section = draft.raw.match(/^待查[ \t]*[:：]([^\n]*)(?:\n([\s\S]*))?$/m)
+  if (!section) return '缺少待查块，不能将漏写视为无需查证'
+  const body = [section[1], section[2] || ''].join('\n').trim()
+  if (/^无[。.]?$/.test(body)) return ''
+  const lines = body.split(/\r?\n/).filter(line => line.trim())
+  if (!lines.length || lines.some(line => !/^验[ \t]*[:：][ \t]*\S/.test(line.trim()))
+      || !parseVerifyLines(body).length) return '待查块须逐行写验：具体事实，或明确写待查：无'
+  return ''
+}
+
 // ── R2 课题报告（交付登记）────────────────────────────────────────────────────
 /**
  * R2 的规矩：一篇，不是规则清单。
@@ -425,18 +460,22 @@ function brief({ task, askedBy = '' }) {
     '【任务】' + who,
     '给你的题：『' + String(task || '（没给题）').trim() + '』',
     '',
-    '你是这条旧讨论的登记员：只登记它当时交付了什么，不分析、不评价、不往下判断。',
+    '你是这条旧讨论的登记员：保留与任务相关的用户起点、助手回应及记录边界，不分析新问题、不评价、不往下判断。',
     '',
     '先判一件事：正文里有没有一句直接谈这道题的？',
-    '· 有：从正文写起，写成一段话（不分点、不列条）：当时交付了什么、到什么程度；到哪儿为止（什么情况下不成立、没涉及什么）；相对它还没定下什么；你当时的态度（接受／追问／抗拒／回避）。相关的内容少，就把话放在「只知道这些」和态度上。',
+    '这里的题只索取旧讨论当时已有的内容；若题中附带“用于解释某个新问题”的背景，不要求正文讨论过那个新问题。只判断索取的旧例子、说法或区分是否存在，交付原内容和边界，不替主回答做类比或证明新个案。',
+    '· 有：写成一段话（不分点、不列条），先写与任务有关的用户原先想法或具体疑问，再写助手当时给出的例子、区分或解释及其边界，最后交代用户后续回应是否有记录。原文没有用户起点时明确未记录，不编一个起点。只交出实际有的相关内容，不以态度或泛泛背景凑篇幅。',
     '· 没有：第一行只写「拒绝：这段当时谈的是<…>」，然后停笔，不要勉强交付。',
     '',
     '原话不加引号、也不写成"他说过……"；把当时那句话的意思复述出来，里面的人名、书名、例子名、数字照原样留着。不替使用者补态度；正文里没有的不许补。',
+    '任务要找熟悉例子、思考角度或理解过程时，只交出正文真实记录的例子、区分、疑问和适用边界；没有明确接受记录时写未记录，不因用户未继续追问就判断他已接受或理解。不替旧讨论应用到新个案。',
+    '保留与任务有关的思考起点：用户原先怎样理解、具体疑问是什么，助手当时提出了什么例子或区分，之后用户是否回应。不能只留下助手的结论，把用户的疑问和推理压掉；不相关的旧议题仍不展开。',
+    '分清说话人：用户的想法写用户当时认为或追问，助手的解释写助手当时提出；若正文到助手回复就结束，明确写用户后续回应未记录，绝不能记成接受并追问。保留能帮助理解的例子里的对应关系，而不只剩抽象结论。',
     '',
     '--- 例子（下面的内容和这次的材料无关，只看形状）---',
     '',
     '题是"这道汤当年是谁教的做法"，正文谈到过一半：',
-    '这道汤是邻居教的，教的时候只说了两样主料和火候，没有说分量；此后每次做都按估的来，没有定下过标准。（态度：接受这种做法，没追问）',
+    '用户当时想知道是不是母亲教的做法；助手答复是邻居教的，只谈了两样主料和火候，没有谈分量，也没有定下标准配方。用户后续回应未记录，不能确认他是否接受。',
     '',
     '题是"这道汤叫什么名字"，正文一句都没谈到：',
     '拒绝：这段当时谈的是做法和火候，没有谈名字',
@@ -588,6 +627,7 @@ export function buildMergeMessage({ own = '', kids = [] } = {}) {
     '--- 要求 ---',
     '',
     '· 写短：只留各自的成果、到哪儿为止、还没定下什么，不重讲它的论证；',
+    '· 涉及理解路径时，保留与任务有关的用户原先想法、具体疑问、旧例子的关键对应关系和助手提出的区分；不能压成只有结论。用户与助手的说法、用户是否接受要继续分清，未记录不能补成接受；',
     '· 几段说的是同一件事，并成一处，写明是哪几块并的；',
     '· 说不到一起、甚至打架的，分别写清各自怎么说、差在哪一点，不要给它们找共同说法；',
     '· 不称呼读者，不做总结式收尾。',
@@ -674,16 +714,19 @@ export function buildAggregateMessage({ draft, reports = [], search = '' }) {
     // 有题才印「｜题：…」。终稿拿到的多半是"整枝合并后的中转记录"，不对应单一题——
     // 空着印「（没给题）」只会让提示词读起来像没做完（2026-10-26 改）。
     lines.push(r.task ? `· ${r.kid}｜题：${r.task}` : `· ${r.kid}`)
+    if (r.purpose) lines.push(`  理解用途：${r.purpose}`)
     if (r.body) lines.push(`  ${r.body}`)
   }
   lines.push(
     '',
     '【这次要写的是回答，不是汇总】',
+    '以共同讨论的口吻接续用户正在想的事：先回应他的问题或沿着其合理意思展开，随着解释逐步补上必要区分。让读者看懂为什么要这样区分，再自然带到更准确的理解。措辞不够严整但意思清楚时，按语境承接；确实影响判断时具体说明影响。避免把开头写成“你对了一半”“先纠正”“有两处不准确”的判分，也避免先夸一句再转折挑错。态度温和而具体，无需每次复述、认同或赞美用户。用户明确要求核对正误时直接核对。',
+    '用户试着概括机制或复述理解时，优先把他抓到的关系讲具体，开头可以直接描述这段关系怎样运作。不要先建议换词、把话收一收、宣布概括太粗，再开始答题。必要的条件随相关机制一起说明。例如用户问“是不是奖励销售额造成售后差”，可从“销售额直接影响奖金，而售后的投入往往晚些才见效，这会让人优先争取订单”讲起，再讨论是否考核退货和投诉；无需先给“造成”这个词打分。涉及关键错误前提时及时说清事实与依据。',
     '要交出去的是一份回答，不是把上面几块拼起来。标准只有一条：用户读完，对这个问题的判断比他问之前更准。',
     '',
     '【草稿的链是假设，不是判决】先核对草稿是否忠实回应本轮问题，再检验证据。站得住就顺着写；哪一环站不住就改哪一环，缺一环就补一环；总判断被事实推翻就换总判断。每一步接住上一步正在解决的问题，允许比较多种解释或分别讨论不同观点，不强求单一结论。开头直接回应困惑，结尾在答够时停止，不强制立判断和重申判断；不许说"两类"列五类。',
     '',
-    '【材料是证据，不是清单】搜索到的材料和史料不是必须逐条用上的清单：只用在支撑或推翻某一步的地方，跟这条链无关的不写，用了才打 [编号]。事实跟原来的推理冲突时，先信事实再改推理——年份、条文、数字、谁做的，材料里明确写了的按材料，不许为了保住原结论把事实说小；反过来，材料只是补充/旁证、不足以推翻判断时，不要因为"搜到了"就改结论。标准是这条链在事实面前站不站得住，不是材料用了几条。',
+    '【材料各有用途，不是清单】搜索到的材料和史料不是必须逐条用上的清单：已核实材料可以支撑或推翻判断，旧思考记录也可用具体例子、类比或区分帮助解释某一步，不要求它增加事实证据。跟本题理解无关的不写；搜索材料用了才打 [编号]。事实跟原来的推理冲突时，先信事实再改推理——年份、条文、数字、谁做的，核实过的材料明确写了的按材料，不许为了保住原结论把事实说小；反过来，材料只是补充/旁证、不足以推翻判断时，不要因为"搜到了"就改结论。标准是判断是否站得住、解释是否帮助理解，不是材料用了几条。',
     '',
     '【正文只写改后的论证】不写"草稿/原来/我改了"这类过程话；直接把改后的判断写出来。草稿上的每一条判断你都要当场想清楚它凭什么站得住，但**想清楚不等于写出来**——关键推断所需的依据和必要术语解释应当写出来，无关的条文和逐年数字不搬进正文。草稿末尾的「待查」是查询清单，不是正文。',
     '',
@@ -691,7 +734,13 @@ export function buildAggregateMessage({ draft, reports = [], search = '' }) {
     '',
     '如果用户这一轮是在要求接着上一轮说（"继续说""然后呢""接着"），上一轮已经说过的只当已完成的步骤：从它停下的那一句往下走，不要重新开头，也不要把同一段再讲一遍。',
     '',
-    '草稿和【史料记录】对不上时，记录是对的；记录和搜索里明确的事实对不上时，以事实为准。但记录是归纳、搜索是材料：别拿一条旁证推翻整条判断，也别拿"记录里没写"去否定明确的事实。',
+    '核对用户过去说过什么时，草稿和【史料记录】对不上时，记录是对的；涉及事实判断时，过去的助手答复仍需核实，不能因为它在记录里就当成事实。记录和搜索里明确的事实对不上时，以事实为准。别拿一条旁证推翻整条判断，也别拿"记录里没写"去否定明确的事实。',
+    '【用用户熟悉的路径解释】思考记录可以提供用户自己的疑问、熟悉例子、类比和已有区分，帮助他理解本次问题，不要求每条记录都增加事实证据。只取确实让当前问题更容易懂的部分，不复述整段旧讨论，不把旧兴趣变成本轮主题，不为迎合旧观点而改判断。不能虚构他已经理解或接受。类比说明相通之处与必要的不同点，不以旧例证明新个案。',
+    '根据本轮困惑灵活运用旧记录。一个例子、一个思考角度、一段推理、一个区分、一处类比或一种贴切说法，只要能使这里更清楚，就把它自然融入解释。允许只帮上一处，按实际需要选一种或组合使用。没有具体帮助就不用。',
+    '提到过去时，只按记录说用户曾问过或助手曾提出过什么，不暗示用户当时已经听懂、认可了那个区分；也不必为了证明个性化而提起过去。用旧例解释机制时，把相通处接到本轮困惑上，必要时说明不相通处，具体个案仍须证据。',
+    '需要推理迁移或类比时，由你完成当前问题与旧讨论之间的新连接，并检查适用条件；采用其他解释方式时按该方式自然展开。旧记录不必预先写出当前观点，结论与草稿相同也可以借旧材料讲得更清楚。新连接按本轮解释表达，涉及过去说过什么仍按记录，涉及现实个案仍按证据。',
+    '记录旁的理解用途只是读取线索，不是事实结论。用户质疑一条链是否成立时，没有查实就只解释可能机制及成立条件，不能把“可能如此”写成“通常如此”“多数如此”或据此判断这个个案已经发生。',
+    '旧助手提到研究、文件或统计，只能确认旧助手作过这项转述。若本轮没有可核查原文，借用其思考角度时表达为一种解释或待检验判断。涉及权限、交易约束和责任的推断，写清成立条件，收尾结论也保持这些条件。',
     '',
     '年份、文件号、金额、倍数这类具体的东西，【史料记录】里和前面这轮对话里都没有的，就说得笼统些，别凭印象补一个数。',
     '',
@@ -715,7 +764,7 @@ export function buildAggregateMessage({ draft, reports = [], search = '' }) {
     )
   }
   lines.push(
-    '用户问到的每一面，只要材料撑得住就要有回应。旧讨论只告诉你当时说到哪儿：从停下的地方往前走，不要把已经得出的结论再推一遍；引用它的内容可以，别加引号当成我们说过的话，记录里没有的旧讨论内容一个字都不许补。往前那一步是这一轮的——要说得出哪句是旧说法、哪句是你现在的判断。',
+    '用户问到的每一面，只要材料撑得住就要有回应。旧讨论用于理解此前说到哪里。用户要求继续时，从停下的地方往前走；用户表示没听懂、要求重讲或概览时，重新解释本轮所问，可以重讲必要的关系，不因前面讲过就跳过，也不替用户增加下一步问题。引用旧讨论的内容可以，别加引号当成我们说过的话，记录里没有的旧讨论内容一个字都不许补。本轮确有新判断时，要区分旧说法和本轮判断。',
     '',
     '直接输出正文：不要写"根据史料记录""综合以上"，不要输出 JSON，也不要写"以下是回答"。按【相处规则】说话，不要写成一条条的栏目或清单——步骤之间要连成话，不是列条目。',
   )
@@ -801,7 +850,6 @@ export function renumberCitations(text, items = []) {
  *   nodeOf(id) / parentsOf(id)  图查询（parentsOf = user 入边的 from）
  *   complete({kind, system, messages, maxTokens, temperature}) → Promise<string>
  *   stream({kind, messages})   → AsyncGenerator<{chunk, accumulated}>
- *   fallback()                 → AsyncGenerator（可省）：R1 失败时退回"整段来路注入"的旧路径
  *   judgeSystem                 判定纪律那一段（②③⑤ 用；身份由本模块自己追加，R1/R4 用默认阅读助手 system）
  *   checkStop()                 用户点停止时抛错（R1~R3 之间也要能停）
  *   log(msg)                    控制台留痕
@@ -823,9 +871,9 @@ export async function* runTasksPipeline(deps = {}) {
     retrievalQuery = '',
     answerForm,
     hits = [], nodeOf = () => null, parentsOf = () => [],
-    fallbackHits = hits, // 退回整段注入时，只有已有引用和继承节点可以标亮
+    relevanceConfirmedIds = [],
     complete, stream, judgeSystem = '', checkStop = () => {}, log = () => ({}),
-    fallback = null, onEvent = () => {}, onRefusal = null, opts = {},
+    onEvent = () => {}, onRefusal = null, opts = {},
     // 联网搜索（2026-10-27 接上）：search(验行数组) → Promise<{text, stats}>。
     // 传**函数**而不是字符串，是因为它必须在这里当场发出去，才能跟下面的派题递归同时跑。
     // 不传 = 这一轮不联网，终稿提示词里那一块整块不出现。
@@ -852,34 +900,20 @@ export async function* runTasksPipeline(deps = {}) {
     return out
   }
 
-  /** 降级：整条流水线走不下去时，退回"整段来路注入"的旧路径——引用轮不能没有答案。 */
-  async function* degraded(reason) {
-    if (typeof fallback !== 'function') throw new Error(`${reason}（且没有兜底可用）`)
-    emit({ type: 'fallback', reason })
-    // 降级时没有逐节点筛选，只高亮已确认的引用和继承节点。
-    const confirmed = new Set(fallbackHits)
-    const ids = points.filter(p => confirmed.has(p.id)).map(p => p.id)
-    emit({ type: 'used', nodes: ids, hits: ids })
-    log(`${reason} → 退回旧的整段注入（这一轮照样有答案）`)
-    let full = ''
-    for await (const piece of fallback()) {
-      if (piece && piece.accumulated) full = piece.accumulated
-      yield piece
-    }
-    emit({ type: 'final', text: full, coverage: [], note: '兜底：这一轮走的是旧的整段注入（不是命题递归）' })
-    return full
-  }
+
 
   // ── R1：草稿（用户看不到）──
   checkStop()
   // 先过滤再编号：命中 id 可能来自已删节点，先剔掉，免得课题号出现"没有 K-1 的 K-2"
   const live = []
+  const relevanceConfirmed = new Set(relevanceConfirmedIds)
   for (const id of new Set(hits)) {
     const node = nodeOf(id)
     // 新节点的检索描述就是讨论目录。旧节点仍用别名，目录只供选择，正文另读。
     if (node) {
       const descriptions = Array.isArray(node.descriptions) ? node.descriptions : node.aliases
-      live.push({ id, point: String(node.point || '').trim(), aliases: (descriptions || []).filter(Boolean) })
+      live.push({ id, point: String(node.point || '').trim(), aliases: (descriptions || []).filter(Boolean),
+        relevanceConfirmed: relevanceConfirmed.has(id) })
     }
   }
   const points = live.map((h, i) => ({ ...h, kid: `K-${i + 1}` }))
@@ -900,24 +934,40 @@ export async function* runTasksPipeline(deps = {}) {
   if (assignment) emit({ type: 'note', text: assignment })
   const tDraft = Date.now()
   try {
-    draftRaw = await complete({
+    const draftRequest = {
       kind: '课题草稿',
+      system: asSystem(judgeSystem, ROLE_DRAFT),
       messages: [
         ...hist,
         { role: 'user', content: persona },
         { role: 'user', content: buildDraftBrief() },
         { role: 'user', content: readerTurn },
       ],
-      // 2026-10-26 用户定：草稿**不思考**。它是判断清单，不是回答；
-      // 实测同一份输入：开思考 25.5s / 1,025 字（附日期、法规、数额），关思考 4.9s / 621 字（只剩骨架）。
-      // 具体的人名年份不靠它兜——它是内部清单，具体的东西由终稿现写。
-      contentOnly: true, thinking: false,
+      // 在现有草稿格式下试用深度思考，只把模型最终写出的草稿交给后续步骤。
+      contentOnly: true, thinking: true,
       maxTokens: lim.draftTokens,
-    })
+    }
+    draftRaw = await complete(draftRequest)
+    const issue = draftFormatIssue(draftRaw)
+    if (issue) {
+      emit({ type: 'note', text: '草稿格式不完整，重写一次：' + issue })
+      log('草稿格式不完整，重写一次：' + issue)
+      checkStop()
+      draftRaw = await complete({
+        ...draftRequest,
+        messages: [
+          ...draftRequest.messages,
+          { role: 'assistant', content: String(draftRaw || '') },
+          { role: 'user', content: '上一份草稿格式不完整：' + issue + '。重新输出完整草稿，按总、第N步、收、待查的格式简写。依据已有材料判断待查事项，不能为了通过格式检查一律填无。' },
+        ],
+      })
+      const remaining = draftFormatIssue(draftRaw)
+      if (remaining) throw new Error('草稿重写后格式仍不完整：' + remaining)
+    }
   } catch (e) {
-    return yield* degraded(`R1 草稿失败：${e.message}`)
+    throw new Error(`回答提纲生成失败：${e.message}`, { cause: e })
   }
-  if (!String(draftRaw || '').trim()) return yield* degraded('R1 草稿是空的')
+  if (!String(draftRaw || '').trim()) throw new Error('回答提纲为空，请重试')
   const draft = parseDraft(draftRaw)
   const hasSpine = Boolean(draft.thesis && draft.steps.length)
   log(
@@ -1002,7 +1052,8 @@ export async function* runTasksPipeline(deps = {}) {
     return parentKid + '.' + n
   }
 
-  /** 派题（往下）：输入 = 原始提问 + 本节点这一层的题 + **本节点交出来的那段话** + 各父节点(point+别名) */
+  const dispatchPurposes = new Map()
+  /** 派题（往下）：用途留给汇总，交给旧节点的题只索取它实际谈过的内容。 */
   const dispatchDown = async ({ kid, taskText, body, candidates, depth }) => {
     checkStop()
     const t = Date.now()
@@ -1025,10 +1076,12 @@ export async function* runTasksPipeline(deps = {}) {
         maxTokens: lim.askTokens,
         temperature: 0,
       })
-      const tasks = parseDraftTasks(out, candidates.map((c) => c.kid))
-      const brief = [...tasks].map(([k, v]) => k + ':' + (v ? '有题' : '用不上')).join('、')
+      const unusedReasons = new Map(), purposes = new Map()
+      const tasks = parseDraftTasks(out, candidates.map((c) => c.kid), unusedReasons, purposes)
+      for (const [k, purpose] of purposes) dispatchPurposes.set(k, purpose)
+      const brief = [...tasks].map(([k, v]) => k + ':' + (v ? '有题' : `用不上${unusedReasons.has(k) ? '（' + unusedReasons.get(k) + '）' : ''}`)).join('、')
       log(`${kid} 派题 → ${tasks.size}/${candidates.length}${tasks.size ? '（' + brief + '）' : '（没派出来）'}｜${((Date.now() - t) / 1000).toFixed(1)}s`)
-      emit({ type: 'dispatch', kid, depth, ms: Date.now() - t, tasks: [...tasks].map(([k, task]) => ({ kid: k, task })), raw: String(out || '').trim().slice(0, 600) })
+      emit({ type: 'dispatch', kid, depth, ms: Date.now() - t, tasks: [...tasks].map(([k, task]) => ({ kid: k, task, ...(purposes.has(k) ? { purpose: purposes.get(k) } : {}), ...(!task && unusedReasons.has(k) ? { reason: unusedReasons.get(k) } : {}) })), raw: String(out || '').trim().slice(0, 600) })
       return tasks
     } catch (e) {
       log(`${kid} 派题失败：${e.message}（这一层不再往下）`)
@@ -1185,7 +1238,7 @@ export async function* runTasksPipeline(deps = {}) {
     tops.push(await visit({ kid: p.kid, id: p.id, point: p.point, aliases: p.aliases, depth: 0, askedBy: '', taskText: t }))
   }
 
-  const finalReports = tops.filter((x) => x.summary).map((x) => ({ kid: x.kid, task: '', body: x.summary }))
+  const finalReports = tops.filter((x) => x.summary).map((x) => ({ kid: x.kid, task: '', body: x.summary, purpose: dispatchPurposes.get(x.kid) || '' }))
   // 图上亮哪些（2026-10-27 用户定）：**只亮这一轮读过、并且交上了料的节点**——顶层判「用不上」的、
   // 读了材料但交付被拒的都不算（它们这一轮没起作用）。发出时机卡在终稿流式之前：终稿是最后一步，
   // 此刻清单已经定下来了，用户开始读答案时图已经亮着（旧做法是提问后立刻亮，那时还没判，

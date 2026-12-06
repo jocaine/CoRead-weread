@@ -73,7 +73,7 @@ export function networkErrorMessage(e) {
   const plain = String(e?.message || e || '网络错误')
   if (plain.startsWith('连不上模型 API')) return plain
   const suffix = code ? `（${code}）` : ''
-  return `连不上模型 API${suffix}：这次连一个响应都没拿到（网络中断 / DNS 或 TLS 失败 / 响应头超时），已重试 3 次仍失败，稍后重发即可`
+  return `连不上模型 API${suffix}：本次连接失败，已停止等待。请在网络恢复后点击下方“重试”，原问题和引用会保留，不会自动重试。`
 }
 
 /**

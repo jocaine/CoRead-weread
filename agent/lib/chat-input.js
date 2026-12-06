@@ -22,6 +22,7 @@
  */
 import fs from 'node:fs'
 import { openChatStore } from './chat-store.js'
+import { withReplyAnnotations, replyAnnotationsOf } from './reply-annotations.js'
 
 /**
  * user 消息 ts → AI 回复内容 的映射。
@@ -92,7 +93,7 @@ export function parseMessage(d) {
     // 纯文本提问：note=全文；sel 取消息自带划线（如有）
     return {
       chapter: d.chapter || chapterFromTitle(d.bookTitle),
-      note: content,
+      note: withReplyAnnotations(content, replyAnnotationsOf(d)),
       sel: (d.selectedText || '').trim() || undefined,
       quoted: false,
     }
@@ -102,7 +103,7 @@ export function parseMessage(d) {
   const note = lines.slice(2).join('\n').trim()
   return {
     chapter: chapterFromTitle(lines[0]),
-    note,
+    note: withReplyAnnotations(note, replyAnnotationsOf(d)),
     sel: sel || undefined,
     quoted: true,
   }
