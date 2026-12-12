@@ -10,7 +10,7 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
-  "permissions": ["storage", "sidePanel", "tabs", "unlimitedStorage", "activeTab", "scripting"],
+  "permissions": ["storage", "sidePanel", "tabs", "unlimitedStorage", "activeTab", "scripting", "alarms"],
   "side_panel": {
     "default_path": "sidebar.html"
   },
@@ -19,6 +19,8 @@
     "https://*.weread.qq.com/*",
     "https://www.marxists.org/*",
     "https://www.bilibili.com/*",
+    "https://www.xiaohongshu.com/*",
+    "https://*.xhscdn.com/*",
     "http://127.0.0.1:7239/*"
   ],
   "optional_host_permissions": ["https://*/*", "http://*/*"],
@@ -36,15 +38,31 @@
     },
     {
       "matches": ["https://weread.qq.com/*"],
-      "js": ["content.js"],
+      "js": ["reading-deck-host.js", "guided-reading-entry.js", "content.js"],
       "run_at": "document_end",
       "all_frames": true
     },
     {
       "matches": ["https://www.marxists.org/chinese/*", "https://www.bilibili.com/*"],
-      "js": ["source-mia.js"],
+      "js": ["video-url.js", "reading-deck-host.js", "guided-reading-entry.js", "source-mia.js"],
       "run_at": "document_end",
       "all_frames": true
+    },
+    {
+      "matches": ["https://www.bilibili.com/*"],
+      "js": ["video-url.js", "video-source.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://www.xiaohongshu.com/*"],
+      "js": ["xiaohongshu-page-state.js"],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.xiaohongshu.com/*"],
+      "js": ["video-source-xhs.js"],
+      "run_at": "document_idle"
     }
   ],
   "action": {
@@ -72,6 +90,10 @@
     }
   },
   "web_accessible_resources": [
+    {
+      "resources": ["guided-reading.html", "guided-reading.css", "guided-reading-page.js", "guided-reading-model.js", "reading-delete.js", "reading-source-units.js", "reading-source-preview.js", "onward-handoff-model.js", "onward-handoff-view.js", "source-popover-position.js"],
+      "matches": ["https://weread.qq.com/*", "https://www.marxists.org/*", "https://www.bilibili.com/*"]
+    },
     {
       "resources": ["translate-overlay.css"],
       "matches": ["<all_urls>"]

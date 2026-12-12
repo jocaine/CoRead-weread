@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
-import { openChatStore, rowToMessage } from '../lib/chat-store.js'
+import { openChatStore, rowToMessage, visibleHistoryRows } from '../lib/chat-store.js'
 import { migrateJsonlToStore, exportStoreToJsonl } from '../lib/chat-migrate.js'
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'coread-store-'))
@@ -48,10 +48,61 @@ test('存储：插入/查询/状态流转（pending → ok / failed）', () => {
   assert.equal(retried.chapterUid, 'chapter2')
   assert.deepEqual(retried.refs, ['node1'])
   assert.equal(store.listPending().length, 1)
+  assert.equal(store.getMessage(errorId), null, '重试即替换：旧的失败回复当场从库里撤掉（成功之后不该还挂着 ⚠️）')
   assert.equal(store.retryFailedReply(errorId), null, '连续点击不会重复入队')
   assert.equal(store.retryFailedReply(rid), null, '成功回答不能当失败重新提交')
   store.close()
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('重试：再次失败也只留一条失败回复，成功后历史里只剩回答', () => {
+  // 用户报的问题：一条 ⚠️ 重试成功后，屏上还留着原来的失败显示；重试再失败又多一条，
+  // 越点越多。根因是重试只把提问改回 pending、失败回复一直追加。现在重试提交时就把旧
+  // 失败回复删掉，本身是"替换"语义。
+  const dir = tmpDir()
+  const store = openChatStore(path.join(dir, 'chat.db'))
+  const uid = store.insertMessage({ conv: 'bookR', role: 'user', content: '问题', ts: 1000, status: 'failed' })
+  const first = store.insertMessage({ conv: 'bookR', role: 'assistant', content: '⚠️ 第一次失败', ts: 1100, status: 'failed', replyTo: uid })
+  assert.ok(store.retryFailedReply(first))
+  assert.equal(store.getMessage(first), null, '第一次重试提交：旧失败回复撤掉')
+  assert.equal(store.stats().failed, 0)
+
+  // 重试又失败：agent 写一条新的失败回复并把提问标回 failed
+  const second = store.insertMessage({ conv: 'bookR', role: 'assistant', content: '⚠️ 第二次失败', ts: 1200, status: 'failed', replyTo: uid })
+  store.updateMessage(uid, { status: 'failed' })
+  assert.equal(store.listMessages({ conv: 'bookR', roles: ['assistant'] }).length, 1, '库里只有一条失败回复')
+  assert.ok(store.retryFailedReply(second))
+  assert.equal(store.stats().failed, 0, '第二次重试提交：仍不累积失败回复')
+
+  // 第三次重试后成功：最终历史里只有回答，没有残留的 ⚠️
+  const third = store.insertMessage({ conv: 'bookR', role: 'assistant', content: '⚠️ 第三次失败', ts: 1300, status: 'failed', replyTo: uid })
+  store.updateMessage(uid, { status: 'failed' })
+  assert.ok(store.retryFailedReply(third))
+  store.insertMessage({ conv: 'bookR', role: 'assistant', content: '最终回答', ts: 1400, replyTo: uid })
+  store.updateMessage(uid, { status: 'ok' })
+  assert.deepEqual(store.listMessages({ conv: 'bookR', roles: ['assistant'] }).map((m) => m.content), ['最终回答'], '重试成功后只剩回答')
+  store.close()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('可见历史：被重试取代的失败回复不再回放（旧数据兜底）', () => {
+  // 用户报的问题（2026-12）：重试成功后原来的 ⚠️ 还显示、重试再失败又多一条。新流程
+  // 会在重试提交时删旧失败回复，这条规则给修补前就写进库的历史兜底：同一条提问有成功
+  // 回答 → 失败回复不回放；否则只回放最新那条失败回复。
+  const m = (id, role, status, replyTo = null, content = '') => ({ id, role, status, replyTo, content })
+  const rows = [
+    m(1, 'user', 'failed'),
+    m(2, 'assistant', 'failed', 1, '⚠️ 唯一的失败：保留'),            // 还没重试成功 → 可以点重试
+    m(3, 'user', 'failed'),
+    m(4, 'assistant', 'failed', 3, '⚠️ 旧失败：不显示'),              // 同一提问的旧失败
+    m(5, 'assistant', 'failed', 3, '⚠️ 最新失败：保留'),              // 只留最新这条
+    m(6, 'user', 'ok'),
+    m(7, 'assistant', 'failed', 6, '⚠️ 已被成功回答取代：不显示'),
+    m(8, 'assistant', 'ok', 6, '回答'),
+    m(9, 'assistant', 'failed', null, '⚠️ 没有提问身份的旧气泡：保留'),
+  ]
+  assert.deepEqual(visibleHistoryRows(rows).map((r) => r.id), [1, 2, 3, 5, 6, 8, 9])
+  assert.deepEqual(visibleHistoryRows([]), [])
 })
 
 test('配对：优先 reply_to 直连；历史裸数据按时间回退且跳过 ⚠️ 失败气泡', () => {

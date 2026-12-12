@@ -5,7 +5,7 @@
  */
 
 :root {
-  --rd-bg: #eef1f4;
+  --rd-bg: #f2f3f5;
   --rd-fg: #23262b;
   --rd-muted: #6b7280;
   --rd-line: #dfe3e8;
@@ -27,9 +27,35 @@
      只给线、不给底色：底色已经用来表达"这段翻过 / 正在对照"，再加一层会把
      那两种状态的颜色搅浑（实测：叠在 active 的橙底上会变成橄榄色）。 */
   --rd-ref-line: #0a7d43;
+  /* AI 代读（2026-12 三次改版）：石墨灰，只出现在页边，正文一个字都不动。
+     为什么不用蓝：蓝在网页里默认是「链接 / 选中」；书页里本来就可能出现蓝色链接，
+     两种蓝不是一件事。中性灰让"绿色＝读者的划线/引用"成为全书唯一的人味。
+     取值按"可点元素对白底 ≥3:1"压深过：--rd-ai-rail 对 #fff 约 3.0:1。 */
+  --rd-ai-rail: #8e959f;
+  --rd-ai-rail-strong: #565d68;
+  --rd-ai-soft: rgba(86, 93, 104, 0.08);
+  --rd-ai-flag-bg: #fbfbfa;
+  --rd-ai-flag-border: #d8dce2;
+  --rd-ai-text: #3f444b;
+  --rd-ai-muted: #767d87;
+  /* 旧变量名保留给仍在用的段级进度样式，值统一到石墨灰。 */
+  --rd-reading-rail: var(--rd-ai-rail);
+  --rd-reading-rail-strong: var(--rd-ai-rail-strong);
+  --rd-reading-rail-soft: var(--rd-ai-soft);
   /* 悬停在链接上时盖在原文上的那层淡色。用半透明而不是 --rd-accent-soft：
      后者是不透明的浅绿，会把下面的字糊掉。 */
   --rd-link-hot: rgba(10, 125, 67, 0.12);
+  /* 交互与文字（2026-12-09 阅读器体检补充）*/
+  --rd-hover: #f2f4f6;
+  --rd-hover-strong: #e9edf1;
+  --rd-text-2: #4b5563;
+  --rd-danger: #c0392b;
+  --rd-danger-strong: #a82e22;
+  --rd-danger-soft: #fdeceb;
+  --rd-warn: #9a5b00;
+  --rd-lh-ui: 1.5;
+  --rd-lh-read: 1.7;
+  --rd-bar-h: 52px;
 }
 
 * { box-sizing: border-box; }
@@ -55,16 +81,21 @@ body { display: flex; flex-direction: column; }
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
-  background: var(--rd-card);
+  padding: 12px 16px;
+  background: rgba(255, 255, 255, .82);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
   border-bottom: 1px solid var(--rd-line);
   flex: none;
 }
 
-.rd-brand { font-weight: 600; margin-right: 4px; }
-.rd-name { color: var(--rd-fg); max-width: 38ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rd-brand { font-weight: 600; margin-right: 4px;
+  font-size: 13px;
+  color: var(--rd-fg);}
+.rd-name { color: var(--rd-text-2); max-width: 38ch; min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rd-spacer { flex: 1; }
-.rd-muted { color: var(--rd-muted); font-variant-numeric: tabular-nums; }
+.rd-muted { color: var(--rd-muted); font-variant-numeric: tabular-nums;
+  font-size: 12px;}
 
 /* 分组竖线（2026-11 顶栏重排）：把"视图"与"翻译"两组分开。
    用极淡的一条，不抢眼——分组是信息，不是装饰（规格里"结构装置要编码信息"那条）。 */
@@ -81,28 +112,36 @@ body { display: flex; flex-direction: column; }
 .rd-btn-flat {
   border-color: transparent;
   background: transparent;
+  border-color: transparent;
   font-variant-numeric: tabular-nums;
   min-width: 52px;
 }
-.rd-btn-flat:hover { background: #f0f2f4; border-color: var(--rd-line); }
+.rd-btn-flat:hover { background: var(--rd-hover); border-color: var(--rd-line); }
 
 .rd-btn {
   border: 1px solid var(--rd-line);
-  background: #fff;
+  background: var(--rd-card);
   color: var(--rd-fg);
   font: inherit;
-  padding: 4px 10px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 10px;
+  flex: 0 0 auto;
+  white-space: nowrap;
   border-radius: 8px;   /* 规格 3 档：4（标签）/ 8（按钮·输入框）/ 12（面板）。原为 6px，不在档上 */
   cursor: pointer;
 }
-.rd-btn:hover { background: #f4f6f8; }
-.rd-btn:disabled { color: #b8bcc2; border-color: #e8eaed; background: #fafbfc; cursor: default; }
-.rd-btn-sm { padding: 2px 8px; font-size: 12px; }
-.rd-btn-primary { border-color: var(--rd-accent-border); color: var(--rd-accent); background: var(--rd-accent-soft); }
-.rd-btn-primary:hover { background: #e0f3e8; }
+.rd-btn:hover { background: var(--rd-hover); }
+.rd-btn:disabled { color: var(--rd-muted); border-color: #e8eaed; background: var(--rd-card); cursor: default; }
+.rd-btn-sm { height: 24px;
+  padding: 0 8px; font-size: 12px; }
+.rd-btn-primary { border-color: var(--rd-accent-border); color: #fff; background: var(--rd-accent); border-color: transparent; }
+.rd-btn-primary:hover { background: #069f4e; }
 
 /* ── 主体：左边书页，右边对照栏 ───────────────────────────────────────────── */
 .rd-main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.coread-has-reading-deck .rd-main { margin-top: 52px; }
 
 /* 框选模式的常驻提示（2026-11）：切换式按钮的安全网——让人随时看得见自己在什么模式里。
    为什么不再用 toast：toast 会自己消失，而"忘了自己在框选模式"正是这个功能历来的坑
@@ -112,11 +151,12 @@ body { display: flex; flex-direction: column; }
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 12px;
+  padding: 8px 16px;
   background: var(--rd-accent-soft);
   border-bottom: 1px solid var(--rd-accent-border);
   color: var(--rd-accent);
   font-size: 12px;
+  line-height: var(--rd-lh-ui);
 }
 .rd-box-bar[hidden] { display: none; }
 .rd-box-bar-txt { flex: 1; min-width: 0; }
@@ -135,12 +175,13 @@ body { display: flex; flex-direction: column; }
   background: #fff;
   color: var(--rd-accent);
   border-radius: 8px;
-  padding: 3px 10px;
+  height: 28px;
+  padding: 0 12px;
   font: inherit;
   font-size: 12px;
   cursor: pointer;
 }
-.rd-box-bar-btn:hover { background: #e0f3e8; }
+.rd-box-bar-btn:hover { background: #e3f6ea; }
 .rd-box-bar-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
 
 .rd-scroll { flex: 1; overflow: auto; position: relative; min-height: 0; }
@@ -158,7 +199,7 @@ body { display: flex; flex-direction: column; }
 .rd-page {
   position: relative;
   background: #fff;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, .16);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .10);
   flex: none;
 }
 
@@ -213,14 +254,14 @@ body { display: flex; flex-direction: column; }
 .rd-empty {
   max-width: 640px;
   margin: 0 auto;
-  padding: 24px 16px 24px;
+  padding: 32px 16px 24px;
   color: var(--rd-muted);
   display: flex;
   flex-direction: column;
   min-height: calc(100% - 48px);
 }
-.rd-hint { line-height: 1.7; text-align: center; margin: 0; }
-.rd-warn { color: #9a5b00; }
+.rd-hint { line-height: var(--rd-lh-read); text-align: center; margin: 0; }
+.rd-warn { color: var(--rd-warn); }
 /* 拖拽入口：说明性的那一行，坠到底部 */
 #rd-drag-hint { margin-top: auto; padding-top: 24px; }
 
@@ -231,7 +272,7 @@ body { display: flex; flex-direction: column; }
   padding-left: 10px;
   border-left: 2px solid var(--rd-line);
   font-size: 12px;
-  line-height: 1.7;
+  line-height: var(--rd-lh-read);
   color: var(--rd-muted);
   text-align: left;
 }
@@ -246,7 +287,7 @@ body { display: flex; flex-direction: column; }
 .rd-lib-title { font-size: 17px; font-weight: 600; color: var(--rd-fg); }
 .rd-lib-status { font-size: 12px; }
 .rd-lib-list {
-  display: flex; flex-direction: column; gap: 6px;
+  display: flex; flex-direction: column; gap: 8px;
   max-height: 44vh; overflow: auto; padding-top: 8px;
 }
 .rd-lib-item {
@@ -254,11 +295,11 @@ body { display: flex; flex-direction: column; }
      原来是纯纵向 flex，加了删除按钮后必须改成横向，否则桶会掉到第三行去。 */
   display: flex; flex-direction: row; align-items: center; gap: 8px;
   text-align: left;
-  border: 1px solid var(--rd-line); background: #fff; border-radius: 8px;
-  padding: 8px 10px; cursor: pointer; font: inherit;
+  border: 1px solid var(--rd-line); background: #fff; border-radius: 12px;
+  padding: 12px 14px; cursor: pointer; font: inherit;
 }
-.rd-lib-item:hover { background: #f4f7f5; border-color: var(--rd-accent-border); }
-.rd-lib-item:disabled { color: #b8bcc2; cursor: default; background: #fafbfc; }
+.rd-lib-item:hover { background: var(--rd-hover); border-color: var(--rd-line); }
+.rd-lib-item:disabled { color: var(--rd-muted); cursor: default; background: #fafbfc; }
 /* 焦点环按规格：绝不用 #07c160（对浅底只有 2.30，低于 3.0），用 --rd-accent */
 .rd-lib-item:focus-visible,
 .rd-btn:focus-visible {
@@ -266,12 +307,13 @@ body { display: flex; flex-direction: column; }
   border-color: var(--rd-accent);
   box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18);
 }
-.rd-lib-name { color: var(--rd-fg); font-weight: 500; }
-.rd-lib-item:disabled .rd-lib-name { color: #b8bcc2; }
-.rd-lib-meta { font-size: 12px; color: var(--rd-muted); }
+.rd-lib-name { color: var(--rd-fg); font-weight: 600; }
+.rd-lib-item:disabled .rd-lib-name { color: var(--rd-muted); }
+.rd-lib-meta { font-size: 12px;
+  line-height: var(--rd-lh-ui); color: var(--rd-muted); }
 
 /* 空书库时的引导（renderEmptyNote 填的那种）：居中一行，不抢书库的位 */
-.rd-lib-empty { padding: 20px 2px; text-align: center; font-size: 12px; line-height: 1.7; }
+.rd-lib-empty { padding: 20px 2px; text-align: center; font-size: 12px; line-height: var(--rd-lh-read); }
 
 /* 书库条目里的删除按钮（2026-11）：一行两列——左边书名+元信息，右边一枚小垃圾桶。
    桶平时半透明、指到那一行才实心（与侧栏书单同一套做法：常驻会把每行都撑得吵）。 */
@@ -282,13 +324,13 @@ body { display: flex; flex-direction: column; }
   border: 0; background: none; padding: 0;
   border-radius: 4px;
   color: var(--rd-muted);
-  opacity: .45;
+  opacity: 0;
   cursor: pointer;
   display: inline-flex; align-items: center; justify-content: center;
 }
 .rd-lib-del svg { width: 14px; height: 14px; }
 .rd-lib-item:hover .rd-lib-del { opacity: 1; }
-.rd-lib-del:hover { color: #b03a2e; background: #fdeceb; opacity: 1; }
+.rd-lib-del:hover { color: var(--rd-danger); background: var(--rd-danger-soft); opacity: 1; }
 .rd-lib-del:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); opacity: 1; }
 
 /* ── 删除弹窗（2026-11）───────────────────────────────────────────────────────
@@ -318,13 +360,13 @@ body { display: flex; flex-direction: column; }
   font: inherit; font-size: 12px;
   cursor: pointer;
 }
-.rd-del-cancel { background: #f0f0f0; color: #555; }
-.rd-del-cancel:hover { background: #e5e5e5; }
-.rd-del-alt { background: #fdeceb; color: #a82e22; }
+.rd-del-cancel { background: var(--rd-hover); color: var(--rd-text-2); }
+.rd-del-cancel:hover { background: var(--rd-hover-strong); }
+.rd-del-alt { background: var(--rd-danger-soft); color: var(--rd-danger-strong); }
 .rd-del-alt:hover { background: #f9dcd9; }
 .rd-del-alt[hidden] { display: none; }
-.rd-del-ok { background: #c0392b; color: #fff; }
-.rd-del-ok:hover { background: #a82e22; }
+.rd-del-ok { background: var(--rd-danger); color: #fff; }
+.rd-del-ok:hover { background: var(--rd-danger-strong); }
 .rd-del-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
 
 /* 内置手册的标记（2026-11）：书单里一眼看出"这本是自带的，不是你放进去的" */
@@ -376,6 +418,123 @@ body { display: flex; flex-direction: column; }
   box-shadow: 0 0 0 2px rgba(255, 255, 255, .85);
 }
 
+/* ── 选段代读确认 popover（2026-12 三次反馈）────────────────────────────────
+   位置贴着选区出现，不拉侧栏、不弹全屏模态；范围、目的、开始/取消都在这一张里。 */
+.rd-reading-pop {
+  position: fixed;
+  z-index: 60;
+  width: min(340px, calc(100vw - 24px));
+  padding: 14px;
+  border: 1px solid var(--rd-line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .97);
+  -webkit-backdrop-filter: saturate(180%) blur(24px);
+  backdrop-filter: saturate(180%) blur(24px);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, .22);
+  color: var(--rd-fg);
+  font-size: 13px;
+  line-height: var(--rd-lh-ui);
+}
+.rd-reading-pop-head { display: flex; align-items: center; gap: 8px; }
+.rd-reading-pop-head > span { font-size: 15px; font-weight: 600; }
+#rd-reading-pop-close {
+  margin-left: auto;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--rd-muted);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+#rd-reading-pop-close:hover { background: var(--rd-hover); color: var(--rd-fg); }
+.rd-reading-pop-meta { margin: 3px 0 10px; color: var(--rd-muted); font-size: 11px; }
+.rd-reading-pop-modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 3px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: #f0f2f4;
+}
+.rd-reading-pop-modes button {
+  border: 0;
+  border-radius: 6px;
+  padding: 7px 4px;
+  background: transparent;
+  color: var(--rd-text-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.rd-reading-pop-modes button[aria-pressed="true"] {
+  background: #fff;
+  color: var(--rd-fg);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .10);
+}
+.rd-reading-pop-presets { display: flex; gap: 6px; margin-bottom: 8px; }
+.rd-reading-pop-presets button {
+  border: 1px solid var(--rd-line);
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: #fff;
+  color: var(--rd-text-2);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.rd-reading-pop-presets button:hover { border-color: var(--rd-accent-border); }
+.rd-reading-pop-presets button[aria-pressed="true"] {
+  background: var(--rd-accent-soft);
+  border-color: var(--rd-accent-border);
+  color: var(--rd-accent);
+  font-weight: 600;
+}
+#rd-reading-pop-intent {
+  width: 100%;
+  min-height: 54px;
+  padding: 8px 10px;
+  border: 1px solid var(--rd-line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--rd-fg);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
+#rd-reading-pop-intent:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: 1px; }
+.rd-reading-pop-note { margin: 8px 0 0; color: var(--rd-muted); font-size: 11px; line-height: var(--rd-lh-read); }
+.rd-reading-pop-error { margin: 8px 0 0; color: #b03a2e; font-size: 12px; min-height: 0; }
+.rd-reading-pop-error:empty { display: none; }
+.rd-reading-pop-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.rd-reading-pop-actions button {
+  border: 1px solid var(--rd-line);
+  border-radius: 8px;
+  padding: 8px 16px;
+  background: #fff;
+  color: var(--rd-fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.rd-reading-pop-actions button:hover { background: var(--rd-hover); }
+.rd-reading-pop-actions button.primary {
+  background: var(--rd-accent);
+  border-color: var(--rd-accent);
+  color: #fff;
+  font-weight: 600;
+}
+.rd-reading-pop-actions button.primary:hover { background: #069f4e; }
+.rd-reading-pop-actions button:disabled { opacity: .55; cursor: default; }
+.rd-reading-pop button:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: 2px; }
+@media (prefers-reduced-transparency: reduce) {
+  .rd-reading-pop { background: #fff; -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+
 /* ── 提示条 ───────────────────────────────────────────────────────────────── */
 .rd-toast {
   position: fixed;
@@ -418,6 +577,214 @@ body { display: flex; flex-direction: column; }
   text-decoration-skip-ink: none;
 }
 
+/* 悬停页边轨道时临时标出这条代读的**精确范围**：起点在一行中间时，下划线从
+   具体那个字开始；终点同理。只在悬停/键盘聚焦时出现，移开就消失，不常驻正文。
+   （2026-12-10：锚点可能有行内偏移，光靠页边竖线表达不了"行内第几个字"。） */
+::highlight(rd-ai-preview) {
+  background-color: var(--rd-ai-soft);
+  text-decoration: underline;
+  text-decoration-color: var(--rd-ai-rail-strong);
+  text-decoration-thickness: 2px;
+  text-decoration-skip-ink: none;
+}
+
+/* 两种代读共用颜色和小条：处理中逐行扫过，带过的正文留下淡色行标记。
+   完成范围的可点区域只在行底，不覆盖文字，以保留正文的划选操作。 */
+.rd-readings {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+/* ── AI 代读：只画在页边 ─────────────────────────────────────────────────────
+   2026-12 三次改版。正文里一条线都不画：读者的东西（绿色划线/引用）留在字上，
+   AI 的东西全部搬到页边。两种代读靠形状区分——
+     段落代读＝闭合虚线括号（范围已定）；
+     从这里替我读＝开口实线轨道（终点由 AI 决定）。
+   颜色统一为石墨灰：AI 是页边注释，不是正文；绿色仍然只属于读者。 */
+
+/* 段落代读：页边竖向虚线 + 首尾横端头（闭合）。整块是一个可点按钮。 */
+.rd-ai-rail {
+  position: absolute;
+  z-index: 3;
+  width: 16px;
+  padding: 0;
+  border: 0;
+  border-left: 2px dashed var(--rd-ai-rail);
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background-color 120ms, border-color 120ms;
+}
+.rd-ai-rail::before,
+.rd-ai-rail::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  width: 9px;
+  height: 2px;
+  background: var(--rd-ai-rail);
+}
+.rd-ai-rail::before { top: -1px; }
+.rd-ai-rail::after { bottom: -1px; }
+.rd-ai-rail:hover { border-left-color: var(--rd-ai-rail-strong); background: var(--rd-ai-soft); }
+.rd-ai-rail:focus-visible { outline: 2px solid var(--rd-ai-rail-strong); outline-offset: 2px; }
+
+/* 自主代读：开口实线轨道；起点实心点、当前终点空心点 + 「正在读」。
+   2026-12-10：轨道做成可点区域（16px 宽，线仍只有 2px）——光标点线上任意一处
+   都能打开结果/跳到正在读的位置，不必先滚到范围末尾去找结果小旗。
+   不在轨道上画横端头：横向端头只能表达"第几行"，而用户要的是"行内第几个字"；
+   行内的精确起止改为悬停时高亮真实范围（见 ::highlight(rd-ai-preview)）。 */
+.rd-ai-rail.is-onward {
+  width: 16px;
+  border-left-style: solid;
+  border-left-color: var(--rd-ai-rail-strong);
+  pointer-events: auto;
+  cursor: pointer;
+}
+.rd-ai-rail.is-onward::before,
+.rd-ai-rail.is-onward::after { display: none; }
+.rd-ai-rail.is-onward:hover { background: var(--rd-ai-soft); }
+
+.rd-ai-dot {
+  position: absolute;
+  z-index: 4;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--rd-ai-rail-strong);
+  pointer-events: none;
+}
+.rd-ai-dot.is-end {
+  width: 11px;
+  height: 11px;
+  background: var(--rd-ai-flag-bg);
+  border: 2px solid var(--rd-ai-rail-strong);
+}
+
+.rd-ai-rail.is-pending {
+  border-left-color: var(--rd-ai-rail-strong);
+  opacity: .8;
+}
+
+/* 起点小旗：段落代读是按钮（打开结果），自主代读是静态标识。 */
+.rd-ai-flag-wrap {
+  position: absolute;
+  z-index: 4;
+  width: 86px;
+  pointer-events: auto;
+}
+.rd-ai-flag-wrap.is-floating { position: fixed; right: 24px; bottom: 24px; }
+/* 页边够不够放旗子由 JS 判断（placeAiFlag）：窄旗只留一行短标签；
+   窄到放不下时把旗子挪到起点上方，并去掉横线，避免横线穿过竖线。 */
+.rd-ai-flag-wrap.is-narrow .rd-ai-flag { padding: 3px 6px; font-size: 9px; }
+.rd-ai-flag-wrap.is-narrow .rd-ai-flag b { font-size: 9px; }
+.rd-ai-flag-wrap.is-above::after { display: none; }
+.rd-ai-flag-wrap::after {
+  content: '';
+  position: absolute;
+  left: 100%;
+  /* 连接线默认在旗子垂直中点；被互斥避让推开时用 --rd-ai-line-shift 把它拉回
+     原来要指的那一行（否则推开多少，横线就往下偏多少）。 */
+  top: calc(50% + var(--rd-ai-line-shift, 0px));
+  width: 9px;
+  height: 1px;
+  background: var(--rd-ai-rail);
+}
+.rd-ai-flag {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 4px 7px;
+  border: 1px solid var(--rd-ai-flag-border);
+  border-radius: 7px;
+  background: var(--rd-ai-flag-bg);
+  color: var(--rd-ai-text);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.35;
+  text-align: left;
+  box-shadow: 0 1px 3px rgba(20, 24, 30, .06);
+  cursor: pointer;
+}
+.rd-ai-flag b { display: block; font-size: 11px; font-weight: 600; }
+.rd-ai-flag span { display: block; font-size: 10px; color: var(--rd-ai-muted); white-space: nowrap; }
+.rd-ai-flag:hover { background: #fff; border-color: var(--rd-ai-rail); }
+.rd-ai-flag:focus-visible { outline: 2px solid var(--rd-ai-rail-strong); outline-offset: 2px; }
+.rd-ai-flag.is-static { cursor: default; box-shadow: none; }
+/* 可点的静态小旗（自主代读的起点）：点它=打开结果/跳到正在读的位置 */
+.rd-ai-flag.is-static.is-actionable { cursor: pointer; }
+.rd-ai-flag.is-static.is-actionable:hover { background: #fff; border-color: var(--rd-ai-rail); }
+.rd-ai-flag.is-pending { border-style: dashed; }
+.rd-ai-flag.is-pending b { color: var(--rd-ai-rail-strong); }
+.rd-ai-flag.is-static:hover { background: var(--rd-ai-flag-bg); border-color: var(--rd-ai-flag-border); }
+/* 「停止这次代读」是文字动作，不画成 ×（× 留给关闭卡片，避免两种语义同形）。
+   放在小旗内部当最后一行，窄旗重建内容时也保留它。 */
+.rd-ai-flag-stop {
+  display: block;
+  width: 100%;
+  margin: 4px 0 0;
+  padding: 3px 0 0;
+  border: 0;
+  border-top: 1px solid var(--rd-ai-flag-border);
+  background: transparent;
+  color: var(--rd-ai-muted);
+  font: inherit;
+  font-size: 10px;
+  line-height: 1.4;
+  text-align: center;
+  cursor: pointer;
+}
+.rd-ai-flag-stop:hover { color: var(--rd-ai-text); }
+.rd-ai-flag-stop:focus-visible { outline: 2px solid var(--rd-ai-rail-strong); outline-offset: 1px; }
+
+/* 进度标签：原来贴在正文行上方（「正在读」），现在只出现在页边轨道末端。
+   右端锚定（translateX(-100%)），标签多宽都不会压到末端的空心点上。
+   外观与页边小旗同族（白底 + 发丝边），免得读起来像一块残缺的灰色标签。
+   省略号固定为「…」：以前用逐帧改 content 的动画，标签宽度会一跳一跳地变，
+   静止截图里只剩一个点，看起来像字被裁掉了（2026-12-10 用户实报）。 */
+.rd-ai-busy {
+  position: absolute;
+  z-index: 4;
+  padding: 2px 7px;
+  border: 1px solid var(--rd-ai-flag-border);
+  border-radius: 6px;
+  background: var(--rd-ai-flag-bg);
+  color: var(--rd-ai-rail-strong);
+  font-size: 10px;
+  font-weight: 600;
+  font-style: normal;   /* 元素是 <i>：不重置的话中文会被合成斜体，笔画看着像被裁掉 */
+  line-height: 1.5;
+  white-space: nowrap;
+  transform: translateX(-100%);
+  pointer-events: none;
+}
+.rd-ai-busy::after { content: '…'; }
+
+/* 接读位置：AI 停下、交给读者的地方。一道通栏虚线 + 行内标签，仍不压在字上。 */
+.rd-ai-handoff {
+  position: absolute;
+  z-index: 3;
+  border-top: 1px dashed var(--rd-ai-rail);
+  pointer-events: none;
+}
+.rd-ai-handoff-label {
+  position: absolute;
+  left: 0;
+  top: -9px;
+  padding-right: 6px;
+  background: #fff;
+  color: var(--rd-ai-rail-strong);
+  font-size: 11px;
+  font-style: normal;
+  letter-spacing: .02em;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.rd-ai-handoff-label::before { content: '↓'; margin-right: 4px; }
+
 /* ── 框选识别 / 翻译（扫描件 / 图片）──────────────────────────────────────── */
 /* 图片页没有文字节点，没法用 Range 或 Custom Highlight，所以用页面上的方块标记。
    位置按「页内比例」存，缩放时重新算，因此跟着页面一起缩放。 */
@@ -426,7 +793,7 @@ body { display: flex; flex-direction: column; }
   z-index: 2;
   border: 1.5px dashed rgba(180, 120, 20, .85);
   background: rgba(255, 196, 92, .18);
-  border-radius: 3px;
+  border-radius: 4px;
   pointer-events: none;
 }
 .rd-mark.is-active {
@@ -443,7 +810,7 @@ body { display: flex; flex-direction: column; }
   z-index: 3;
   border: 1.5px solid var(--rd-accent);
   background: rgba(10, 125, 67, .12);
-  border-radius: 3px;
+  border-radius: 4px;
   pointer-events: none;
 }
 
@@ -488,12 +855,14 @@ body { display: flex; flex-direction: column; }
   align-items: flex-start;
 }
 .rd-toc-panel {
-  margin-top: 56px;
+  margin-top: 48px;
   width: min(460px, 88vw);
   max-height: 76vh;
   display: flex;
   flex-direction: column;
-  background: #fff;
+  background: rgba(255, 255, 255, .92);
+  -webkit-backdrop-filter: saturate(180%) blur(24px);
+  backdrop-filter: saturate(180%) blur(24px);
   border-radius: 12px;
   box-shadow: 0 12px 40px rgba(0, 0, 0, .28);
   overflow: hidden;
@@ -502,11 +871,13 @@ body { display: flex; flex-direction: column; }
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 12px 14px;
+  padding: 14px 16px;
   border-bottom: 1px solid var(--rd-line);
   flex: none;
 }
-.rd-toc-title { font-weight: 600; }
+.rd-toc-title { font-weight: 600;
+  font-size: 15px;
+  line-height: var(--rd-lh-ui);}
 .rd-toc-close {
   margin-left: auto;
   border: 0;
@@ -515,8 +886,13 @@ body { display: flex; flex-direction: column; }
   font-size: 15px;
   color: var(--rd-muted);
   cursor: pointer;
-  padding: 2px 6px;
-  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 8px;
 }
 .rd-toc-close:hover { background: #f0f2f4; color: var(--rd-fg); }
 
@@ -525,11 +901,17 @@ body { display: flex; flex-direction: column; }
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 14px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--rd-line);
   flex: none;
 }
-#rd-toc-range { flex: 1; accent-color: var(--rd-accent); }
+#rd-toc-range { flex: 1; accent-color: var(--rd-accent);
+  height: 4px;
+  -webkit-appearance: none;
+  appearance: none;
+  background: var(--rd-line);
+  border-radius: 2px;
+  outline: none;}
 #rd-toc-pos { min-width: 6.5em; text-align: right; font-variant-numeric: tabular-nums; }
 
 .rd-toc-list { overflow: auto; padding: 6px 0 10px; }
@@ -541,21 +923,234 @@ body { display: flex; flex-direction: column; }
   background: transparent;
   font: inherit;
   color: var(--rd-fg);
-  padding: 7px 14px 7px 16px;
+  padding: 8px 16px;
   cursor: pointer;
-  line-height: 1.5;
+  line-height: var(--rd-lh-ui);
 }
-.rd-toc-item:hover { background: #f4f7f5; }
-.rd-toc-item.is-on { background: var(--rd-accent-soft); color: var(--rd-accent); font-weight: 600; }
+.rd-toc-item:hover { background: var(--rd-hover); }
+.rd-toc-item.is-on { background: var(--rd-accent-soft); color: var(--rd-fg); font-weight: 600; }
 /* 层级：书签是树，缩进表示层级（教程章节没有层级，全是 0） */
-.rd-toc-item[data-depth="1"] { padding-left: 30px; font-size: 12px; }
-.rd-toc-item[data-depth="2"] { padding-left: 44px; font-size: 12px; color: #4b5563; }
-.rd-toc-item[data-depth="3"] { padding-left: 58px; font-size: 12px; color: #4b5563; }
+.rd-toc-item[data-depth="1"] { padding-left: 32px; font-size: 12px; }
+.rd-toc-item[data-depth="2"] { padding-left: 48px; font-size: 12px; color: var(--rd-text-2); }
+.rd-toc-item[data-depth="3"] { padding-left: 64px; font-size: 12px; color: var(--rd-text-2); }
 .rd-toc-page { float: right; color: var(--rd-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.rd-toc-empty { padding: 14px 16px; color: var(--rd-muted); line-height: 1.7; }
+.rd-toc-empty { padding: 14px 16px; color: var(--rd-muted); line-height: var(--rd-lh-read); }
 .rd-toc-sec {
   padding: 12px 16px 4px;
   font-size: 11px;   /* 规格 6 档里的"元信息"档；原 11.5px 是半像素（非整数缩放会发虚） */
   color: var(--rd-muted);
   letter-spacing: .04em;
+}
+
+/* 减少动态效果的系统设置：页边代读标记不做过渡与动画（2026-12 三次改版） */
+@media (prefers-reduced-motion: reduce) {
+  .rd-ai-rail, .rd-ai-flag, .rd-ai-busy { transition: none; animation: none; }
+  .rd-onward-status { transition: none; }
+}
+
+/* 自主代读的进度卡：仍然浮在右下角；和页边轨道同一族石墨灰，但不和结果条共用外形。
+   进程里只占一行；停下后收进页内结果块（.is-embedded）。 */
+.rd-onward-status {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(340px, calc(100vw - 48px));
+  padding: 7px 10px;
+  border: 1px solid var(--rd-ai-flag-border);
+  border-radius: 10px;
+  background: var(--rd-ai-flag-bg);
+  color: var(--rd-ai-text);
+  box-shadow: 0 6px 24px rgba(20, 24, 30, .16);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.rd-onward-status[hidden], .rd-onward-status button[hidden] { display: none; }
+.rd-onward-status::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--rd-ai-rail-strong);
+}
+.rd-onward-status > span {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--rd-ai-text);
+  white-space: nowrap;
+}
+.rd-onward-status button {
+  border: 0;
+  border-radius: 5px;
+  padding: 3px 6px;
+  background: transparent;
+  color: var(--rd-ai-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.rd-onward-status button:hover { background: var(--rd-ai-soft); color: var(--rd-ai-text); }
+.rd-onward-status button:disabled { opacity: .45; cursor: default; }
+.rd-onward-status button:focus-visible { outline: 2px solid var(--rd-ai-rail-strong); outline-offset: 2px; }
+.rd-onward-status .rd-onward-close { margin-left: auto; font-size: 14px; line-height: 1; padding: 4px 6px; }
+/* 接读位置：AI 停下、交给读者的地方。一道通栏虚线 + 行内标签，仍不压在字上。 */
+.rd-ai-handoff {
+  position: absolute;
+  z-index: 3;
+  border-top: 1px dashed var(--rd-ai-rail);
+  pointer-events: none;
+}
+.rd-ai-handoff-label {
+  position: absolute;
+  left: 0;
+  top: -9px;
+  padding-right: 6px;
+  background: #fff;      /* 压在白页上，别让线从字里穿过去 */
+  color: var(--rd-ai-rail-strong);
+  font-size: 11px;
+  font-style: normal;
+  letter-spacing: .02em;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.rd-ai-handoff-label::before { content: '↓'; margin-right: 4px; }
+.rd-onward-status.has-result { width: min(340px, calc(100vw - 48px)); flex-wrap: wrap; padding: 12px 14px; gap: 8px; }
+.rd-onward-summary { flex-basis: 100%; margin: 2px 0 4px; font-size: 13px; font-weight: 400; line-height: 1.8; color: var(--rd-fg); white-space: pre-wrap; overflow-wrap: anywhere; }
+.rd-onward-summary[hidden] { display: none; }
+.rd-onward-status.has-result > button { margin-left: auto; }
+
+.rd-onward-status.has-result > button:last-child { margin-left: 0; }
+
+/* 结果贴在「这段最后一行」下面，位置由 reader.js 按锚点算好写进 style。
+   它是页内绝对定位，会盖住同页下方文字，所以必须有不透明白底；
+   底色、圆角、阴影三样里只留必要的两样：白底 + 贴边阴影，圆角只收下方两角。 */
+.rd-reading-insets {
+  position: absolute;
+  z-index: 5;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 12px 12px 4px;
+  border-top: 1px solid var(--rd-ai-flag-border);
+  border-radius: 0 0 4px 4px;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .06);
+}
+.rd-reading-insets:empty { display: none; }
+/* 结果删掉后，卡片只是 hidden，这个容器还留在页面上——它的 border-top 会变成
+   一根删不掉的横杠（2026-12-08 用户实报）。容器里只剩隐藏的卡片时，整块收起来。 */
+.rd-reading-insets:has(> .rd-onward-status[hidden]) { display: none; }
+.rd-onward-status.is-embedded {
+  position: relative;
+  inset: auto;
+  width: 100%;
+  max-width: none;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: none;
+  gap: 8px 16px;
+}
+/* 结构是 [标签][展开][删除][接着读][摘要]：摘要换行独占，动作排在右侧。
+   收起时只占一行——它盖在书页上，铺开就会压住正文，所以默认收起。 */
+.rd-onward-status.is-embedded > span {
+  font-size: 11px;      /* 规格"元信息"档 */
+  font-weight: 600;
+  letter-spacing: .04em;
+  color: var(--rd-muted);
+}
+.rd-onward-status.is-embedded > .rd-onward-summary { order: 6; flex-basis: 100%; margin: 0; }
+.rd-onward-status.is-embedded.is-collapsed > .rd-onward-summary { display: none; }
+.rd-onward-status.is-embedded > button {
+  order: 3;
+  border: 0;
+  border-radius: 4px;
+  padding: 4px 8px;
+  background: transparent;
+  color: var(--rd-muted);
+  font-size: 12px;
+  font-family: inherit;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: background-color 120ms, color 120ms;
+}
+.rd-onward-status.is-embedded > button:hover { background: var(--rd-ai-soft); color: var(--rd-fg); }
+.rd-onward-status.is-embedded > .rd-onward-toggle { order: 2; margin-left: 0; }
+.rd-onward-status.is-embedded > .rd-onward-delete { order: 4; margin-left: auto; }
+.rd-onward-status.is-embedded > .rd-onward-resume { order: 5; margin-left: 0; color: var(--rd-accent); font-weight: 600; }
+.rd-onward-status.is-embedded > .rd-onward-resume:hover { background: var(--rd-accent-soft); }
+.rd-onward-status.is-embedded > button:focus-visible { outline: 2px solid var(--rd-ai-rail-strong); outline-offset: 2px; }
+
+/* 按下反馈（HIG：控件必须有 pressed 状态；2026-12-09） */
+.rd-btn:active:not(:disabled),
+.rd-box-bar-btn:active,
+.rd-lib-item:active:not(:disabled),
+.rd-toc-item:active,
+.rd-toc-close:active { background: var(--rd-hover-strong); }
+.rd-btn-primary:active:not(:disabled) { background: #06934a; }
+
+/* 触屏 / 粗指针：命中区不小于 44pt（HIG）；判定用 pointer，不用宽度猜设备 */
+@media (pointer: coarse) {
+  .rd-btn, .rd-box-bar-btn { min-height: 44px; }
+  .rd-lib-item { min-height: 44px; }
+  .rd-toc-item { min-height: 44px; }
+  .rd-tip button { min-height: 40px; }
+}
+
+/* 减少透明度：材质底换回不透明（HIG › Materials） */
+@media (prefers-reduced-transparency: reduce) {
+  .rd-bar, .rd-toc-panel { -webkit-backdrop-filter: none; backdrop-filter: none; background: var(--rd-card); }
+}
+
+/* 滑杆自绘：滑块与轨道（range 的内部件只能在这里写） */
+#rd-toc-range::-webkit-slider-runnable-track {
+  height: 4px; border-radius: 2px; background: var(--rd-line);
+}
+#rd-toc-range::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 14px; height: 14px; margin-top: -5px;
+  border-radius: 50%; background: #fff;
+  border: 1px solid #c9ced6; box-shadow: 0 1px 3px rgba(0, 0, 0, .18);
+  cursor: pointer;
+}
+
+/* ── 交互收尾（2026-12-09 HIG 体检）──────────────────────────────────── */
+
+/* 缩放三格拼成一段分段控件（原来三个独立圆角按钮像三个散件） */
+#rd-zoom-out { border-radius: 8px 0 0 8px; margin-right: -8px; }
+#rd-zoom { border-radius: 0; border-left: 0; border-right: 0; margin-left: -8px; margin-right: -8px; }
+#rd-zoom-in { border-radius: 0 8px 8px 0; margin-left: -8px; }
+#rd-zoom:hover { background: var(--rd-hover); }
+
+/* 过渡：颜色/边框 120ms（规格动效最短档），位移类不在这里 */
+.rd-btn, .rd-lib-item, .rd-toc-item, .rd-toc-close, .rd-box-bar-btn, .rd-lib-del {
+  transition: background-color 120ms, border-color 120ms, color 120ms, opacity 120ms;
+}
+
+/* 拖入文件时的可投放提示：整页高亮一圈（用户拖到窗口时看得见"可以放"） */
+body.rd-drag-over .rd-scroll { box-shadow: inset 0 0 0 2px var(--rd-accent); }
+
+@media (prefers-reduced-motion: reduce) {
+  .rd-btn, .rd-lib-item, .rd-toc-item, .rd-toc-close, .rd-box-bar-btn, .rd-lib-del { transition: none; }
+}
+
+/* ── 顶栏窄窗口适配（2026-12-09）───────────────────────────────────────
+   760px 实测原来会折行：品牌被挤成两行、页码也断行。
+   原则：先让出书名宽度，再收起品牌；操作按钮永远保留。 */
+@media (max-width: 900px) {
+  .rd-bar { gap: 6px; }
+  .rd-brand { display: none; }
+  .rd-name { max-width: 24ch; }
+  #rd-pageinfo { font-size: 11px; }
+}
+@media (max-width: 720px) {
+  .rd-bar { padding: 10px 12px; }
+  .rd-btn { padding: 0 8px; }
+  .rd-name { max-width: 16ch; }
+  .rd-btn-sm { padding: 0 6px; }
 }

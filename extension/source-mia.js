@@ -24,10 +24,18 @@
   // receiver 白名单需同步）。文库页/专栏/图文等正文结构各异：先试各站候选
   // 选择器，取不到足够正文再退回通用提取（去导航后取最大文本块）。
   const HOST = String(location.hostname).toLowerCase();
+  // 视频页**不算网页阅读源**（2026-12 用户明确）：视频没有正文可以绑到书上，入口由
+  // video-source.js 那颗「代读当前视频」胶囊负责。这里直接不进 SITES，适配器整段退出，
+  // 于是页面不会再有绑定对话框/绑定胶囊，侧栏书籍页签也不会冒「加入一本书」那张卡。
+  // 「视频页」既包括普通视频页 /video/…，也包括稍后再看/收藏夹这类连播页
+  // （/list/…?bvid=…）—— 地址规则统一在 video-url.js，别再各写一条正则。
+  function isBiliVideoPage() {
+    return !!(window.CoReadVideoUrl && window.CoReadVideoUrl.isVideoUrl(location.href));
+  }
   const SITES = [
     { name: 'marxists', ok: (HOST === 'marxists.org' || HOST.endsWith('.marxists.org')) && /^\/chinese\//.test(location.pathname),
       selectors: [] },
-    { name: 'bilibili', ok: HOST === 'www.bilibili.com' || HOST === 'bilibili.com',
+    { name: 'bilibili', ok: (HOST === 'www.bilibili.com' || HOST === 'bilibili.com') && !isBiliVideoPage(),
       // 候选择器为常见容器，具体以 mia-probe 校准（opus 图文/专栏/视频总结容器各异）
       selectors: ['.opus-detail-content', '.opus-detail', '.article-content', '.rich-text-content', 'article', '#v_content'] },
   ];
@@ -1014,8 +1022,17 @@
   function showFloat(rect, mode) {
     hideFloat();
     floatBtn = makeEl('div', 'coread-mia-ui coread-mia-float');
+    const btnGuided = makeEl('button', 'cm-btn', 'AI 代读');
+    btnGuided.title = '代读选中文字，无需先加入书籍';
+    btnGuided.addEventListener('mousedown', function (e) { e.preventDefault(); });
+    btnGuided.addEventListener('click', function (e) {
+      const ref = { selectedText: lastSelText, sourceUrl: pageUrl, bookTitle: bindingNow ? bindingNow.bookTitle || '' : document.title,
+        ...(bindingNow ? { bookId: bindingNow.bookId, chapter: chapterTitleNow(), chapterUid: chapterUid } : {}) };
+      floatAction(e, function () { globalThis.CoreadGuidedReading.openSelection(ref); });
+    });
+    floatBtn.appendChild(btnGuided);
     if (mode === 'bind') {
-      // 未绑定：只给加入书的入口
+      // 未绑定：除选段代读外，保留加入书的入口
       const btn = makeEl('button', 'cm-btn', '📚 加入一本书');
       btn.title = '本页尚未加入任何书：先选择一本书，之后划线即可共读';
       btn.addEventListener('click', function (e) { floatAction(e, openBindDialog) });

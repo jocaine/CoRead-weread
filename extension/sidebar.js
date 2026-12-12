@@ -19,6 +19,15 @@ function reportExtensionToHost() {
 }
 
 const RECEIVER = 'http://127.0.0.1:7239'
+// 专页里的对话固定属于该代读；阅读其他标签页不改变它的归属。
+const _readingEmbedContext = (() => {
+  if (!String(location.href).includes('readingConversation=')) return null
+  const params = new URL(location.href).searchParams
+  const base = params.get('readingConversation') || ''
+  if (!/^[A-Za-z0-9_]{12,}$/.test(base)) return null
+  document.body.classList.add('reading-embedded')
+  return { base, bookTitle: params.get('readingTitle') || '代读对话' }
+})()
 reportExtensionToHost()   // 必须在这行之后：函数体里用到 RECEIVER
 // 自由模式（2026-09 定调；2026-11 扩为多对话）：侧栏里的独立上下文，引用解析照常
 // 命中正式会意图，对话内容默认不留痕（不进长期记忆、不进正式图）。
@@ -35,6 +44,7 @@ let _freeArchived = []   // 已归档自由对话（墓碑记录：产物去向�
 // 当前自由对话持久化：面板重开/切换 tab 后回到上次那场对话（与 manualBook 同款思路）。
 // 读回发生在 loadState()（异步），这里只提供读写两个入口 + 内存值。
 function saveFreeState() {
+  if (_readingEmbedContext) return
   try { chrome.storage.local.set({ freeConvKey: _freeKey || FREE_KEY }) } catch {}
 }
 function restoreFreeKey() {
@@ -46,6 +56,18 @@ let _savedExitCtx = null  // 进入自由模式前 _currentBook 的快照（退�
 // 是否自由对话 key（默认哨兵 + 新建对话都算）
 function isFreeConvKey(key) {
   return FREE_KEY_RE.test(String(key || ''))
+}
+
+/**
+ * 视频代读对话的 key（video_<bvid>[_pN] / video_xhs_<noteId>，见 videoConversationKey）。
+ *
+ * 为什么侧栏要认识它：在代读结果页时，refreshCurrentBook 会把侧栏上下文切到
+ * 「这场对话所属的那个对象」。视频的那场对话不是一本书——所有"这本书/读书"的文案
+ * （顶栏书名号、开场卡主句）都得跟着换说法（2026-12 用户实报：视频结果页旁边
+ * 侧栏写着"这本书还没有对话"）。
+ */
+function isVideoConvKey(key) {
+  return /^video_/.test(String(key || ''))
 }
 
 // 侧栏调试上报（与 content.js 的 postDebug 同写 receiver/inbox/debug.jsonl，source=sidebar）
@@ -431,6 +453,8 @@ try { document.getElementById('rc-del-btn').innerHTML = ICON_TRASH } catch {}
 //   常驻轮询让用户在**打字之前**就看见。
 // 绿灯要同时满足两条：问得出去（轮询通过）+ 答得回来（SSE 连着）。
 let _replyAnnotationsSupported = false
+let _onwardSupported = false
+let _guidedReadingSupported = false
 let _backendAlive = false   // 轮询结果：接收端答不答得上来（决定能不能发送）
 let _sseOpen = false        // SSE 连接：回复能不能实时推过来（决定灯够不够绿）
 let _pingTimer = null
@@ -478,6 +502,8 @@ async function pingOnce() {
     let info
     try { info = await r.json() } catch {}
     _replyAnnotationsSupported = r.ok && info?.replyAnnotationsVersion === 1
+    _onwardSupported = r.ok && info?.onwardReadingVersion === 1
+    _guidedReadingSupported = r.ok && info?.guidedReadingVersion === 1
     setBackendAlive(r.ok)
   } catch {
     setBackendAlive(false)
@@ -623,6 +649,7 @@ function scheduleRefsSave() {
 window.addEventListener('pagehide', flushRefsSave)
 
 function saveState() {
+  if (_readingEmbedContext) return
   try {
     chrome.storage.local.set({
       refNumCounter: _refNumCounter,
@@ -687,6 +714,13 @@ async function loadState() {
       _manualBook = { base: data.manualBook.base, bookTitle: String(data.manualBook.bookTitle || '').trim() }
     }
   } catch {}
+  if (_readingEmbedContext) {
+    _freeMode = isFreeConvKey(_readingEmbedContext.base)
+    if (_freeMode) _freeKey = _readingEmbedContext.base
+    _currentBook = { ..._readingEmbedContext }
+    selectedAnn = null
+    _selectionStateRestored = true
+  }
 }
 
 // 清除"设为当前引用"的待选标记：意图被成功应用（applySetRef/applyPendingSelect）
@@ -757,6 +791,7 @@ function applySetRef(ann) {
 // ⚠️ 参数列表必须带 `sendResponse`：里面有分支要**同步回答**（侧栏探针），
 // 漏了就报 `sendResponse is not defined`——自检报告里当场现形（2026-11）。
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (_readingEmbedContext && msg?.action !== 'coreadSidebarProbe') return
   if (msg?.action === 'coreadSidebarProbe') {
     // 自检问侧栏的真实状态（2026-11）。为什么要这个口子：
     // 用户连报几轮"还是不行"，而我只能从日志反推"他点的是哪个按钮、抽屉里到底有没有东西"。
@@ -869,6 +904,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     _pendingRefSearch = null
     try { chrome.storage.local.remove('pendingRefSearch') } catch {}
     openDrawerWithSearch(msg.query || '')
+  }
+  if (msg?.action === 'coreadOpenGuidedReading') {
+    receiveReadingSelection(msg.request)
+    sendResponse({ prepared: true })
+  }
+  // 视频页右下角那颗胶囊被点（2026-12）：把面板摆到「视频」页签并去取字幕。
+  // 胶囊只管"叫醒侧栏"（开面板由 service worker 做，那条必须带用户手势），
+  // 摆位置/取字幕是侧栏自己的活。
+  if (msg?.action === 'coreadVideoEntry') {
+    _nbTabPinned = false      // 用户主动来要视频入口，之前手动点过页签也不再挡
+    if (_nbTab !== 'video') setNbTab('video', { auto: true })
+    refreshVideoEntry()
+    sendResponse({ ok: true })
   }
   // AI-001：content.js 广播当前阅读书籍（切书 = 页面导航，content.js 重载即广播）。
   if (msg?.action === 'coreadBookContext') {
@@ -1351,9 +1399,12 @@ function renderDrawer() {
   // 未在读且未手动选书时提示先打开书（2026-10 手动选书也在这里）
   const titleEl = document.getElementById('drawer-title')
   const effBook = effectiveBook()
-  if (titleEl) titleEl.textContent = effBook && effBook.bookTitle
-    ? `引用 · 《${effBook.bookTitle}》`
-    : '暂未关联书籍'
+  if (titleEl) titleEl.textContent = !(effBook && effBook.bookTitle)
+    ? '暂未关联书籍'
+    // 视频代读的对话不是书：不加书名号（2026-12 文案体检）
+    : isVideoConvKey(effBook.base)
+      ? `引用 · ${effBook.bookTitle}`
+      : `引用 · 《${effBook.bookTitle}》`
 
   const anns = filterAnns()
 
@@ -1546,6 +1597,7 @@ function setFontSize(n) {
 // 自由模式（2026-11 多对话）：base = 当前自由对话 key，title = 对话标题——
 // 每个对话一个 key，消息区/讨论栈/命中按 key 隔离，切换对话 = 切上下文。
 function effectiveBook() {
+  if (_readingEmbedContext) return _readingEmbedContext
   if (_freeMode) return { base: _freeKey || FREE_KEY, bookTitle: freeConvTitle(_freeKey) }
   if (_manualBook) return _manualBook
   return _currentBook
@@ -1561,9 +1613,13 @@ function renderCurrentBook() {
   if (!el) return
   const book = effectiveBook()
   if (book && book.bookTitle) {
+    // 三种上下文各说各的：自由对话没有书名；视频代读不是一个"书名"，不加书名号
+    // （2026-12 用户实报：视频结果页旁边顶栏把视频名写成《…》）。
     el.innerHTML = isFreeConvKey(book.base)
       ? '<span style="font-weight:600">自由模式</span>'
-      : `《${esc(book.bookTitle)}》`
+      : isVideoConvKey(book.base)
+        ? `<span style="font-weight:600">视频</span> · ${esc(book.bookTitle)}`
+        : `《${esc(book.bookTitle)}》`
     el.title = book.bookTitle
   } else {
     el.innerHTML = '<em>We read to know we are not alone.</em>'
@@ -1821,6 +1877,28 @@ function applyBookContext(ctx, why, opts) {
  *     问不到就退回 URL 里那个书 ID —— 绝不因为"问不到"而清空。
  */
 async function refreshCurrentBook() {
+  if (_readingEmbedContext) { renderCurrentBook(); renderNoBookView(); return }
+  // 叠页只有阅读内容，对话仍在浏览器的插件侧栏。切到任何代读结果都认它自己的对话。
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+    const own = chrome.runtime.getURL('guided-reading.html')
+    if (tab?.url?.split('?')[0] === own) {
+      const readingId = Number(new URL(tab.url).searchParams.get('id'))
+      const response = await fetch(`${RECEIVER}/guided-reading?id=${readingId}`, { signal: AbortSignal.timeout(4000) })
+      if (!response.ok) return
+      const document = await response.json()
+      if (!/^[A-Za-z0-9_]{12,}$/.test(document.conversation || '')) return
+      if (isFreeConvKey(document.conversation)) {
+        if (!_freeMode) await toggleFreeMode({ autoCreate: false })
+        await switchFreeConversation(document.conversation)
+      } else {
+        if (_freeMode) await toggleFreeMode({ refreshReading: false })
+        leaveManualBookIfRealRead({ base: document.conversation, bookTitle: document.title })
+        applyBookContext({ bookId: document.conversation, bookTitle: document.title }, 'guided-page:当前代读所属对话', { authoritative: true })
+      }
+      return
+    }
+  } catch {}
   // 自由模式期间保持自由上下文：不被面板重开/活动 tab 变化刷新覆盖（退出时手动恢复）
   if (_freeMode) {
     applyBookContext({ bookId: _freeKey || FREE_KEY, bookTitle: freeConvTitle(_freeKey) })
@@ -2284,6 +2362,7 @@ function renderNoBookView() {
    */
   syncIntro()
   refreshWebBindEntry()  // AI-021：无书状态时按活动 tab 显示/隐藏网页绑定入口
+  refreshVideoEntry()    // 2026-12：视频页时在「视频」页签露出代读入口（没亲手点过页签还会自动切过去）
 }
 
 // 拉取已读书籍列表（GET /books → { books: [{ base, bookTitle, wereadBookId, updatedAt }] }）。
@@ -2417,7 +2496,980 @@ function buildBookItem(b) {
 
 // 无书界面的已读书籍书单（内联渲染，不用点按钮）：加载中 / 服务未启动 / 空 /
 // 无匹配 / 正常书单，五种面貌都在这里定。
+// ── 书籍 / 视频两个页签（2026-12）─────────────────────────────────────────
+// 视频一天可能几十个，和"读三周的一本书"不是同一种东西，混在一个列表里会被冲垮。
+// 现在只把页签立起来：视频列表等代读结果落库后再填，这里先给空态。
+let _nbTab = 'books'
+
+/**
+ * 视频代读支持哪些站点 —— **界面文案里一律不写站名**，能出现站名的地方只有这里。
+ *
+ * 为什么：以后要接第二个视频站（YouTube / 抖音…）时，只往这张表里加一条，空态、
+ * "当前支持"那一行、视频列表右端的来源标签就一起变了；写死在文案里的话得满文件找，
+ * 必然漏掉一两处，于是界面上写着"支持 B站"、实际还支持别的，或者反过来。
+ *
+ * keyTag：对话 key（videoConversationKey）里的站点标记，用来**从历史记录反推站点**。
+ * 小红书是 video_xhs_<noteId>，所以 xhs；B 站是历史存量的 video_<bvid>、没有标记，
+ * 留空表示"认不出标记时归它"。
+ *
+ * 加抖音时：这边补一条 { id:'douyin', name:'抖音', keyTag:'dy' }，并在
+ * videoConversationKey 里生成 video_dy_<id>；空态、列表标签和站点 chip 都不用再改。
+ *
+ * 现在两项（B站 / 小红书），所以还没做成下拉 / 站点列表页。
+ */
+const VIDEO_SITES = [
+  { id: 'bilibili', name: 'B站', keyTag: '' },
+  { id: 'xiaohongshu', name: '小红书', keyTag: 'xhs' },
+]
+
+/** 「当前支持 B站」那一行：站点名全部来自 VIDEO_SITES，站点多了自然排成一片 chip */
+function renderVideoSites() {
+  const chips = VIDEO_SITES.map(s => '<span class="nb-site">' + esc(s.name) + '</span>').join('')
+  return '<div class="nb-sites"><span class="nb-sites-k">当前支持</span>' + chips + '</div>'
+}
+
+let _nbTabPinned = false   // 用户亲手点过页签 → 之后不再跟着页面自动切
+
+function setNbTab(tab, { auto = false } = {}) {
+  if (tab !== 'books' && tab !== 'video') return
+  // 只有用户亲手点的才算"钉住"：自动切换不能覆盖他的选择
+  if (!auto) _nbTabPinned = true
+  if (_nbTab === tab) return
+  _nbTab = tab
+  _nbRenderKey = null   // 换页签必须重画，不能让上一个页签的指纹挡住
+  for (const el of document.querySelectorAll('.nb-tab')) {
+    const on = el.dataset.tab === tab
+    el.classList.toggle('on', on)
+    el.setAttribute('aria-selected', on ? 'true' : 'false')
+  }
+  renderNoBookList()
+  // 网页阅读源卡片与 PDF 入口都只对书有意义，视频页签下藏起来；
+  // 切回书籍要按当前标签页重新判断该不该出现。
+  if (tab === 'books') {
+    renderBottomSlot(true)
+    refreshWebBindEntry()
+  } else {
+    // 切到视频页签：按活动标签页决定视频源卡要不要出现（allowSwitch=false：别反过来再切）
+    refreshVideoEntry({ allowSwitch: false })
+  }
+}
+
+/**
+ * 视频页签的界面状态：藏掉只有书才有的两样东西（网页阅读源卡、PDF 入口条），
+ * 顶部那张状态卡也整张让位 —— 视频空态由书单区那张居中的卡说完，两张卡说同一件事太啰嗦。
+ *
+ * ⚠️ 这里藏状态卡是安全的，因为页签行在 DOM 里排在它**之前**（.nb-tabbar 是
+ * #no-book-view 的第一个元素）。2026-12 踩过：页签原先排在状态卡后面，一藏卡，
+ * 上面少了 85px，下面的页签跟着往上一跳 —— 用户看到的就是"点视频页签，页签换位置了"。
+ * 以后要往顶部塞东西，只能塞在页签行的**下面**。
+ */
+function applyNbTabState() {
+  const video = _nbTab === 'video'
+  const favoriteBinding = document.getElementById('nb-favorite-binding')
+  if (favoriteBinding) favoriteBinding.hidden = !video
+  if (video) {
+    const webCard = document.getElementById('nb-web-card')
+    const readerBar = document.getElementById('nb-reader-bar')
+    if (webCard) webCard.hidden = true
+    if (readerBar) readerBar.hidden = true
+  } else {
+    // 视频源卡 + 视频列表 + 视频搜索框只属于视频页签。2026-12 实报：切回书籍页签时
+    // 列表没藏，那行视频就留在了书籍列表上方（看着像"视频被归到书籍里"）。
+    const videoCard = document.getElementById('nb-video-card')
+    const videoList = document.getElementById('nb-video-list')
+    const videoSearch = document.getElementById('nb-video-search')
+    if (videoCard) videoCard.hidden = true
+    if (videoList) videoList.hidden = true
+    if (videoSearch) videoSearch.hidden = true
+  }
+  const head = document.querySelector('#no-book-view .nb-head')
+  if (head) head.hidden = video
+}
+
+function ensureNbTabs() {
+  const bar = document.getElementById('nb-tabs')
+  if (!bar || bar.dataset.bound) return
+  bar.dataset.bound = '1'
+  bar.addEventListener('click', event => {
+    const btn = event.target.closest('.nb-tab')
+    if (btn) setNbTab(btn.dataset.tab)
+  })
+}
+
+let _videoHistory = null      // GET /video-conversations 的结果（null = 还没拉过）
+let _videoHistoryLoading = false
+let _videoHistoryFailed = false   // 上一次拉取失败（服务没起来/断线）：空态要说明"在重试"，不能装成"没有"
+let _videoHistoryRetryTimer = 0
+let _videoPollTimer = 0       // 有视频在代读时的轮询句柄（进度要一直看得到）
+
+/**
+ * 视频代读跑得比较久（几分钟），界面必须一直答得出"它在不在工作"——
+ * 用户实报：点完只看到一句 toast，过一会儿就不知道有没有在跑。
+ * 状态以**服务端为准**（/video-conversations 的 pending 字段），这样切标签页、
+ * 关掉再开侧栏都还在；有 pending 时每 4 秒拉一次直到结束。
+ */
+function videoPendingInfo(key) {
+  return (_videoHistory || []).find((v) => v.key === key) || null
+}
+function scheduleVideoPoll() {
+  clearTimeout(_videoPollTimer)
+  if (!(_videoHistory || []).some((v) => v.pending)) return
+  _videoPollTimer = setTimeout(() => { refreshVideoHistory() }, 4000)
+}
+
+/**
+ * 视频的封面/时长/UP 主缓存（chrome.storage.local）。
+ *
+ * 浏览器只留一份显示用副本；本机数据库保存长期资料，重装后从本机恢复。
+ * 旧扩展已有的封面和已读标记也会补存；缺失的图片地址仍需从视频页重新获取。
+ */
+const VIDEO_META_KEY = 'videoMetaCache'
+const VIDEO_META_LIMIT = 120
+let _videoMetaCache = null
+let _videoMetaDirty = {}
+let _videoStateSync = Promise.resolve()
+let _videoStateTimer = 0
+function syncVideoState() {
+  _videoStateSync = _videoStateSync.then(async () => {
+    await loadVideoMetaCache()
+    const viewed = []
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i)
+        if (/^coread-video-viewed:\d+$/.test(key) && localStorage.getItem(key) === '1') viewed.push(Number(key.split(':')[1]))
+      }
+    } catch {}
+    const send = async (entries, onlyMissing) => {
+      const response = await fetch(`${RECEIVER}/video-meta`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entries, onlyMissing, viewed }),
+      })
+      if (!response.ok) throw Error('video state save failed')
+      const data = await response.json()
+      if (!data.entries || !Array.isArray(data.viewed)) throw Error('invalid video state')
+      return data
+    }
+    // 旧浏览器副本只补空值，避免覆盖本机已经更新的地址。
+    let data = await send(_videoMetaCache || {}, true)
+    const dirty = { ..._videoMetaDirty }
+    if (Object.keys(dirty).length) data = await send(dirty, false)
+    for (const [key, value] of Object.entries(dirty)) if (_videoMetaDirty[key] === value) delete _videoMetaDirty[key]
+    _videoMetaCache = { ...data.entries, ..._videoMetaDirty }
+    try {
+      for (const id of data.viewed) localStorage.setItem('coread-video-viewed:' + id, '1')
+      await chrome.storage.local.set({ [VIDEO_META_KEY]: _videoMetaCache })
+    } catch {}
+    if (_nbTab === 'video') paintVideoHistory()
+  }).catch(() => {
+    // 服务未启动时保留本地资料，稍后重试，不把视频列表误报为空。
+    clearTimeout(_videoStateTimer)
+    _videoStateTimer = setTimeout(() => { syncVideoState() }, 5000)
+  })
+  return _videoStateSync
+}
+async function loadVideoMetaCache() {
+  if (_videoMetaCache) return
+  try {
+    const data = await chrome.storage.local.get(VIDEO_META_KEY)
+    _videoMetaCache = data?.[VIDEO_META_KEY] || {}
+  } catch { _videoMetaCache = {} }
+}
+function rememberVideoMeta(bvid, meta) {
+  if (!bvid || !meta) return
+  if (!_videoMetaCache) _videoMetaCache = {}
+  const prev = _videoMetaCache[bvid] || {}
+  const next = { ...prev }
+  for (const k of ['cover', 'duration', 'owner']) if (meta[k]) next[k] = meta[k]
+  next.ts = Date.now()
+  if (JSON.stringify(prev) === JSON.stringify(next)) return
+  _videoMetaCache[bvid] = next
+  _videoMetaDirty[bvid] = next
+  clearTimeout(_videoStateTimer)
+  _videoStateTimer = setTimeout(() => { syncVideoState() }, 250)
+  const keys = Object.keys(_videoMetaCache)
+  if (keys.length > VIDEO_META_LIMIT) {
+    keys.sort((a, b) => (Number(_videoMetaCache[a].ts) || 0) - (Number(_videoMetaCache[b].ts) || 0))
+    for (const old of keys.slice(0, keys.length - VIDEO_META_LIMIT)) delete _videoMetaCache[old]
+  }
+  try { chrome.storage.local.set({ [VIDEO_META_KEY]: _videoMetaCache }) } catch {}
+}
+
+/** 从对话 key 反推 bvid：video_BV1xx / video_BV1xx_p2（只用于 B 站补封面） */
+function videoBvidOfKey(key) {
+  return String(key || '').match(/^video_(BV[0-9A-Za-z]+)/)?.[1] || ''
+}
+
+/**
+ * 视频元信息缓存的 key：B 站用 bvid（沿用旧缓存，不失效），小红书用 xhs_<noteId>。
+ * 历史记录 key 形如 video_BV1xx / video_xhs_<24hex>，两个方向都要能对上：
+ * 画列表时从 key 反推，刚取完字幕时从结果对象取。
+ */
+function videoMetaKeyOfKey(key) {
+  const k = String(key || '')
+  const bvid = k.match(/^video_(BV[0-9A-Za-z]+)/)?.[1]
+  if (bvid) return bvid
+  const noteId = k.match(/^video_xhs_([0-9a-f]{24})$/i)?.[1]
+  return noteId ? 'xhs_' + noteId.toLowerCase() : ''
+}
+
+function videoMetaKeyOfSource(src) {
+  if (!src) return ''
+  const bvid = String(src.bvid || '').trim()
+  if (/^BV[0-9A-Za-z]+$/.test(bvid)) return bvid
+  const noteId = String(src.noteId || '').trim().toLowerCase()
+  if (src.site === 'xiaohongshu' && /^[0-9a-f]{24}$/.test(noteId)) return 'xhs_' + noteId
+  return ''
+}
+
+/**
+ * 从对话 key 反推来源站点（列表右端要标"这条来自哪个站"）。key 由 videoConversationKey 生成：
+ * video_<bvid>[_pN]（B站，历史存量没有站点标记）/ video_xhs_<noteId>（小红书）。
+ * 标记来自 VIDEO_SITES.keyTag —— 以后加站只改那张表，这里不用动。
+ * 认不出返回 null（不标），**不要默认成 B站**：标错了比不标更误导。
+ */
+function videoSiteOfKey(key) {
+  const k = String(key || '')
+  for (const s of VIDEO_SITES) {
+    if (!s.keyTag) continue
+    const prefix = 'video_' + s.keyTag + '_'
+    // 前缀后面必须还有 id（video_xhs_ 这种空壳不算，正常流程也产生不出来）
+    if (k.length > prefix.length && k.startsWith(prefix)) return s
+  }
+  // 没有站点标记 = B站（videoConversationKey 给 B站用的是 video_<bvid>，历史记录都是这个形状）
+  if (/^video_BV[0-9A-Za-z]+(_p\d+)?$/.test(k)) return VIDEO_SITES.find((s) => !s.keyTag) || null
+  return null
+}
+
+/** 列表里的字数：过千用"千字"，别让 3609 这种数字占满一行 */
+function fmtChars(n) {
+  const v = Math.round(Number(n) || 0)
+  if (!v) return ''
+  return v < 1000 ? v + ' 字' : (v / 1000).toFixed(1).replace(/\.0$/, '') + ' 千字'
+}
+/** 时长角标：mm:ss（超过一小时 h:mm:ss） */
+function fmtDuration(sec) {
+  const s0 = Math.max(0, Math.floor(Number(sec) || 0))
+  if (!s0) return ''
+  const h = Math.floor(s0 / 3600)
+  const m = Math.floor((s0 % 3600) / 60)
+  const s = s0 % 60
+  const pad = (x) => String(x).padStart(2, '0')
+  return h ? h + ':' + pad(m) + ':' + pad(s) : m + ':' + pad(s)
+}
+
+/**
+ * 视频列表拉取失败（本机服务重启中/断线）时**不能**把结果当成"没有代读过视频"缓存下来：
+ * 2026-12-09 用户实报——重启 CoRead 后先打开侧栏，第一拉刚好赶在接收端起来之前失败，
+ * 列表就一直空着，直到重新发起一次代读才恢复。现在记失败态、按 3 秒重试，空态文案也分开写。
+ */
+function scheduleVideoHistoryRetry() {
+  clearTimeout(_videoHistoryRetryTimer)
+  if (!_videoHistoryFailed || _nbTab !== 'video') return
+  _videoHistoryRetryTimer = setTimeout(() => { refreshVideoHistory() }, 3000)
+}
+
+/**
+ * 「代读过的视频」列表（2026-12）。视频代读的对话按 video_<bvid> / video_xhs_<noteId> 存，
+ * **不是书**——混进书籍列表会让用户以为刚读的视频是一本书（用户实报）。它有自己的入口。
+ * 空列表时退回原来那张居中空态。
+ */
+async function refreshVideoHistory() {
+  if (_videoHistoryLoading) return
+  _videoHistoryLoading = true
+  try {
+    await loadVideoMetaCache()
+    await syncVideoState()
+    const resp = await fetch(`${RECEIVER}/video-conversations`)
+    const data = await resp.json()
+    if (!resp.ok) throw Error(`HTTP ${resp.status}`)
+    _videoHistory = Array.isArray(data?.videos) ? data.videos : []
+    _videoHistoryFailed = false
+    await ensureVideoCovers(_videoHistory)
+    await syncVideoState()
+  } catch {
+    _videoHistoryFailed = true   // 保留旧列表（如果有）：不能用一次失败抹掉已经显示出来的记录
+    if (_videoHistory === null) _videoHistory = []
+  } finally {
+    _videoHistoryLoading = false
+    paintVideoHistory()
+    paintVideoCard()
+    scheduleVideoPoll()
+    scheduleVideoHistoryRetry()
+  }
+}
+
+/**
+ * 补封面：列表里缺封面/时长的视频，找任意一个 B 站标签页让页面脚本去查。
+ * 侧栏页直接 fetch api.bilibili.com 会被 CORS 拦（manifest 只授了 www.bilibili.com），
+ * 而页面上下文带登录态、同源，查询不受限。查不到就保持占位块，不影响列表本身。
+ */
+async function ensureVideoCovers(items) {
+  const missing = [...new Set((items || []).map((v) => videoBvidOfKey(v.key))
+    .filter((bvid) => bvid && !((_videoMetaCache || {})[bvid] || {}).cover))].slice(0, 12)
+  if (!missing.length) return
+  let tabs = []
+  try { tabs = await chrome.tabs.query({ url: 'https://www.bilibili.com/*' }) } catch { return }
+  const tab = tabs.find((t) => t && t.id)
+  if (!tab) return
+  const ans = await chrome.tabs.sendMessage(tab.id, { action: 'coreadVideoCovers', bvids: missing }).catch(() => null)
+  if (!ans || !ans.ok || !ans.covers) return
+  for (const [bvid, meta] of Object.entries(ans.covers)) rememberVideoMeta(bvid, meta)
+}
+
+function videoResultIsUnread(id) {
+  if (!(Number(id) > 0)) return false
+  try { return localStorage.getItem('coread-video-viewed:' + id) !== '1' } catch { return false }
+}
+
+window.addEventListener('storage', event => {
+  if (event.key?.startsWith('coread-video-viewed:')) {
+    syncVideoState()
+    if (_nbTab === 'video') paintVideoHistory()
+  }
+})
+
+function paintVideoHistory() {
+  const listEl = document.getElementById('nb-video-list')
+  const msgEl = document.getElementById('nb-empty')
+  const searchEl = document.getElementById('nb-video-search')
+  if (!listEl) return
+  // 这只属于视频页签：书籍页签下什么都不画（否则会漏到书单上方，2026-12 实报）
+  if (_nbTab !== 'video') {
+    listEl.hidden = true
+    if (searchEl) searchEl.hidden = true
+    return
+  }
+  const all = _videoHistory || []
+  // 页签行右端的计数：书籍页签显示本数，视频页签显示支数（同一个元素，2026-12 用户要求）。
+  // 搜索时也显示总数（和书籍页签一致：计数说的是"有多少"，不是"筛出了多少"）。
+  const countEl = document.getElementById('nb-books-count')
+  if (countEl) {
+    countEl.textContent = all.length ? String(all.length) : ''
+    countEl.hidden = !all.length
+  }
+  // 有视频就显示搜索框（2026-12 用户要求"放最上面"后反馈看不见——按数量的阈值在视频页签
+  // 太苛刻：只有一两支时也得看得见入口）。一本书那种"少了不占地方"的规则不适用于这里。
+  const showSearch = all.length > 0
+  if (searchEl) searchEl.hidden = !showSearch
+  const q = (showSearch && searchEl ? searchEl.value : '').trim().toLowerCase()
+  const items = q ? all.filter((v) => String(v.title || '').toLowerCase().includes(q)) : all
+  if (!all.length) {
+    listEl.hidden = true
+    listEl.innerHTML = ''
+    if (msgEl) {
+      // 空态占满书单区居中：一片空白比一行字更让人以为坏了
+      msgEl.className = 'nb-msg'
+      msgEl.innerHTML = _videoHistoryFailed
+        // 拉取失败 ≠ 没有记录：重启主程序后第一拉经常赶在接收端起来之前，不能骗用户说"没读过"
+        ? '<span class="nb-badge lg"><svg><use href="#nb-video-glyph"></use></svg></span>' +
+          '<div class="nb-msg-title">还没连上本机服务</div>' +
+          '<div class="nb-msg-sub">已代读的视频记录都还在，连上就会自动显示；正在重试…</div>'
+        : '<span class="nb-badge lg"><svg><use href="#nb-video-glyph"></use></svg></span>' +
+          '<div class="nb-msg-title">还没有代读过视频</div>' +
+          // 这里**不写站名**：哪些站能用由下面那一行（VIDEO_SITES）回答，正文只说怎么用
+          '<div class="nb-msg-sub">在视频页发起代读<br>它会先替你看完，再告诉你值不值得看</div>' +
+          renderVideoSites()
+      msgEl.hidden = false
+      syncVideoEmptyCopy()
+    }
+    return
+  }
+  // 有视频、但没有一条命中搜索词：要说"没有匹配"，不能说"还没有代读过视频"
+  if (!items.length) {
+    listEl.hidden = true
+    listEl.innerHTML = ''
+    if (msgEl) {
+      msgEl.className = 'nb-msg'
+      msgEl.innerHTML =
+        '<span class="nb-badge lg"><svg><use href="#nb-video-glyph"></use></svg></span>' +
+        '<div class="nb-msg-title">没有匹配的视频</div>' +
+        '<div class="nb-msg-sub">换个词试试</div>'
+      msgEl.hidden = false
+      syncVideoEmptyCopy()
+    }
+    return
+  }
+  if (msgEl) msgEl.hidden = true
+  listEl.hidden = false
+  listEl.innerHTML = ''
+  for (const v of items) {
+    const metaKey = videoMetaKeyOfKey(v.key)
+    const cached = (metaKey && _videoMetaCache && _videoMetaCache[metaKey]) || {}
+    // 当前正在看的这支视频，content script 刚取回过封面，比缓存还新
+    const liveKey = videoMetaKeyOfSource(_videoSource)
+    const live = metaKey && liveKey === metaKey && _videoSource && !_videoSource.error ? _videoSource : null
+    const cover = cached.cover || (live && live.cover) || ''
+    const duration = Number(cached.duration || (live && live.duration) || 0)
+    const owner = String(cached.owner || (live && live.owner) || '')
+    const row = document.createElement('div')
+    row.className = 'nv-item'
+    // 失败态：这场代读一次成功的结果都没有（服务端 failed 字段，见 receiver 的 /video-conversations）。
+    // 判定收在这里，画行、鼠标提示、点击三处共用同一个结论，不各算一遍。
+    const failed = !!v.failed && !v.pending && !v.latestId
+    const unread = !v.pending && videoResultIsUnread(v.latestId)
+    row.classList.toggle('nv-unread', unread)
+    row.dataset.id = v.pending ? '' : String(v.latestId || '')
+    row.dataset.key = String(v.key || '')
+    row.dataset.pending = v.pending ? '1' : ''
+    row.dataset.failed = failed ? '1' : ''
+    if (failed) row.dataset.error = String(v.lastError || '')
+    // 失败态必须有自己的措辞：这时候既没有上次结果、也不是在跑，说"还没有结果"会让人
+    // 以为再等等就有（2026-12 用户实报"这一项点不开"，就是这么被误读的）。
+    row.title = v.pending
+      ? '这次还在代读，完成后可在列表查看'
+      : failed
+        ? '这次代读失败了' + (String(v.lastError || '').trim() ? '：' + String(v.lastError).trim().slice(0, 80) : '')
+          + '（在视频页重新点「代读整个视频」可重试）'
+        : (unread ? '代读结果尚未浏览' : v.latestId ? '打开最近一次代读结果' : '这份代读还没有结果')
+    // 缩略图（4:3）：有封面用封面；没有（或加载失败）**直接写"暂无封面"**——
+    // 用户明确否掉了"看起来像正在加载"的两版（色块+首字、渐变+播放键）。
+    const thumb = document.createElement('span')
+    thumb.className = 'nv-thumb'
+    const thumbWrap = document.createElement('span')
+    thumbWrap.className = 'nv-thumb-wrap'
+    thumbWrap.appendChild(thumb)
+    const drawFallback = () => {
+      thumb.classList.add('no-cover')
+      const box = document.createElement('span')
+      box.className = 'nv-fallback'
+      box.innerHTML = '<svg class="nv-fallback-icon" viewBox="0 0 24 24" aria-hidden="true">'
+        + '<rect x="3" y="5.6" width="18" height="12.8" rx="2.6" fill="none" stroke="currentColor" stroke-width="2"/>'
+        + '<path d="M10.4 9.3 15.2 12l-4.8 2.7z" fill="currentColor"/></svg>'
+        + '<span class="nv-fallback-text">暂无封面</span>'
+      thumb.insertBefore(box, thumb.firstChild)   // 插在时长角标前面（角标是绝对定位，不影响布局）
+    }
+    if (cover) {
+      const img = document.createElement('img')
+      img.alt = ''
+      img.loading = 'lazy'
+      // 封面来自 B 站 / 小红书的图床。小红书图床对跨站来源更挑剔，统一不带 Referer，
+      // 免得侧栏（chrome-extension://）的 Referer 被 CDN 当成盗链拒掉，白丢一张封面。
+      img.referrerPolicy = 'no-referrer'
+      img.src = cover
+      img.addEventListener('error', () => { img.remove(); drawFallback() })
+      thumb.appendChild(img)
+    } else drawFallback()
+    if (duration) {
+      const badge = document.createElement('span')
+      badge.className = 'nv-dur'
+      badge.textContent = fmtDuration(duration)
+      thumb.appendChild(badge)
+    }
+    const main = document.createElement('span')
+    main.className = 'nv-main'
+    const title = document.createElement('div')
+    title.className = 'nv-title'
+    title.textContent = String(v.title || '视频代读')
+    // 元信息一行：作者·字数·日期（或代读进度）在左，**来源站点在右**，删除按钮钉在最右端。
+    //
+    // 来源站是"元信息"，不是标题的一部分。第一版把它放在标题那一行右端（2026-12 用户否掉
+    // "不太好看"）：380px 下标题少了 44px、300px 下少了 77px，标题的省略号还会顶到站名旁边，
+    // 像两列硬挤在一起；元信息行也被挤得换行，行高从 92px 涨到 95~116px 不等。
+    // 现在放回元信息这一行（HIG：层级靠"这一行是什么"决定，动作/标注不侵占内容宽度），
+    // 标题拿回整行宽度，元信息固定一行、长了省略，行高回到统一。
+    const meta = document.createElement('span')
+    meta.className = 'nv-meta'
+    const metaText = document.createElement('span')
+    metaText.className = 'nv-meta-text'
+    if (v.pending) {
+      // 正在代读：用运行态替换日期。有逐段进度就显示"5/19 · 段标题"（2026-12-09），
+      // 还没开始分段/旧主程序没有进度通道时退回已跑时长 —— 用户要能一直看见"它在工作"。
+      meta.classList.add('pending')
+      const sec = Math.max(0, Math.round((Date.now() - Number(v.pendingSince || Date.now())) / 1000))
+      const progress = v.progress && Number(v.progress.total) > 0 ? v.progress : null
+      metaText.textContent = progress
+        ? '● ' + readingProgressLabel(progress) + (sec >= 60 ? `（${Math.floor(sec / 60)} 分钟）` : '')
+        : '● 正在代读…' + (sec >= 3 ? ` 已 ${sec} 秒` : '')
+    } else if (failed) {
+      // 一次都没成功的行（2026-12）：和运行态一样用"●"占住元信息行，但换成失败的字和色。
+      // 不写作者/字数——那是"读完了"的信息，摆在失败旁边会让人以为只是打不开内容。
+      meta.classList.add('failed')
+      metaText.textContent = '● 代读失败' + (fmtBookDate(v.failedAt || v.updatedAt) ? ' · ' + fmtBookDate(v.failedAt || v.updatedAt) : '')
+    } else {
+      metaText.textContent = [
+        owner,
+        fmtChars(v.chars) ? '约 ' + fmtChars(v.chars) : '',
+        Number(v.count) > 1 ? v.count + ' 次代读' : '',
+        fmtBookDate(v.updatedAt),
+      ].filter(Boolean).join(' · ')
+    }
+    // 来源站点：站名只来自 VIDEO_SITES；认不出就整串不渲染 —— 别瞎猜成 B站，标错比不标更误导。
+    // 样式上不分站（2026-12 用户定调：只用灰色，不做站点品牌色），所以这里不挂 data-site。
+    const site = videoSiteOfKey(v.key)
+    const siteEl = document.createElement('span')
+    siteEl.className = 'nv-site'
+    if (site) siteEl.textContent = site.name
+    else siteEl.hidden = true
+    // 删除：连带这场对话里的代读结果一起删（每行一个，平时隐形）。
+    // 它和来源站共用元信息行右端那一格：平时显示站名，悬停/键盘聚焦时淡出站名、淡入垃圾桶，
+    // 不额外占宽、也不让布局跳动（苹果列表行处理"尾部元信息 ⇄ 尾部动作"的常见做法）。
+    const del = document.createElement('button')
+    del.type = 'button'
+    del.className = 'nv-del'
+    del.title = '删除这支视频的代读记录'
+    del.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>'
+    del.addEventListener('click', (e) => { e.stopPropagation(); deleteVideoConversation(v) })
+    meta.append(metaText, siteEl, del)
+    main.append(title, meta)
+    row.append(thumbWrap, main)
+    listEl.appendChild(row)
+  }
+}
+
+/**
+ * 删除一支视频的代读记录（2026-12 用户定调）：**连带它这场对话里的代读结果一起删**。
+ * 结果就是该对话里带 guidedReading 的 assistant 消息，所以删整个对话就够了；
+ * 不逐个删结果——那种"删了列表项、结果页还在"的半删法更容易把人绕晕。
+ *
+ * 正在代读时删除 = **先停止，再删除**（2026-12 用户定调）：删除动作本身只是删库，
+ * 不会打断 agent 那头已经跑起来的任务；不先发停止信号的话，结果会在删完之后照常写回、
+ * 并可能自动弹出一个"已删项"的结果页。停止是异步的（agent 走到下一个检查点才生效），
+ * 晚到的结果由接收端的删除墓碑兜住（见 receiver/index.js 的 markDeletedVideo）。
+ */
+async function deleteVideoConversation(item) {
+  const title = String(item?.title || '这支视频')
+  const pending = !!item?.pending
+  const ok = await showConfirm(
+    pending ? '停止代读并删除这条记录？' : '删除这支视频的代读记录？',
+    pending
+      ? `视频「${title}」正在代读。删除会先停止这次代读（已经读好的部分不会保留），再把记录一起删掉，不能恢复。`
+      : `视频「${title}」的代读结果会一起删除，不能恢复。`,
+    { okText: pending ? '停止并删除' : '删除' })
+  if (!ok) return
+  // 先发停止信号：只删库不会打断 agent 正在跑的任务（停止在 agent 的下一个检查点生效）。
+  // targetTs 用 pendingSince——它就是这轮提问落库的 timestamp，agent 只消费发给这一轮的信号
+  //（见 agent/lib/session-stop.js）；拿不到就不发，宁可让它跑完（结果由墓碑丢弃），
+  // 也不能发一条没有目标的信号——那会误停下一轮。
+  const stopTs = Number(item?.pendingSince) || 0
+  if (pending && item?.key && stopTs) {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 3000) : 0
+    try {
+      await fetch(`${RECEIVER}/session-stop`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conv: item.key, targetTs: stopTs }),
+        ...(ctrl ? { signal: ctrl.signal } : {}),
+      })
+    } catch {
+      // 停止请求没送到也不要卡住删除：墓碑会把晚到的结果丢掉（见 receiver 的 markDeletedVideo）
+    } finally { if (timer) clearTimeout(timer) }
+  }
+  try {
+    const resp = await fetch(`${RECEIVER}/video-conversations`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'delete', key: item.key }),
+    })
+    const data = await resp.json().catch(() => null)
+    if (!resp.ok || !data?.ok) throw Error(data?.error || `删除失败（HTTP ${resp.status}）`)
+    _videoHistory = (_videoHistory || []).filter((x) => x.key !== item.key)
+    paintVideoHistory()
+    showToast(pending ? '已停止代读并删除记录' : '已删除这支视频的代读记录')
+  } catch (e) {
+    showToast(String((e && e.message) || '删除失败，请重试'), true)
+  } finally {
+    // 视频代读没有提问气泡、没有流式气泡，「停止」的收尾事件认不出这一轮
+    //（isCurrentTurn 要求 _awaitUserEl/_streamEl，而视频两样都没有）；
+    // 既然后台已经不再跑它了，等待态在本地清掉，别让发送按钮一直停在「停止」。
+    if (pending) finishWaiting()
+  }
+}
+
+function renderNoVideoList() {
+  const listEl = document.getElementById('nb-list')
+  const msgEl = document.getElementById('nb-empty')
+  const searchEl = document.getElementById('nb-search')
+  if (searchEl) searchEl.hidden = true
+  if (listEl) { listEl.hidden = true; listEl.innerHTML = '' }
+  if (!msgEl) return
+  paintVideoHistory()                 // 先按缓存画（打开页签不闪空白）
+  // 没拉过、或上次拉取失败（主程序刚重启还没起来）：重新拉一次，别让空态永久停在那儿
+  if (_videoHistory === null || _videoHistoryFailed) refreshVideoHistory()
+}
+
+// ── 视频源入口（2026-12）──────────────────────────────────────────────────
+/**
+ * 活动标签页是支持的视频站时，「视频」页签顶部出现一张卡：标题 + 「代读整个视频」。
+ *
+ * 为什么放在页签里、不放顶栏：用户 2026-12 明确要求去掉顶栏那个常驻的「文章代读」按钮
+ * ——顶栏只留全局的东西（模式开关 / 会意图 / 更多设置）。代读入口改成**跟着当前页面出现**，
+ * 和「网页阅读源」那张卡同一个思路：页面上有什么，才出现对应的入口。
+ *
+ * 字幕由 content script 去取：B 站是 video-source.js（页面上下文才带得到登录 cookie），
+ * 小红书是 video-source-xhs.js（页面数据 + xhscdn 上的字幕文件）。侧栏只负责发一条消息
+ * 把结果要过来。
+ *
+ * 支持两种视频页地址：
+ *   - B 站：/video/BV…，以及稍后再看/收藏夹这类连播页（/list/…?bvid=…）。地址规则
+ *     统一在 video-url.js —— 2026-12 实报：原先只认 /video/，稍后再看页面上胶囊和
+ *     这张卡都不出现（连播页的 bvid 只在查询串里）。
+ *   - 小红书：/explore/<笔记id>、/discovery/item/<笔记id>、/user/profile/<uid>/<笔记id>
+ */
+const XHS_VIDEO_PAGE_RE = /^https?:\/\/(?:www\.)?xiaohongshu\.com\/(?:(?:explore|discovery\/item)\/[0-9a-f]{24}|user\/profile\/[0-9a-f]{24}\/[0-9a-f]{24})/i
+function isVideoPageUrl(url) {
+  const s = String(url || '')
+  return !!(window.CoReadVideoUrl && window.CoReadVideoUrl.isVideoUrl(s)) || XHS_VIDEO_PAGE_RE.test(s)
+}
+let _videoPageUrl = ''    // 卡片对应的页面地址：换了视频就得重取字幕
+let _videoSource = null   // 取回的字幕结果，或 { error, code, transient }
+let _videoLoading = false
+const _videoSending = new Set()
+let _videoAt = 0          // 上一次真正去取字幕的时间：瞬态失败要能自动重来，又不能一秒内反复打接口
+let _videoInjectedFor = '' // 已经补注入过内容脚本的页面（tabId|url）：同一页面只补一次
+const VIDEO_MSG_TRIES = 8 // 等内容脚本就绪：8 次、间隔 700ms（加上前面两次探问，最坏约 5.6 秒）
+function videoSleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)) }
+
+/** 视频在界面上的名字：标题 [+ P2]。分 P 必须带上，否则同一支视频的几集看起来一样。 */
+function videoLabel(src) {
+  return [String(src?.title || '').trim(), Number(src?.p) > 1 ? 'P' + src.p : ''].filter(Boolean).join(' · ') || '当前视频'
+}
+
+/** 卡片按状态换面貌：取字幕中 / 有字幕 / 没取到 / 提交中 */
+function paintVideoCard() {
+  const card = document.getElementById('nb-video-card')
+  const titleEl = document.getElementById('nb-video-title')
+  const metaEl = document.getElementById('nb-video-meta')
+  const act = document.getElementById('nb-video-act')
+  const hintEl = document.getElementById('nb-video-hint')
+  if (!card || !titleEl || !metaEl || !act) return
+  // 只有「视频页签 + 无书」这一种场合才该看见它：提交途中用户可能切走页签/进自由模式，
+  // 那时 paintVideoCard 还在被 finally 调着，不能把卡画回书单上。
+  if (_nbTab !== 'video' || _freeMode || effectiveBookBase()) {
+    card.hidden = true
+    syncVideoEmptyCopy()
+    return
+  }
+  const src = _videoSource
+  card.hidden = false
+  syncVideoEmptyCopy()
+  // 提示行只在「取不到字幕」时出现：红色标题只放短句，长句（怎么自查）放这一行
+  if (hintEl) {
+    const hint = String((src && src.hint) || '')
+    hintEl.textContent = hint
+    hintEl.hidden = !hint
+  }
+  if (!src) {
+    titleEl.className = 'nb-video-title'
+    titleEl.textContent = '正在取字幕…'
+    metaEl.textContent = ''
+    act.hidden = true
+    return
+  }
+  if (src.error) {
+    titleEl.className = 'nb-video-title err'
+    titleEl.textContent = src.error
+    metaEl.textContent = ''
+    act.hidden = false
+    act.textContent = '重试'
+    act.disabled = _videoLoading
+    return
+  }
+  titleEl.className = 'nb-video-title'
+  titleEl.textContent = videoLabel(src)
+  // 元信息只放"要不要现在读"用得上的两个数：多久、多少字
+  const mins = Math.round((Number(src.duration) || 0) / 60)
+  const chars = Math.round(Number(src.chars) || 0)
+  metaEl.textContent = [mins ? mins + ' 分钟' : '', chars ? '约 ' + chars + ' 字' : ''].filter(Boolean).join(' · ')
+  // 这支视频正在代读（服务端 pending）→ 按钮变成"正在代读…"且不可点：
+  // 用户实报"点完不知道有没有在工作"，所以运行态要一直挂在入口上。
+  const key = videoConversationKey(src)
+  const running = !!(key && videoPendingInfo(key)?.pending)
+  const sending = _videoSending.has(key)
+  act.hidden = false
+  act.textContent = sending ? '正在提交…' : running ? '正在代读…' : '代读整个视频'
+  act.disabled = sending || running
+}
+
+/**
+ * 视频卡出现时，下面那张居中空态里「在视频页发起代读」这句就多余了——入口已经在顶上，
+ * 再讲一遍"去视频页发起"等于让用户去找一个就在眼前的东西。只留标题和「当前支持」。
+ */
+function syncVideoEmptyCopy() {
+  const card = document.getElementById('nb-video-card')
+  const msg = document.getElementById('nb-empty')
+  if (!card || !msg) return
+  msg.classList.toggle('has-video', !card.hidden)
+}
+
+/**
+ * 向页面里的内容脚本要字幕。
+ *
+ * 内容脚本可能还没就绪：B 站视频页要加载很久（脚本在 document_idle 才注入），侧栏却可能
+ * 在 tabs.onUpdated 刚拿到 URL 时就问了；另一种情况是扩展刚更新过，用户开着的旧标签页里
+ * 还是旧脚本（甚至没有脚本）——chrome.tabs.sendMessage 会直接失败。
+ * 这种「还没接上」不能当成「这支视频没字幕」缓存下来：以前只问一次，页面加载完卡片还挂着
+ * 错误，正是 2026-12 实报的「明明已经在视频页，却说读取不到字幕」。
+ *
+ * 后一种（更新前就开着的旧页面）**不会自己好起来**：Chrome 只在页面加载时注入内容脚本，
+ * 不会回头往已加载的页面里补。所以"页面已经加载完却没人应答"时先补注入一次再问
+ * （见 ensureVideoScript）；只有"页面还在慢慢加载"这种情况才继续等 document_idle。
+ */
+async function askTranscript(tab, url) {
+  const tabId = Number(tab && tab.id) || 0
+  if (!tabId) return null
+  // 先问两次（间隔 700ms）：正常页面第一次就答；刚加载完的页面 document_idle 可能还差一拍
+  let ans = await askTranscriptUntil(tabId, url, 2)
+  if (ans) return ans
+  // 问的途中用户可能已经换了一支视频：地址对不上就别再往那个页面里注入脚本
+  if (_videoPageUrl !== url) return null
+  // 加载完还没有监听器 → 这个页面里没有可用的内容脚本（典型：扩展更新前就开着的旧标签页）
+  if (await ensureVideoScript(tabId, url)) return askTranscriptUntil(tabId, url, 3)
+  if (_videoPageUrl !== url) return null
+  // 页面还没加载完：内容脚本会在 document_idle 自己进来，继续等
+  return askTranscriptUntil(tabId, url, VIDEO_MSG_TRIES)
+}
+
+/** 连问 count 次（失败间隔 700ms）；页面地址中途换了就作废，返回 null。 */
+async function askTranscriptUntil(tabId, url, count) {
+  for (let i = 0; i < count; i++) {
+    if (_videoPageUrl !== url) return null
+    const ans = await chrome.tabs.sendMessage(tabId, { action: 'coreadVideoTranscript' }).catch(() => null)
+    if (ans) return ans
+    if (i + 1 < count) await videoSleep(700)
+  }
+  return null
+}
+
+/** 这个视频页要补注入哪些脚本：main = 页面世界（小红书的页面数据桥），isolated = 隔离世界。 */
+function videoInjectionFilesOf(url) {
+  const s = String(url || '')
+  if (window.CoReadVideoUrl && window.CoReadVideoUrl.isVideoUrl(s)) {
+    return { main: [], isolated: ['video-url.js', 'video-source.js'] }
+  }
+  if (XHS_VIDEO_PAGE_RE.test(s)) {
+    // 小红书的字幕轨地址藏在页面自己的 __INITIAL_STATE__ 里，隔离世界看不见，得把 MAIN world 的桥一起注入
+    return { main: ['xiaohongshu-page-state.js'], isolated: ['video-source-xhs.js'] }
+  }
+  return null
+}
+
+/**
+ * 往已经加载完的页面里补注入视频内容脚本。
+ *
+ * 为什么需要：内容脚本由 manifest 声明、Chrome 只在**页面加载**时注入一次；扩展更新或
+ * 「重新加载」之后，已经开着的标签页里还是旧脚本（甚至没有脚本），Chrome 不会回头补。
+ * 代读卡片早就是这么做的（translate-background.js 里 sendMessage 失败就 executeScript
+ * 补 reading-deck-host.js），视频这条之前只让用户刷新。
+ *
+ * 为什么要求 tab.status === 'complete'：页面还在加载时补注入，会和 document_idle 的自动
+ * 注入撞成两个监听器 → 同一句话问两次、两次字幕请求；B 站字幕接口对频率敏感
+ * （video-source.js 开头记过 412 与"返回别支视频"）。
+ *
+ * @returns {Promise<boolean>} 真的注入了才 true；页面没加载完 / 不是视频页 / 注入失败都 false
+ */
+async function ensureVideoScript(tabId, url) {
+  const files = videoInjectionFilesOf(url)
+  if (!files) return false
+  let tab = null
+  try { tab = await chrome.tabs.get(tabId) } catch { return false }
+  if (!tab || tab.status !== 'complete' || String(tab.url || '') !== url) return false
+  const key = tabId + '|' + url
+  if (_videoInjectedFor === key) return false   // 同一页面只补一次
+  _videoInjectedFor = key
+  try {
+    for (const file of files.main) {
+      await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: [file], world: 'MAIN' })
+    }
+  } catch (e) {
+    // 老 Chrome 不认 executeScript 的 world 时退回只注入隔离世界脚本；小红书会自己报
+    // "读取页面数据超时"，不会假装成功。
+    postSidebarDebug({ stage: 'video-inject-main-failed', error: String((e && e.message) || e) })
+  }
+  try {
+    await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: files.isolated })
+    return true
+  } catch (e) {
+    postSidebarDebug({ stage: 'video-inject-failed', error: String((e && e.message) || e) })
+    return false
+  }
+}
+
+/** 页面右下角那颗胶囊的文案：刷新后它有没有出现，是"内容脚本有没有进来"的自查信号。 */
+function videoPillLabelOf(url) {
+  return XHS_VIDEO_PAGE_RE.test(String(url || '')) ? '▶ 代读这条笔记' : '▶ 代读当前视频'
+}
+
+/**
+ * 看活动标签页是不是视频页；是就让卡片跟着出来。
+ * allowSwitch：允许"发现视频页就把页签切到视频"（只在用户没亲手点过页签时）。
+ */
+async function refreshVideoEntry({ allowSwitch = true } = {}) {
+  const card = document.getElementById('nb-video-card')
+  if (!card) return
+  if (_freeMode || effectiveBookBase()) { card.hidden = true; syncVideoEmptyCopy(); _videoSource = null; _videoPageUrl = ''; return }
+  let tab = null
+  try {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+    tab = (tabs && tabs[0]) || null
+  } catch { return }
+  const url = String(tab?.url || '')
+  if (!tab?.id || !isVideoPageUrl(url)) {
+    card.hidden = true
+    syncVideoEmptyCopy()
+    _videoSource = null
+    _videoPageUrl = ''
+    return
+  }
+  // 换了视频（或换了分 P）：上一支的字幕作废，重新取
+  if (_videoPageUrl !== url) { _videoPageUrl = url; _videoSource = null }
+  if (allowSwitch && !_nbTabPinned && _nbTab !== 'video') setNbTab('video', { auto: true })
+  if (_nbTab !== 'video') return   // 用户正看着书单：卡片不出现，也不去取字幕
+  // 上一次是「页面还没接上 / 网络 / 风控」这类瞬态失败：这次事件（页面加载完成、切回标签页）
+  // 到了就重试；4 秒内不重复打，免得 onUpdated 连发几次把接口打成筛子。
+  if (_videoSource && _videoSource.transient && Date.now() - _videoAt > 4000) _videoSource = null
+  paintVideoCard()
+  if (_videoSource || _videoLoading) return
+  _videoLoading = true
+  _videoAt = Date.now()
+  paintVideoCard()
+  try {
+    const ans = await askTranscript(tab, url)
+    // 期间可能换了视频：结果要认地址，不能把上一支的字幕贴到这一支上
+    if (_videoPageUrl !== url) return
+    if (!ans) {
+      _videoSource = {
+        error: '视频页还没接上 CoRead',
+        // 别把"一种原因"写成结论：背后有三种真实来源——更新前就开着的旧页面（上面已自动补注入）、
+        // 页面还没加载完（继续等）、扩展没有本站访问权限（只有用户能改）。所以提示里给一个
+        // 一眼能自查的信号：刷新后右下角有没有那颗胶囊。
+        hint: '刷新本页再试；右下角一直不出现「' + videoPillLabelOf(url) + '」，说明扩展缺少这个网站的访问权限（扩展页 → CoRead → 详情 → 网站访问权限）。',
+        code: 'not-ready',
+        transient: true,
+      }
+    } else if (ans.ok && ans.text) {
+      _videoSource = { ...ans, url }
+    } else {
+      const code = String(ans.code || 'error')
+      _videoSource = {
+        error: String(ans.error || '没取到字幕：请点「重试」'),
+        code,
+        // 网络/风控这类过一会儿可能自己好；没字幕、没登录重试也没用，不自动打。
+        transient: code === 'network' || code === 'player-http' || code === 'player-json' || code === 'http',
+      }
+    }
+    // 顺手把封面/时长/UP 主（小红书是作者）记下来：「代读过的视频」列表用它画缩略图
+    const metaKey = videoMetaKeyOfSource(ans)
+    if (ans && ans.ok && metaKey) {
+      await loadVideoMetaCache()   // 先把已有缓存读进来，别让这次保存把别人的条目冲掉
+      rememberVideoMeta(metaKey, { cover: ans.cover, duration: ans.duration, owner: ans.owner })
+      if (_nbTab === 'video') paintVideoHistory()
+    }
+  } catch (e) {
+    _videoSource = { error: '没取到字幕：' + String((e && e.message) || e), code: 'exception', transient: true }
+  } finally {
+    _videoLoading = false
+    paintVideoCard()
+  }
+}
+
+/** 视频对话的 key：一支视频一场对话（B 站分 P 内容是两集，各算一场；小红书一条笔记一场）。 */
+function videoConversationKey(src) {
+  const bvid = String(src?.bvid || '').trim()
+  if (/^BV[0-9A-Za-z]+$/.test(bvid)) {
+    const p = Number(src?.p) || 1
+    return 'video_' + bvid + (p > 1 ? '_p' + p : '')
+  }
+  const noteId = String(src?.noteId || '').trim().toLowerCase()
+  if (src?.site === 'xiaohongshu' && /^[0-9a-f]{24}$/.test(noteId)) return 'video_xhs_' + noteId
+  return ''
+}
+
+/**
+ * 提交视频代读：把整段字幕交给主程序，**不进自由模式**（2026-12 用户明确）。
+ *
+ * 为什么不用自由模式：自由模式是"临时讨论、不留痕"的上下文；视频代读是一次正经的
+ * 代读动作，用户看到模式开关跳到"自由"会以为自己在开一场闲聊。也不能每点一次就新建
+ * 一场自由对话（用户实测：点几次就多几场空对话）——所以用**按视频固定的 bookKey**
+ * （video_<bvid>[_p<n>] / video_xhs_<noteId>），同一支视频反复代读都落在同一场对话里。
+ *
+ * 完成后由托盘提示，点击视频列表才打开结果页。
+ */
+async function startVideoReading() {
+  const src = _videoSource
+  // 上次没取到字幕（卡片正显示原因 + 「重试」）：这一下就是重取，别把它当成提交
+  if (!src || src.error || !src.text) { _videoSource = null; refreshVideoEntry({ allowSwitch: false }); return }
+  const key = videoConversationKey(src)
+  if (!key) { showToast('认不出这是哪支视频，请刷新视频页后重试。', true); return }
+  if (_videoSending.has(key) || videoPendingInfo(key)?.pending) return
+  if (!_backendAlive) { showToast('CoRead 本机服务未运行，请双击 Start-CoRead.vbs 启动后重试。', true); pingOnce(); return }
+  _videoSending.add(key)
+  paintVideoCard()
+  try {
+    if (!_guidedReadingSupported) await pingOnce()
+    if (!_guidedReadingSupported) throw Error('请先从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用代读。')
+    const title = videoLabel(src)
+    const resp = await fetch(`${RECEIVER}/chat`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content: '视频代读\n\n' + title,
+        bookId: key,
+        bookTitle: title,
+        guidedReading: {
+          version: 1,
+          input: '',
+          // 正文由扩展侧取好传进来：主程序不抓网页（视频页抓不到字幕）
+          scope: 'video',
+          text: src.text,
+          title,
+          sourceUrl: src.url,
+        },
+      }),
+    })
+    const receipt = await resp.json().catch(() => null)
+    if (!resp.ok) throw Error(receipt?.error || `请求失败（HTTP ${resp.status}）`)
+    showToast('已开始代读，完成后可在视频列表查看')
+    // 立刻把列表刷成"正在代读…"（服务端 pending 是唯一事实来源，这里只是别等下一轮轮询）
+    const old = videoPendingInfo(key)
+    if (old) Object.assign(old, { latestId: 0, pending: true, pendingSince: receipt?.timestamp || Date.now(), progress: null })
+    paintVideoHistory()
+    refreshVideoHistory()
+  } catch (e) {
+    showToast(String((e && e.message) || '视频代读未能提交，请重试。'), true)
+  } finally {
+    _videoSending.delete(key)
+    paintVideoCard()
+  }
+}
+document.getElementById('nb-video-act')?.addEventListener('click', () => startVideoReading())
+// 「代读过的视频」搜索框：和书籍页签那个一样，边打边过滤
+document.getElementById('nb-video-search')?.addEventListener('input', () => paintVideoHistory())
+// 「代读过的视频」点一行 → 打开那份结果的独立页（不再塞回侧栏当气泡）
+document.getElementById('nb-video-list')?.addEventListener('click', (event) => {
+  const row = event.target.closest?.('.nv-item')
+  const id = Number(row?.dataset?.id) || 0
+  const running = row?.dataset?.pending === '1'
+  if (running || _videoSending.has(row?.dataset?.key)) return
+  if (!id) {
+    // 一次都没成功（2026-12 用户实报"这一项点不开"）：这里原来是**静默 return** ——
+    // 点了什么都不发生，唯一的提示是鼠标悬停才看得到的那行 title。现在把服务端给的失败原因
+    // 说出来，并给出下一步：重试入口只能在视频页那张卡上（字幕要页面上下文才取得到，
+    // 侧栏自己发起不了代读）。
+    if (row?.dataset?.failed === '1') {
+      // 只取第一句：库里存的 error 是程序话术（"……结果尚未展示。选段已保留……"），
+      // 整段塞进 toast 会挤成两行还听不清重点。第一句已经说明了"失败了"这个事实，
+      // 后半句该讲的是下一步（重试入口在哪），不是复述程序内部流程。
+      const why = String(row.dataset.error || '').trim().split(/[。；]/)[0]
+      showToast((why ? '这次代读失败了：' + why + '。' : '这次代读失败了，没有结果可打开。')
+        + '在视频页重新点「代读整个视频」可以重试。', true)
+    }
+    return
+  }
+  void openVideoReadingResult(id)
+})
+
+async function openVideoReadingResult(id) {
+  try {
+    const result = await chrome.runtime.sendMessage({ action: 'openReadingResultPage', messageId: id })
+    if (result?.ok) return true
+  } catch {}
+  showToast('打不开代读结果页，请重载扩展后重试。', true)
+  return false
+}
+
+
 function renderNoBookList() {
+  ensureNbTabs()
+  applyNbTabState()
+  if (_nbTab === 'video') return renderNoVideoList()
   const listEl = document.getElementById('nb-list')
   if (!listEl) return
   const msgEl = document.getElementById('nb-empty')
@@ -2494,6 +3546,10 @@ async function refreshWebBindEntry() {
   const urlEl = document.getElementById('nb-web-url')
   if (!card) return
   card.hidden = true
+  // 视频页签下这张卡不归它管（applyNbTabState 会藏）。这里必须自己再挡一次：
+  // renderNoBookView 是先 renderNoBookList（藏卡）再 refreshWebBindEntry（算完可能又显卡），
+  // 顺序上本函数在后，不挡就会在视频页签里把"网页阅读源"又摆出来。
+  if (_nbTab === 'video') return
   if (_freeMode || effectiveBookBase()) return
   let tab = null
   try {
@@ -2501,6 +3557,10 @@ async function refreshWebBindEntry() {
     tab = tabs && tabs[0]
   } catch (e) { return }
   if (!tab || !tab.id || !WEB_PAGE_RE.test(String(tab.url || ''))) return
+  // 视频页不是网页阅读源（2026-12 用户明确）：同一个页面上已经有视频代读入口，
+  // 再摆一张「加入一本书」会让人不知道该点哪个。页面里的适配器（source-mia.js）
+  // 在视频页也整段退出了，这里再挡一次，防止扩展刚更新时页面里还留着旧的内容脚本。
+  if (isVideoPageUrl(String(tab.url || ''))) return
   let ans = null
   try { ans = await chrome.tabs.sendMessage(tab.id, { action: 'coreadBindingQuery' }, { frameId: 0 }).catch(() => null) } catch (e) {}
   if (!(ans && ans.ok)) {
@@ -2836,6 +3896,19 @@ function setThinkingLabel(text) {
   const label = thinkingEl.querySelector('.bubble > span:first-child')
   if (label) label.textContent = text
 }
+/**
+ * 代读逐段进度文案（2026-12-09 用户定）：agent 每写完一段写一行 step=reading 的状态，
+ * 侧栏思考气泡直接显示"正在代读 5/19 · 段标题"，长视频几分钟的等待一直有事可看。
+ * 分段刚完成时 done=0，先告诉读者一共几段。
+ */
+function readingProgressLabel(progress) {
+  const total = Math.max(0, Number(progress?.total) || 0)
+  const done = Math.min(total, Math.max(0, Number(progress?.done) || 0))
+  if (!total) return '正在代读…'
+  if (!done) return `正在代读 · 共 ${total} 段`
+  const title = String(progress?.title || '').trim()
+  return `正在代读 ${done}/${total}` + (title ? ` · ${title.slice(0, 24)}` : '')
+}
 function clearThinkingFallbacks() {
   for (const t of _thinkingFallbacks) clearTimeout(t)
   _thinkingFallbacks.length = 0
@@ -3102,6 +4175,14 @@ function introPlan(base) {
       // 无关的计数器——他刚新建了一场，关心的是"这场能干什么"，不是编号。
       title: '这是一场自由对话',
       rules: '每场对话各自独立，归档时可以决定留下什么；自由对话不会被自动写进会意图',
+    }
+  }
+  // 视频代读的对话（2026-12 用户实报：在视频结果页旁边，侧栏写着"这本书还没有对话"）。
+  // 它不是一个"书"：主句换成视频；说明也别说"读到哪"——视频是代读替你看完了。
+  if (isVideoConvKey(base)) {
+    return {
+      title: '这个视频还没有对话',
+      rules: '视频已经代读过了，结果在独立结果页里；想追问视频内容，直接在这里问',
     }
   }
   // 读书模式：**固定一句**（2026-11 用户定调）。
@@ -3461,6 +4542,15 @@ function connect() {
       const d = JSON.parse(e.data)
       if (d._seq) _lastEventId = Math.max(_lastEventId, d._seq)  // 记录进度，供续传
       if (d.type === 'connected') { setSseOpen(true); return }
+      if (d.type === 'readings-changed' && String(d.bookKey || '').startsWith('video_') && d.deletedIds?.length) {
+        const old = videoPendingInfo(d.bookKey)
+        if (old && d.deletedIds.includes(Number(old.latestId))) {
+          Object.assign(old, { latestId: 0, pending: true, pendingSince: Date.now(), progress: null })
+          paintVideoHistory()
+        }
+        if (_nbTab === 'video') void refreshVideoHistory()
+        return
+      }
       // 会意图刷新：关着也预排，打开时直接使用完整布局。
       if (d.type === 'graph-updated') {
         // 第一个知识点诞生时引导一次（见 maybeCoachFirstNode：只认"开机 0 个 → 现在有"）
@@ -3496,8 +4586,11 @@ function connect() {
       // 无气泡（回复已开始渲染/历史回放）时忽略；按书匹配防串上下文（命中按书隔离同款）。
       if (d.type === 'agent-state') {
         const stateBook = baseBookId(d.bookKey) || ''
-        if (thinkingEl && (!stateBook || !thinkingEl.dataset.book || stateBook === thinkingEl.dataset.book)) {
-          const label = d.step === 'resolve' ? THINKING_COPY.resolve : (d.step === 'answer' ? THINKING_COPY.answer : '')
+        const turnMatches = !d.turnTs || (Number(_awaitTs) === Number(d.turnTs))
+        if (turnMatches && thinkingEl && (!stateBook || !thinkingEl.dataset.book || stateBook === thinkingEl.dataset.book)) {
+          const label = d.step === 'resolve' ? THINKING_COPY.resolve
+            : d.step === 'answer' ? THINKING_COPY.answer
+            : d.step === 'reading' ? readingProgressLabel(d) : ''
           if (label) {
             _thinkingStepArrived = true
             clearThinkingFallbacks()
@@ -3542,6 +4635,31 @@ function connect() {
         return
       }
 
+      if (d.role === 'assistant' && d.guidedReading && d.id) {
+        if (d.guidedReading.scope === '整个视频') {
+          if (_seenReplyIds.has(Number(d.id))) return
+          renderReadingCard(d.id, d.bookKey, d.guidedReading, d.content, true)
+          return
+        }
+        if (_streamEl) { _streamEl.remove(); _streamEl = null }
+        _streamDone = false
+        if (!_seenReplyIds.has(Number(d.id))) _pendingRefs.shift()
+        _histKeys.add(msgHistKey('assistant', d.timestamp, d.content, d.id))
+        renderReadingCard(d.id, d.bookKey, d.guidedReading, d.content, true)
+        finishWaiting()
+        return
+      }
+
+      if (d.readingTask) {
+        if (d.role === 'assistant') {
+          if (_streamEl) { _streamEl.remove(); _streamEl = null }
+          _streamDone = false; hideThinking(); finishWaiting()
+          _pendingRefs.shift()
+          if (d.id) _seenReplyIds.add(Number(d.id))
+          if (d.failed) showToast(String(d.content || '代读未完成').replace(/^⚠️\s*/, ''), true)
+        }
+        return
+      }
       if (d.role === 'assistant' && d.failed && d.retryReplyId) {
         const key = msgHistKey('assistant', d.timestamp, d.content, d.id)
         if (_histKeys.has(key)) return
@@ -3907,6 +5025,268 @@ function finishStoppedTurn({ content, bookKey, timestamp, force = false } = {}) 
 }
 
 // ── 发送 ─────────────────────────────────────────────────────────────────────
+// 两个可见入口共用范围确认。保留打开时的原文快照，后续切书或选中别处不能偷换范围。
+let _readingDialogRef = null
+let _readingSending = false
+let _readingArticleDraft = ''
+/**
+ * 「这次想拿到什么」的草稿（2026-12 用户实报：没说目的时 AI 把经济细节几乎全标成亲读）。
+ * 它只在这一轮弹窗里有效：成功提交后清空，免得上一次的“只要结论”被带到下一本书；
+ * 取消/提交失败则保留，用户改了范围不用重写。
+ */
+let _readingPurposeDraft = ''
+let _readingDialogConversation = ''
+let _readingReturnFocus = null
+const _readingRequestIds = new Set()
+
+function openReadingDialog(ref = null) {
+  if (_readingSending) return
+  _readingReturnFocus = document.activeElement
+  _readingDialogConversation = ''
+  _readingDialogRef = ref ? { ...ref, selectedText: String(ref.selectedText || '').trim() } : null
+  const selected = !!_readingDialogRef
+  document.getElementById('reading-title').textContent = selected ? '选段代读' : '文章代读'
+  document.getElementById('reading-selection').hidden = !selected
+  document.getElementById('reading-article').hidden = selected
+  document.getElementById('reading-origin').textContent = [ref?.bookTitle, ref?.chapter].filter(Boolean).join(' · ')
+  document.getElementById('reading-preview').textContent = ref?.selectedText || ''
+  const onwardBox = document.getElementById('reading-onward')
+  const canReadOnward = !!(ref?.bookId && (ref.chapterUid || ref.chapter || (String(ref.bookId).startsWith('rd_') && ref.anchors?.length)))
+  onwardBox.hidden = !selected
+  document.getElementById('reading-mode').hidden = !selected
+  document.getElementById('reading-onward-unavailable').hidden = canReadOnward
+  document.getElementById('reading-onward-start').disabled = !canReadOnward
+  const scopeLabel = document.getElementById('reading-chapter-label')
+  const purposeBlock = document.getElementById('reading-purpose-block')
+  const note = document.getElementById('reading-note')
+  const startButton = document.getElementById('reading-start')
+  const fixedNote = note.textContent
+  if (!note.dataset.fixedText) note.dataset.fixedText = fixedNote
+  const showReadingMode = () => {
+    const onward = !onwardBox.hidden && onwardBox.open
+    scopeLabel.hidden = !(ref?.bookId && (ref.chapterUid || ref.chapter)) || onward
+    // 「从这里替我读」自己有一个“希望怎样代读”（reading-intent），不再重复问这次的目的
+    purposeBlock.hidden = onward
+    startButton.hidden = onward
+    document.getElementById('reading-onward-start').hidden = !onward
+    document.getElementById('reading-mode-fixed').setAttribute('aria-pressed', String(!onward))
+    document.getElementById('reading-mode-onward').setAttribute('aria-pressed', String(onward))
+    document.getElementById('reading-title').textContent = selected ? 'AI 代读' : '文章代读'
+    // 「从这里替我读」的起点不需要把整段选中正文铺出来：只要一个字 + 省略号，
+    // 说明"从这儿往后"。选段代读仍显示全文——那种模式要看清选了哪段。
+    // 2026-12-08 用户要求。
+    const picked = String(ref?.selectedText || '').trim()
+    document.getElementById('reading-preview').textContent = onward
+      ? (picked ? picked.slice(0, 1) + '…' : '')
+      : picked
+    note.textContent = onward
+      ? '从选中文字开始往后读，到适合你接手的地方停下。你会看到前情、停下的理由和接读原句。'
+      : note.dataset.fixedText
+  }
+  onwardBox.open = false
+  onwardBox.ontoggle = showReadingMode
+  document.getElementById('reading-mode-fixed').onclick = () => { onwardBox.open = false; showReadingMode() }
+  document.getElementById('reading-mode-onward').onclick = () => { onwardBox.open = true; showReadingMode() }
+  showReadingMode()
+  document.getElementById('reading-intent').value = ''
+  document.getElementById('reading-onward-start').onclick = () => startReadingFromDialog(true)
+  document.getElementById('reading-chapter').checked = false
+  document.getElementById('reading-chapter-label').hidden = !(ref?.bookId && (ref.chapterUid || ref.chapter))
+  document.getElementById('reading-context-note').textContent = ref?.bookId
+    ? '本次代读保存在原文所属书籍的对话中。' : '本次代读会新建独立对话，无需先加入书籍。'
+  document.getElementById('reading-error').textContent = ''
+  if (!selected) document.getElementById('reading-input').value = _readingArticleDraft
+  document.getElementById('reading-purpose').value = _readingPurposeDraft
+  document.getElementById('reading-overlay').hidden = false
+  refreshSavedReadings(ref?.bookId || effectiveBookBase())
+  document.getElementById(selected ? 'reading-preview' : 'reading-input').focus()
+}
+
+async function refreshSavedReadings(bookId) {
+  const group = document.getElementById('reading-saved'), list = document.getElementById('reading-saved-list')
+  group.hidden = true; list.replaceChildren()
+  group.dataset.book = String(bookId || '')
+  if (!bookId) return
+  try {
+    const response = await fetch(`${RECEIVER}/guided-readings?bookId=${encodeURIComponent(baseBookId(bookId))}`)
+    if (!response.ok) return
+    const data = await response.json()
+    if (group.dataset.book !== String(bookId)) return
+    for (const reading of (data.readings || []).reverse()) {
+      const button = document.createElement('button')
+      button.type = 'button'; button.textContent = reading.title || '代读结果'
+      button.addEventListener('click', async () => {
+        button.disabled = true
+        try {
+          const result = await chrome.runtime.sendMessage({ action: 'openGuidedReadingInPlace', messageId: reading.id, bookId: baseBookId(bookId),
+            ...(reading.scope === 'onward' ? { handoff: { content: reading.content, resume: reading.resume, mapping: reading.handoff } } : {}) })
+          if (!result?.ok) throw Error(result?.error || '请刷新原阅读页面后重试。')
+          closeReadingDialog(true)
+        } catch (e) { showToast(e.message, true) }
+        finally { button.disabled = false }
+      })
+      list.appendChild(button)
+    }
+    group.hidden = !list.children.length
+  } catch {}
+}
+
+function closeReadingDialog(force = false) {
+  if (_readingSending && !force) return
+  if (!_readingDialogRef) _readingArticleDraft = document.getElementById('reading-input').value
+  _readingPurposeDraft = document.getElementById('reading-purpose').value
+  document.getElementById('reading-overlay').hidden = true
+  _readingReturnFocus?.focus?.()
+}
+
+async function receiveReadingSelection(request) {
+  if (!request?.id || _readingRequestIds.has(request.id)) return
+  if (!Number.isFinite(request.timestamp) || Math.abs(Date.now() - request.timestamp) > 10 * 60 * 1000) return
+  if (!request.ref?.selectedText || _readingSending) return
+  _readingRequestIds.add(request.id)
+  openReadingDialog(request.ref)
+  try {
+    const saved = await chrome.storage.local.get('pendingGuidedReading')
+    if (saved.pendingGuidedReading?.id === request.id) await chrome.storage.local.remove('pendingGuidedReading')
+  } catch {}
+}
+
+async function applyPendingGuidedReading() {
+  if (_readingEmbedContext) return
+  try {
+    const data = await chrome.storage.local.get('pendingGuidedReading')
+    if (data.pendingGuidedReading) await receiveReadingSelection(data.pendingGuidedReading)
+  } catch {}
+}
+
+async function startReadingFromDialog(mode) {
+  const onward = mode === true
+  if (_readingSending) return false
+  const errorEl = document.getElementById('reading-error')
+  const ref = _readingDialogRef ? { ..._readingDialogRef } : null
+  const chapter = !onward && !!ref && document.getElementById('reading-chapter').checked
+  const input = chapter ? '本章' : String(ref ? ref.selectedText : document.getElementById('reading-input').value).trim()
+  // 这次想拿到什么：写进请求，让片区取舍按它走（只影响正常代读；从这里替我读有自己的 intent）
+  const purpose = onward ? '' : String(document.getElementById('reading-purpose').value || '').trim().slice(0, 500)
+  errorEl.textContent = ''
+  if (!input || input.length > 80000) { errorEl.textContent = '请提供 80,000 个字符以内的文章链接或正文。'; return false }
+  if (isAnswerInFlight()) { errorEl.textContent = '请等待当前回答完成，或先停止当前回答。代读范围已保留。'; return false }
+  if (!_backendAlive) { errorEl.textContent = 'CoRead 本机服务未运行，请双击 Start-CoRead.vbs 启动后重试。'; pingOnce(); return false }
+  _readingSending = true
+  const start = document.getElementById('reading-start')
+  start.disabled = true
+  document.getElementById('reading-cancel').disabled = true
+  let userEl = null
+  let pending = null
+  try {
+    if (onward && !_onwardSupported) await pingOnce()
+    if (onward && !_onwardSupported) throw Error('请重启 CoRead 主程序后使用自主代读。')
+    if (!_guidedReadingSupported) await pingOnce()
+    if (!_guidedReadingSupported) throw Error('请先从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用代读。范围已保留。')
+    if (ref?.bookId) {
+      if (_freeMode) await toggleFreeMode()
+      _manualBook = { base: baseBookId(ref.bookId), bookTitle: ref.bookTitle || '' }
+      saveState()
+      onEffectiveContextChange()
+      renderCurrentBook()
+      renderNoBookView()
+      renderManualBanner()
+    } else {
+      // 独立文章走已有的独立对话机制，不伪造书籍、不串入当前书的历史。
+      if (!_freeMode) await toggleFreeMode({ autoCreate: false })
+      const key = _readingDialogConversation || await createFreeConversation({ silent: true })
+      if (!key) throw Error('无法新建文章对话，请检查 CoRead 本机服务后重试。')
+      _readingDialogConversation = key
+      await switchFreeConversation(key)
+    }
+    const book = effectiveBook()
+    const intent = onward ? document.getElementById('reading-intent').value.trim() : ''
+    const label = onward ? '从这里替我读' + (intent ? ' · ' + intent : '') : ref ? (chapter ? '章节代读' : '选段代读') : '文章代读'
+    const content = ref ? buildQuotedQuestion(ref.bookTitle || '网页选段', ref.chapter || '', ref.selectedText, label) : label + '\n\n' + input
+    const body = { content, bookId: book.base, bookTitle: book.bookTitle || '', guidedReading: {
+      version: 1, ...(onward ? { chapterUidInt: Number(ref.chapterUidInt) || 0 } : {}), input: onward ? intent : input, scope: onward ? 'onward' : chapter ? 'chapter' : ref ? 'selection' : 'article', sourceUrl: ref?.sourceUrl || '',
+      // 读者这次的目的：成稿时决定哪些带过、哪些亲读；空着就不传，AI 按内容本身判断。
+      ...(purpose ? { intent: purpose } : {}),
+      // PDF 阅读器送来的覆盖范围：随提问走，结果存下后阅读器才能在原书页上把那段标出来。
+      // 选段用作覆盖范围，自主代读用作起点；自主代读的接读位置由实际取文重新生成。
+      ...(ref && !chapter && Array.isArray(ref.anchors) && ref.anchors.length ? { anchors: ref.anchors } : {}),    } }
+    if (ref) Object.assign(body, { selectedText: ref.selectedText, chapter: ref.chapter || '', chapterUid: ref.chapterUid || '', sourceUrl: ref.sourceUrl || '' })
+    userEl = null
+    pending = { ref: ref?.bookId ? ref : null }
+    _pendingRefs.push(pending)
+    // 代读进度与结果在原文页面显示。
+    // 代读弹窗独立于聊天草稿。停止时不把“文章代读”塞进用户原来的草稿。
+    startWaiting(userEl, book.base, document.getElementById('input').value)
+    // 代读不生成提问气泡（结果页另开），但等待期间要有一个思考气泡承载逐段进度：
+    // agent 每写完一段会推 step=reading，气泡上显示"正在代读 5/19 · 段标题"。
+    // 结果到达时 renderReadingCard 会把它收掉（2026-12-09 用户定：进度要一直看得见）。
+    showThinking(book.base)
+    const resp = await fetch(`${RECEIVER}/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    const receipt = await resp.json().catch(() => null)
+    if (!resp.ok) throw Error(receipt?.error || `请求失败（HTTP ${resp.status}）`)
+    if (receipt?.timestamp) {
+      _histKeys.add(msgHistKey('user', receipt.timestamp, body.content))
+      if (_awaitingStop) _awaitTs = receipt.timestamp
+      else if (_stopBeforeTs) { _discardedTurnTs = receipt.timestamp; _stopBeforeTs = false }
+    }
+    // 提交成功只代表"收到了"，主程序还要先判一次栈（会意栈，也是一次模型调用）才轮到代读。
+    // 那几秒里页面上一点动静都没有，用户以为没点上（2026-12-08 实报）。
+    // 起点此刻就已经知道，先按它把「正在读」推给阅读器；主程序真正的进度带着更晚的
+    // startedAt，一回来就会顶掉这一份（判栈没判出结果的空档因此也一并盖住了）。
+    // 只对 PDF 起点这么做：进度通道只认 rd_ 书。
+    const startAnchor = ref?.anchors?.[0]
+    if (onward && startAnchor && String(ref?.bookId || '').startsWith('rd_')) {
+      fetch(RECEIVER + '/onward-progress', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookId: ref.bookId, runId: 'pending:' + Date.now(), startedAt: Date.now(),
+          phase: 'reading', current: [startAnchor] }),
+      }).catch(() => {})
+    }
+    closeReadingDialog(true)
+    // 这一轮的目的已经用掉了：清空草稿，别把“只要结论”带到下一本书
+    _readingPurposeDraft = ''
+    document.getElementById('reading-purpose').value = ''
+    return true
+  } catch (e) {
+    if (pending) {
+      const idx = _pendingRefs.indexOf(pending)
+      if (idx >= 0) _pendingRefs.splice(idx, 1)
+      userEl?.remove()
+      _awaitUserEl = null
+      hideThinking()
+      finishWaiting()
+    }    errorEl.textContent = e.message || '代读未能提交，请重试。范围已保留。'
+    return false
+  } finally {
+    _readingSending = false
+    start.disabled = false
+    document.getElementById('reading-cancel').disabled = false
+  }
+}
+
+document.getElementById('reading-cancel').addEventListener('click', () => closeReadingDialog())
+document.getElementById('reading-start').addEventListener('click', startReadingFromDialog)
+document.getElementById('reading-input').addEventListener('input', e => { _readingArticleDraft = e.target.value })
+document.getElementById('reading-purpose').addEventListener('input', e => { _readingPurposeDraft = e.target.value })
+for (const id of ['reading-purpose-conclusion', 'reading-purpose-argument']) {
+  const preset = document.getElementById(id)
+  preset?.addEventListener('click', () => {
+    const text = preset.dataset.purpose || ''
+    document.getElementById('reading-purpose').value = text
+    _readingPurposeDraft = text
+    document.getElementById('reading-purpose').focus()
+  })
+}
+document.getElementById('reading-overlay').addEventListener('keydown', e => {
+  if (e.key === 'Escape') { e.preventDefault(); closeReadingDialog(); return }
+  if (e.key !== 'Tab') return
+  const box = document.getElementById('reading-overlay')
+  const focusable = [...box.querySelectorAll('button, textarea, input, [tabindex="0"]')].filter(el => !el.disabled && el.getClientRects().length)
+  const first = focusable[0], last = focusable[focusable.length - 1]
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus() }
+  if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus() }
+})
+
 async function submit() {
   if (window.CoreadReplyComments?.ready) await window.CoreadReplyComments.ready
   const input = document.getElementById('input')
@@ -3917,6 +5297,7 @@ async function submit() {
   const plainContent = useCmd ? (_pendingCmd + (typed ? ' ' + typed : '')) : typed
   const replyComments = window.CoreadReplyComments?.snapshot()
   const content = plainContent
+  const fixedReading = content.match(/^\/代读(?:\s+([\s\S]*))?$/u)
   const attach = _pendingAttachment
   // 允许只有附件、没有正文；也允许只有命令块（「/相处」单独回车 = 只列清单）
   if (!content && !attach && !replyComments?.entries.length) return
@@ -3941,6 +5322,13 @@ async function submit() {
       return
     }
   }
+  if (fixedReading && !_guidedReadingSupported) {
+    await pingOnce()
+    if (!_guidedReadingSupported) {
+      showSendFailedNotice('请先从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用固定范围代读。输入内容已保留。')
+      return
+    }
+  }
   input.value = ''
   _inputPrevValue = ''
   _pendingCmd = ''
@@ -3953,7 +5341,7 @@ async function submit() {
   // 手动选中的书（2026-10），自由消息也带上"在哪本书里聊起来的"标记，切书后不显示
   const msgBook = selectedAnn ? selectedAnn.bookId : effectiveBookBase()
   // 斜杠命令（/收口 等，2026-09）不绑定引用——否则 [引用] 前缀会破坏命令匹配
-  const _isCmd = /^\//.test(content)
+  const _isCmd = /^\//.test(content) && !fixedReading
   // 本次提问是否绑定引用：自由模式强制不带（测试对话不绑定引用），斜杠命令也不带
   const isQuoted = !!(selectedAnn && !_freeMode && !_isCmd)
   // 气泡文本与**落库文本同格式**（`[引用]《书名》章节` + `> "引用文本"` + 空行 + 正文）：addBubble
@@ -3981,6 +5369,7 @@ async function submit() {
   // 附件块：作为本次讨论上下文喂给 AI；用后即弃，不落盘、不生成文档书、不建已上传列表
   const attachBlock = attach ? ('[附件]《' + attach.fileName + '》\n' + attach.text) : ''
   const body = {}
+  if (fixedReading) body.guidedReading = { version: 1, input: attach ? attach.text : (fixedReading[1] || '') }
   if (replyComments?.entries.length) body.replyAnnotations = window.CoreadReplyComments.serialize(replyComments)
 
   // 自由模式强制走自由消息路径（测试对话不绑定引用；进入自由模式时已清空选中引用，
@@ -4052,6 +5441,7 @@ async function submit() {
     try {
       const inp = document.getElementById('input')
       if (inp && !inp.value) { inp.value = plainContent; inp.style.height = 'auto' }
+      if (fixedReading && attach && !_pendingAttachment) { _pendingAttachment = attach; renderAttachChip() }
     } catch {}
     const reason = e instanceof TypeError ? 'CoRead 本机服务未响应。' : e.message
     showSendFailedNotice(`${reason}\n原文已保留在输入框，可再次发送。`)
@@ -4616,7 +6006,7 @@ async function jumpToAnnotation(ann) {
     if (base.indexOf('rd_') === 0 && !fromWebPage) {
       try {
         const r = await chrome.runtime.sendMessage({
-          action: 'readerCommand', type: 'locate', bookId: base, text: String(ann.selectedText || ''),
+          action: 'readerCommand', type: 'locate', bookId: base, text: String(ann.selectedText || ''), anchors: ann.anchors,
         }).catch(() => null)
         postSidebarDebug({
           stage: 'jump-rd', located: !!(r && r.ok && r.found), text: String(ann.selectedText || '').slice(0, 20),
@@ -5162,6 +6552,11 @@ function addRetryButton(el, replyId) {
       })
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || '重试未提交，请稍后再试')
+      // 重试 = **替换**这一轮的失败显示，不是再排一条：服务端在 /chat-retry 里已经删掉
+      // 旧的失败记录（见 chat-store 的 retryFailedReply），这边同步把屏幕上的旧 ⚠️ 气泡撤掉。
+      // 放在所有后续状态更新之前：服务端已经接受了重试，就不能因为后面某步出错让旧失败
+      // 气泡留到新回答旁边。之后无论来的是正常回答还是一条新的失败提示，都只有一条结果。
+      el.remove()
       _pendingRefs.push({ ref: result.ref || parseRefFromContent(result.content) || null })
       globalThis.CoreadReplyComments?.importHistory?.([{ ...result, role: 'user', pending: true }])
       startWaiting(null, result.bookKey, result.content)
@@ -5178,7 +6573,30 @@ function addRetryButton(el, replyId) {
   ;(el.querySelector('.bubble') || el).appendChild(button)
 }
 
-function renderCompleteAssistant(content, bookId, histRef, sources, retryReplyId, messageId) {
+/** PDF 的结果由原文阅读器接收与恢复；侧栏只负责提交任务。 */
+function readingBelongsInReader(bookId, reading) {
+  return String(baseBookId(bookId) || '').startsWith('rd_')
+}
+
+function renderReadingCard(messageId, bookId, reading, content, live = false) {
+  if (reading?.scope !== '整个视频') hideThinking()
+  if (messageId) _seenReplyIds.add(Number(messageId))
+  // 视频结果只在用户点提示或列表时打开，这里只更新视频列表。
+  if (live && messageId && reading && reading.scope === '整个视频') {
+    // 让「视频」页签的列表把这一份排进去：缓存作废；人正停在视频页签就当场重拉
+    _videoHistory = null
+    if (_nbTab === 'video') refreshVideoHistory()
+    return
+  }
+  // PDF 阅读器自己接收完成事件；网页来源沿已有的同页展示通道交还。
+  if (live && reading.scope === 'onward' && !String(baseBookId(bookId) || '').startsWith('rd_')) {
+    Promise.resolve(chrome.runtime.sendMessage({ action: 'openGuidedReadingInPlace', messageId, bookId,
+      handoff: { content, resume: reading.resume, mapping: reading.handoff } })).catch(() => {})
+  }
+}
+
+function renderCompleteAssistant(content, bookId, histRef, sources, retryReplyId, messageId, guidedReading) {
+  if (guidedReading && messageId && !retryReplyId) { renderReadingCard(messageId, bookId, guidedReading, content); return }
   const fp = String(content || '').slice(0, 200)
   if (messageId ? _seenReplyIds.has(Number(messageId)) : (!retryReplyId && _seenFingerprints.has(fp))) return  // 失败按消息身份去重，不能吞掉其他轮的同文错误
   _seenFingerprints.add(fp)
@@ -5234,6 +6652,7 @@ async function loadHistory(opts) {
     let histBook = ''  // AI-001：历史游走中当前的书上下文，assistant 回复继承
     let histPendingRef = null  // 本趟局部单槽配对（[引用] 提问 → 本趟内到达的回复）
     for (const d of items) {
+      if (d.readingTask) { if (d.bookId || d.bookKey) histBook = baseBookId(d.bookId || d.bookKey); continue }
       if (d.role === 'graph-hit') continue  // AI-020：会意图命中事件不渲染为消息
       if (d.role === 'annotation') {
         if (d.bookId) histBook = baseBookId(d.bookId)
@@ -5304,7 +6723,7 @@ async function loadHistory(opts) {
         const replyBook = (d.bookKey && d.bookKey !== '_common') ? baseBookId(d.bookKey) : histBook
         // 走 renderCompleteAssistant：历史渲染不碰实时流气泡与实时队列（见上），
         // 引用条配对只用本趟局部 histPendingRef；指纹与实时流收尾渲染互斥
-        renderCompleteAssistant(d.content, replyBook, d.replyRef || histPendingRef, d.sources, d.retryReplyId, d.id)
+        renderCompleteAssistant(d.content, replyBook, d.replyRef || histPendingRef, d.sources, d.retryReplyId, d.id, d.guidedReading)
         histPendingRef = null
       }
     }
@@ -6367,7 +7786,8 @@ async function submitFreeArchive() {
   setTimeout(() => loadFreeConversations(), 600)
 }
 
-function toggleFreeMode() {
+function toggleFreeMode({ autoCreate = true, refreshReading = true } = {}) {
+  let loading = Promise.resolve()
   _freeMode = !_freeMode
   // iPhone 风格滑动开关：滑块状态 / 轨道颜色 / 两侧文案高亮随模式切换
   const sw = document.getElementById('free-switch')
@@ -6409,7 +7829,7 @@ function toggleFreeMode() {
     // 位置放在 renderFreeConvBar() 之后：对话条会占掉消息区高度，等它就位再滚，
     // 落的才是真正的底部。
     scrollMsgsToBottom()
-    loadFreeConversations().then(() => {
+    loading = loadFreeConversations({ autoCreate }).then(() => {
       // 清单回来后再刷一次：标题/总数徽标/开场卡都要等清单才准
       //（卡上的「这是第 N 场」「接着上一场」都取自清单）
       renderFreeConvBar()
@@ -6434,7 +7854,7 @@ function toggleFreeMode() {
     if (effectiveBookBase()) scrollMsgsToBottom()
     // 恢复后立即向活动 tab 查询真实阅读上下文：快照是进入自由模式前的，期间可能
     // 已切书/离开阅读页，会过期（2026-09 修复）
-    refreshCurrentBook()
+    if (refreshReading) refreshCurrentBook()
     // 恢复进入自由模式前暂存的选中引用（引用仍在列表里才重新选中）
     if (_savedReadingAnn) {
       const found = RECENT_ANNS.find(a => sameRef(a, _savedReadingAnn))
@@ -6451,6 +7871,7 @@ function toggleFreeMode() {
   // 这场对话怎么独立）。放在末尾、两个分支都走，避免只在一边补而另一边留着旧卡。
   syncIntro()
   if (graphView) graphView.setMode(_freeMode ? 'free' : 'formal')
+  return loading
 }
 
 // ── 会意图拓扑视图（AI-020）─────────────────────────────────────────────
@@ -6851,6 +8272,27 @@ window.__coreadDebug = {
       return true
     },
   },
+  // 视频卡（2026-12）：排查"明明在视频页却取不到字幕"时，直接看这几个内部量。
+  // 侧栏右键 → 检查 → __coreadDebug.video.state() 就能看到当前是哪一步、错在哪。
+  video: {
+    state: () => ({
+      url: _videoPageUrl,
+      loading: _videoLoading,
+      at: _videoAt,
+      tab: _nbTab,
+      title: document.getElementById('nb-video-title')?.textContent || '',
+      // 只回这几个字段：source 里带着整段字幕与分段时间轴，序列化出去能有几 MB。
+      source: _videoSource ? {
+        ok: !!_videoSource.ok,
+        title: _videoSource.title || '',
+        error: _videoSource.error || '',
+        code: _videoSource.code || '',
+        transient: !!_videoSource.transient,
+        chars: _videoSource.chars || 0,
+      } : null,
+    }),
+    refresh: () => refreshVideoEntry({ allowSwitch: false }),
+  },
   state() {
     return {
       baseline: _nodeCountAtBoot,          // -1 还没读到；0 图里当时是空的
@@ -6930,15 +8372,42 @@ document.getElementById('fa-ok')?.addEventListener('click', submitFreeArchive)
 const moreBtn = document.getElementById('more-btn')
 const moreMenu = document.getElementById('more-menu')
 if (moreBtn && moreMenu) {
+  // HIG 体检（2026-12）：菜单要有开合状态、Esc 可退出、↑↓ 可在项间移动、Enter 触发。
+  // 原来只有"点按钮开、点外面关"，键盘用户进得去出不来。
+  moreBtn.setAttribute('aria-haspopup', 'menu')
+  moreBtn.setAttribute('aria-controls', 'more-menu')
+  moreBtn.setAttribute('aria-expanded', 'false')
+  const setMenu = (open) => {
+    moreMenu.classList.toggle('on', open)
+    moreBtn.setAttribute('aria-expanded', String(open))
+  }
   moreBtn.addEventListener('click', (e) => {
     e.stopPropagation()  // 避免被下面的 document 点击立即关闭
-    moreMenu.classList.toggle('on')
+    setMenu(!moreMenu.classList.contains('on'))
   })
   // 点击菜单外区域关闭
   document.addEventListener('click', (e) => {
     if (moreMenu.classList.contains('on') && !moreMenu.contains(e.target) && e.target.id !== 'more-btn') {
-      moreMenu.classList.remove('on')
+      setMenu(false)
     }
+  })
+  document.addEventListener('keydown', (e) => {
+    if (!moreMenu.classList.contains('on')) return
+    if (e.key === 'Escape') { setMenu(false); moreBtn.focus(); return }
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+    e.preventDefault()
+    const items = [...moreMenu.querySelectorAll('.mm-item:not([hidden]), .fs-btn:not(:disabled)')]
+    if (!items.length) return
+    const at = items.indexOf(document.activeElement)
+    const next = e.key === 'ArrowDown' ? (at + 1) % items.length : (at <= 0 ? items.length - 1 : at - 1)
+    items[next]?.focus()
+  })
+  moreMenu.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return
+    const el = document.activeElement
+    if (!el || !el.classList.contains('mm-item')) return
+    e.preventDefault()
+    el.click()
   })
 }
 
@@ -7270,6 +8739,7 @@ loadState()
   .then(applyPendingRefSearch)
   .then(connect)
   .then(() => refreshCurrentBook())
+  .then(applyPendingGuidedReading)
   .then(() => {
     renderNoBookView()
     renderManualBanner()
@@ -7305,7 +8775,7 @@ loadJumpBack()  // AI-006：面板重开后恢复「↩ 返回」能力（有未
 
 // 活动 tab 变化时刷新当前书（AI-001）：用户在多本书 / 多个微信读书 tab 间切换
 try {
-  chrome.tabs.onActivated.addListener(function () { refreshCurrentBook(); refreshWebBindEntry() })
+  chrome.tabs.onActivated.addListener(function () { refreshCurrentBook(); refreshWebBindEntry(); refreshVideoEntry() })
   /**
    * 阅读器标签页**被关掉**时，撤掉"阅读器报着书"那道防线（2026-11）。
    *
@@ -7323,9 +8793,9 @@ try {
         .catch(function () {})
     }, 400)
   })
-  // 同一 tab 内导航（文库章节间跳转）也刷新网页绑定入口
+  // 同一 tab 内导航（文库章节间跳转 / B 站换视频）也刷新两个上下文入口
   chrome.tabs.onUpdated.addListener(function (tabId, info) {
-    if (info.url || info.status === 'complete') refreshWebBindEntry()
+    if (info.url || info.status === 'complete') { refreshWebBindEntry(); refreshVideoEntry() }
     /**
      * 活动标签页**加载完成**时重算一次当前书（2026-11 二次改版）。
      *

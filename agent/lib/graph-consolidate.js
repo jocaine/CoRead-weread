@@ -16,6 +16,7 @@
 
 import { addNode, addEdge, isReachable } from './knowledge-graph.js'
 import { deriveDescriptions, DESCRIPTION_VERSION } from './retrieval-descriptions.js'
+import { deriveTurnIndex } from './discussion-turn-index.js'
 // groupExcerpts 迁到 lib/discussion-text.js（2026-10：收口三段判定共用同一份段全文渲染），
 // 此处 re-export 保持既有导入面（index.js / 测试）。
 export { groupExcerpts } from './discussion-text.js'
@@ -94,13 +95,20 @@ export async function consolidateDiscussion(graph, discussion, deps = {}) {
   const { descriptions } = await deriveDescriptions(excerpts, {
     callLLM, attempts, maxTokens: deps.descriptionMaxTokens || 8192, log,
   })
+  let indexedExcerpts = excerpts
+  try {
+    indexedExcerpts = await deriveTurnIndex(excerpts, { callLLM })
+  } catch (error) {
+    // 原始讨论先安全保存；首次读取时可补建，不能因索引失败丢掉用户历史。
+    log(`  ⚠️ 逐轮阅读索引未完成，保留原始问答：${error.message}`)
+  }
   // point 仅为现有图界面的展示标题，沿用已归纳的问题，不再单独生成核心结论。
   // aliases 是旧读端的兼容字段，与统一描述完全相同，不再生成另一套内容。
   const point = question
 
   // 3. 新建节点（节点不可变：每次固化都新建，不判同、不并入）
   const newId = nextNodeId()
-  const node = addNode(graph, { id: newId, point, aliases: descriptions, discussion })
+  const node = addNode(graph, { id: newId, point, aliases: descriptions, discussion: { ...discussion, excerpts: indexedExcerpts } })
   node.descriptions = descriptions
   node.descriptionVersion = DESCRIPTION_VERSION
   log(`  ✓ 新建节点：${newId}（${point}）`)

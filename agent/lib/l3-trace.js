@@ -66,6 +66,9 @@ export function traceHeader(meta = {}) {
 export function renderTraceEvent(evt) {
   const e = evt || {}
   switch (e.type) {
+    case 'reading-step':
+      return `\n## 代读 · ${str(e.kind)}\n\n${fence(e.raw)}\n`
+
     case 'section':
       return `\n## ${str(e.text)}\n`
 

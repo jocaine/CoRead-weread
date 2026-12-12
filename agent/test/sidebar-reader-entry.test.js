@@ -208,8 +208,9 @@ test('PDF 入口是底部常驻一条，文案"外文 PDF，用这里读"', () =
   }
 
   /**
-   * 定位要成体系：**外文**用阅读器这条判断，必须在三个地方都说到，
-   * 因为用户在不同时刻看的是不同的一屏（侧栏那条 / 阅读器里 / 课上）。
+   * 定位要成体系：**外文**用阅读器这条判断，要在用户会看到的每一屏都说到。
+   * 现在是两处：侧栏那条 / 阅读器里。（原先还有"课上"那一处——教程第 6 课，
+   * 2026-12 教程整套删掉后它随之消失，见 a757fe8。）
    *
    * ⚠️ 阅读器那一处**不在 reader.html 里**，而是 reader.js 的 renderEmptyNote 按状态填的
    * （2026-11 改版）——所以这里读的是 reader.js。别再回 HTML 里找那句话。
@@ -219,8 +220,6 @@ test('PDF 入口是底部常驻一条，文案"外文 PDF，用这里读"', () =
   assert.ok(readerJs.includes('外文 PDF 用这里读最顺'), '那句场景说明要在 reader.js 里')
   assert.ok(/function renderEmptyNote[\s\S]{0,1400}hidden = true/.test(readerJs),
     'renderEmptyNote 要有"不该说话时闭嘴"的分支（书库还在读的时候）')
-  const lessons = fs.readFileSync(path.join(ROOT, 'extension', 'tutorial', 'lessons.js'), 'utf8')
-  assert.ok(lessons.includes('读外文'), '教程第 6 课要说"读外文建议用这个阅读器"')
 
   // 条子必须落在 #no-book-view 里（它是无书界面的一格），不能飘在外面
   const view = html.indexOf('id="no-book-view"')
@@ -277,14 +276,9 @@ test('reader.js 有 ?pick=1 的落地处理，且只认 pick=1', () => {
   assert.ok(/searchParams\.get\('pick'\)\s*===\s*'1'/.test(js), '判据必须是 pick=1（不能是"有 pick 就行"）')
   assert.ok(/handlePickParam\(\)/.test(js), 'handlePickParam 必须被调用（定义了不调 = 没写）')
   assert.ok(/els\.file\s*&&\s*els\.file\.click\(\)/.test(js), '要点到真的 file input（点别处不会弹选择框）')
-  // 只在没打开任何书时弹：复用标签页打开某一本时弹选择框是打扰
-  assert.ok(/if \(state\.hash \|\| state\.tutorialOpen\) return false/.test(js),
+  // 只在没打开任何书时弹：复用标签页打开某一本时弹选择框是打扰。
+  // 2026-12：判据从 `state.hash || state.tutorialOpen` 收成 `state.hash` —— 教程删掉后
+  // 那个条件已经没有调用方，留着是死条件。这里只钉住"已经有书就不弹"这一件事。
+  assert.ok(/if \(state\.hash\) return false/.test(js),
     '缺"已经有书就不弹"的守卫')
-})
-
-// ── ⑦ 教程第 6 课讲的必须是新位置（它原来指的就是工具箱）─────────────────────
-test('教程第 6 课的指路文案与高亮目标都改到了菜单顶层', () => {
-  const js = fs.readFileSync(path.join(ROOT, 'extension', 'tutorial', 'lessons.js'), 'utf8')
-  assert.ok(/readerItem:\s*'mm-reader'/.test(js), 'SEL 里要有 mm-reader')
-  assert.ok(!/工具箱里有 PDF 阅读器/.test(js), '旧的那句"工具箱里有 PDF 阅读器"必须下线')
 })

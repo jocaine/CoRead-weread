@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createEmbeddingTraining } from '../lib/embedding-training.js'
-import { judgeEmbeddingCandidates } from '../lib/embedding-feedback.js'
+import { judgeEmbeddingCandidates, relevanceRequest } from '../lib/embedding-feedback.js'
 import { createLocalGraphEmbedding, LOCAL_EMBEDDING_FILES } from '../lib/local-embedding.js'
 import { createGraphVectorSearch } from '../lib/graph-vector-search.js'
 import { trainingQueryOf, validateTrainingRecipe, EMBEDDING_TRAINING_RECIPE } from '../lib/embedding-training-recipe.js'
@@ -19,6 +19,18 @@ const feedback = {
   points: [{ id: 'A', matchedText: '制度的运行机制', descriptions: ['制度的运行机制'], related: true },
     { id: 'B', matchedText: '菜谱的烹饪步骤', descriptions: ['菜谱的烹饪步骤'], related: false }],
 }
+
+test('相关判断只提供命中的说法，不带入同节点其他说法、标题或别名', () => {
+  const points = [{ id: 'A', matchedText: '命中的制度说法', point: '节点标题',
+    aliases: ['节点别名'], descriptions: ['命中的制度说法', '未命中的其他说法'] }]
+  const request = relevanceRequest(feedback.question, points, feedback.retrievalQuery)
+  const input = JSON.parse(request.prompt.split('\n')[0])
+  assert.deepEqual(input, { question: feedback.question, retrievalQuery: feedback.retrievalQuery,
+    candidates: [{ id: 'A', matchedText: '命中的制度说法' }] })
+  assert.deepEqual(JSON.parse(relevanceRequest(feedback.question, points).prompt.split('\n')[0]), {
+    question: feedback.question, candidates: input.candidates,
+  })
+})
 
 test('真实批量相关判断先过滤，再记录；全否定也是训练反馈，不做复判', async () => {
   const rows = [], errors = []

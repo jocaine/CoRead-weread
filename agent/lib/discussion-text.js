@@ -19,18 +19,21 @@ export function groupExcerpts(entries) {
   const out = []
   let q = ''
   let selected = null
+  let questionPreview = ''
   for (const e of Array.isArray(entries) ? entries : []) {
     if (!e || typeof e !== 'object') continue
     if (e.role === 'user') {
       q = String(e.content || '').trim()
+      questionPreview = String(e.questionPreview || '').trim()
       // 划线属于这一轮提问；不能从前一轮沿用，也不能只靠 AI 回答转述。
       selected = String(e.selected?.text || '').trim() ? { ...e.selected } : null
     }
     else if (e.role === 'assistant' && q) {
       const a = String(e.content || '').trim()
-      if (a) out.push({ q, a, ...(selected ? { selected } : {}) })
+      if (a) out.push({ q, a, ...(questionPreview ? { questionPreview } : {}), ...(selected ? { selected } : {}) })
       q = ''
       selected = null
+      questionPreview = ''
     }
   }
   return out

@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Study = 'test/scratch/model-size-comparison',
     [string]$Package = 'test/scratch/automatic-training-out/CoRead-1.2.0-portable.zip'
 )

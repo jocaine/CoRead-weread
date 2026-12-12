@@ -1,0 +1,995 @@
+import { placeSourcePopover } from './source-popover-position.js'
+import { sentenceSourceAnchors, sourcePreviewParts, sourceReferenceCopy } from './reading-source-preview.js'
+import { confirmReadingDelete } from './reading-delete.js'
+import { noteInBlock, emphasisHtml, tocEntries } from './guided-reading-model.js'
+
+const $ = id => document.getElementById(id)
+const id = Number(new URL(location.href).searchParams.get('id'))
+const embedded = new URL(location.href).searchParams.get('embedded') === '1'
+if (embedded) document.body.classList.add('in-place-result')
+const endpoint = `http://127.0.0.1:7239/guided-reading?id=${id}`
+const stateKey = `guided-reading-view:${id}`
+let result, notes = [], pendingNote = null, selection = null, saving = false, view = {}
+try { view = JSON.parse(localStorage.getItem(stateKey) || '{}') } catch {}
+const blockViews = new Map()
+// 目录：entries 来自 guided-reading-model.js 的 tocEntries，buttons 与之一一对应；
+// open 记的是面板是否打开（面板在 DOM 里只有一份，独立页与嵌入页共用）。
+const toc = { entries: [], buttons: [], open: false }
+// 核查资料编号 → 资料（render 时按 result.sources 建）：文内 [n] 只有对得上的才做成角标。
+let sourceByN = new Map()
+// 角标跳走前的位置：{ scrollTop, marker }。左下角的「回到刚才的位置」据此滚回去。
+let jumpBack = null
+const make = (tag, className = '', text = '') => { const el = document.createElement(tag); el.className = className; el.textContent = text; return el }
+const safeUrl = value => { try { const u = new URL(value); return /^https?:$/.test(u.protocol) ? u.href : '' } catch { return '' } }
+function persistView() { try { localStorage.setItem(stateKey, JSON.stringify(view)) } catch {} }
+function notice(text) { $('page-notice').textContent = text; $('page-notice').hidden = false; setTimeout(() => { $('page-notice').hidden = true }, 4000) }
+
+let pinnedPage = !embedded && view.page === 'reader' ? 'reader' : 'result', hoverTimer, leaveTimer, tabRestoreTimer, readerUrl = ''
+/** 阅读进度条：只在这份长文的结果视图里显示（阅读器 iframe 里没意义） */
+function paintProgress() {
+  const bar = $('read-progress'), scroll = $('reading-scroll')
+  if (!bar || !scroll) return
+  const max = scroll.scrollHeight - scroll.clientHeight
+  const ratio = max > 0 ? Math.min(1, Math.max(0, scroll.scrollTop / max)) : 0
+  bar.style.width = (ratio * 100).toFixed(2) + '%'
+}
+/**
+ * 顶栏的 scroll edge effect（HIG › Layout：控件不要靠一块常驻底色区分，让内容滚到
+ * 它下面时再浮起来）。页面在顶部时顶栏是透明的；任何视图开始滚动就加上 .scrolled
+ *（磨砂 + 发丝线）。结果页和原文页各有一条滚动容器，都要接。
+ */
+function syncTopbar() {
+  const topbar = document.querySelector('.topbar')
+  if (!topbar) return
+  const front = $('workspace')?.dataset.front === 'reader' ? $('source-reader-scroll') : $('reading-scroll')
+  topbar.classList.toggle('scrolled', (front?.scrollTop || 0) > 2)
+}
+function showPage(page, pin = false) {
+  if (page === 'reader' && !result) return
+  if (page === 'reader' && readerUrl && !$('reader-frame').getAttribute('src')) $('reader-frame').src = readerUrl
+  $('workspace').dataset.front = page
+  for (const name of ['reader', 'result']) {
+    const active = page === name, sheet = $(name + '-sheet'), tab = $(name + '-tab')
+    sheet.classList.toggle('front-sheet', active); sheet.classList.toggle('back-sheet', !active)
+    sheet.inert = !active
+    tab.setAttribute('aria-selected', String(active)); tab.tabIndex = active ? 0 : -1
+  }
+  const progress = $('read-progress')
+  if (progress) progress.hidden = page !== 'result'
+  if (page === 'result') paintProgress()
+  if (page !== 'result') closeToc()
+  if (page !== 'result') hideJumpBack()
+  syncTopbar()
+  $('selection-note').hidden = true
+  selection = null
+  if (pin) { pinnedPage = page; view.page = page; persistView() }
+}
+for (const [index, page] of ['reader', 'result'].entries()) {
+  const tab = $(page + '-tab')
+  tab.addEventListener('pointerenter', e => {
+    clearTimeout(hoverTimer); clearTimeout(leaveTimer); clearTimeout(tabRestoreTimer)
+    if (e.pointerType !== 'mouse' || $('note-dialog').open || String(document.getSelection() || '').trim()) return
+    hoverTimer = setTimeout(() => showPage(page), 180)
+  })
+  tab.addEventListener('pointerleave', () => {
+    // 悬停预览只发生在"鼠标停在切换器上"的时候；指针一离开切换器就回落到已固定的视图，
+    // 否则点过别的页签再回来看这份结果，会被一次无意的悬停换走且回不来（实测）。
+    // 用独立定时器：指针从切换器移进正文区会触发 workspace 的 pointerenter，
+    // 那个监听会清掉 leaveTimer——共用定时器的话回落就永远不执行。
+    clearTimeout(hoverTimer)
+    clearTimeout(tabRestoreTimer)
+    tabRestoreTimer = setTimeout(() => { if (!$('note-dialog').open) showPage(pinnedPage) }, 220)
+  })
+  tab.addEventListener('click', () => { clearTimeout(hoverTimer); showPage(page, true) })
+  tab.addEventListener('keydown', e => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return
+    e.preventDefault()
+    const next = e.key === 'Home' ? 'reader' : e.key === 'End' ? 'result' : index ? 'reader' : 'result'
+    showPage(next, true); $(next + '-tab').focus()
+  })
+}
+$('workspace').addEventListener('pointerenter', () => clearTimeout(leaveTimer))
+$('workspace').addEventListener('pointerleave', e => {
+  if (e.relatedTarget && $('workspace').contains(e.relatedTarget)) return
+  clearTimeout(hoverTimer)
+  leaveTimer = setTimeout(() => { if (!$('note-dialog').open) showPage(pinnedPage) }, 350)
+})
+for (const page of ['reader', 'result']) $(page + '-sheet').addEventListener('pointerdown', () => { if ($('workspace').dataset.front === page) showPage(page, true) }, { capture: true })
+for (const page of ['reader', 'result']) $(page + '-sheet').addEventListener('wheel', () => { if ($('workspace').dataset.front === page && pinnedPage !== page) showPage(page, true) }, { passive: true })
+$('reader-frame').addEventListener('pointerenter', () => { if ($('workspace').dataset.front === 'reader') showPage('reader', true) })
+
+async function request(options) {
+  const response = await fetch(endpoint, options)
+  const data = await response.json().catch(() => null)
+  if (!response.ok || !data) throw Error(data?.error || '无法读取代读结果，请重启 CoRead 主程序后刷新。')
+  return data
+}
+
+/* ── 顶栏「⋯」菜单：重新生成 / 删除代读都收在这里，页面上不再放两颗按钮 ────── */
+const docMenu = $('doc-menu'), docMenuBtn = $('doc-menu-btn')
+let docActionBusy = false
+let videoResultRevoked = false
+
+function showVideoRegenerating() {
+  videoResultRevoked = true
+  $('reading-document').replaceChildren(loadCard('这份结果已删除', '重新代读完成后，可在侧栏的视频列表打开新结果。'))
+  if (docMenuBtn) docMenuBtn.hidden = true
+  buildToc([])
+  hideJumpBack()
+}
+
+const resultEvents = typeof EventSource === 'function' && !embedded ? new EventSource('http://127.0.0.1:7239/events') : null
+if (resultEvents) {
+  resultEvents.onmessage = event => {
+    try {
+      const message = JSON.parse(event.data)
+      if (message.type === 'readings-changed' && message.deletedIds?.includes(id)) showVideoRegenerating()
+    } catch {}
+  }
+  window.addEventListener('pagehide', () => resultEvents.close(), { once: true })
+}
+
+function closeDocMenu(returnFocus = false) {
+  if (!docMenu || docMenu.hidden) return
+  docMenu.hidden = true
+  docMenuBtn?.setAttribute('aria-expanded', 'false')
+  if (returnFocus) docMenuBtn?.focus()
+}
+function openDocMenu() {
+  if (!docMenu || !result) return
+  closeToc()
+  docMenu.hidden = false
+  docMenuBtn?.setAttribute('aria-expanded', 'true')
+  docMenu.querySelector('[role="menuitem"]')?.focus()
+}
+async function runDocAction(action) {
+  if (docActionBusy || !result) return
+  if (action === 'delete-result' && !await confirmReadingDelete()) return
+  docActionBusy = true
+  const items = [...(docMenu?.querySelectorAll('button') || [])]
+  for (const item of items) item.disabled = true
+  try {
+    await request({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) })
+    if (action === 'delete-result') {
+      if (embedded) parent.postMessage({ type: 'coread-reading-deleted', id: result.id }, '*')
+      else $('reading-document').replaceChildren(loadCard('这份代读已删除', '可以回到原文页继续读，或从侧栏重新发起代读。'))
+      if (docMenuBtn) docMenuBtn.hidden = true
+      // 目录也一起撤掉：页面上已经没有可跳的段了。
+      buildToc([])
+      hideJumpBack()
+    } else if (result.reading?.scope === '整个视频') showVideoRegenerating()
+    else notice('已提交重新生成，成功后替换原标签')
+  } catch (e) {
+    notice(e.message)
+  } finally {
+    docActionBusy = false
+    for (const item of items) item.disabled = false
+  }
+}
+if (docMenuBtn && docMenu) {
+  docMenuBtn.addEventListener('click', (event) => {
+    event.stopPropagation()
+    if (docMenu.hidden) openDocMenu(); else closeDocMenu()
+  })
+  docMenu.addEventListener('click', (event) => {
+    const item = event.target.closest?.('[role="menuitem"]')
+    if (!item) return
+    closeDocMenu()
+    runDocAction(item.dataset.action)
+  })
+  document.addEventListener('click', (event) => {
+    if (!docMenu.hidden && !event.target.closest?.('#doc-menu, #doc-menu-btn')) closeDocMenu()
+  })
+  document.addEventListener('keydown', (event) => {
+    if (docMenu.hidden) return
+    if (event.key === 'Escape') { event.preventDefault(); closeDocMenu(true); return }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+    event.preventDefault()
+    const items = [...docMenu.querySelectorAll('button')]
+    const at = items.indexOf(document.activeElement)
+    const next = event.key === 'ArrowDown' ? (at + 1) % items.length : (at <= 0 ? items.length - 1 : at - 1)
+    items[next]?.focus()
+  })
+}
+// 嵌入阅读器时顶栏是隐藏的，由宿主（reading-deck-host.js）的「⋯」转发重新生成/删除。
+window.addEventListener('message', event => {
+  if (event.source !== parent) return
+  if (event.data?.type !== 'coread-reading-manage') return
+  if (!['regenerate', 'delete-result'].includes(event.data.action)) return
+  runDocAction(event.data.action)
+})
+
+function openNote(note) {
+  pendingNote = { ...note }
+  $('note-title').textContent = note.id ? '编辑注释' : '添加到对话'
+  $('note-quote').textContent = note.quote
+  $('note-comment').value = note.comment || ''
+  $('note-error').textContent = ''
+  $('note-delete').hidden = !note.id
+  $('selection-note').hidden = true
+  $('note-dialog').showModal(); $('note-comment').focus()
+}
+
+/** 新版讲解块带 block.markdown，渲染加粗/斜体（规则与纯文本见 guided-reading-model.js）；原文块与旧结果保持纯文本。 */
+function renderCopy(copy, block) {
+  if (block.kind === 'explanation' && typeof block.markdown === 'string') copy.innerHTML = emphasisHtml(block.markdown)
+  else copy.textContent = block.text
+  // 原文块里的两种标注：正文没有复述的数据/年份/清单（悬停才亮的高亮）＋作者引述的别人观点。
+  // 两者可能落在同一句上，由 decorateSourceAnnotations 先切区间再画，只包文字、不改字符数，
+  // 所以备注、选中解读的偏移不受影响（见 guided-reading-model.js 的 sourceHighlights）。
+  if (block.kind === 'source') decorateSourceAnnotations(copy, block)
+  if (block.kind !== 'explanation') return
+  // 顺序有讲究：先包旧讨论原话（可能很长，带上引号），再包角标——角标落在原话里也只会
+  // 包在斜体内部，不会出现两段 range 互相切开。
+  decorateUserQuotes(copy, block)
+  if (String(block.id).startsWith('section-')) decorateCitations(copy)
+  // [原文] 是「正文句子 → 原文那一句」的入口，紧跟在定性总结后面（2026-12-09 用户澄清）。
+  if (String(block.id).startsWith('section-')) decorateSourceMarks(copy, block)
+}
+/**
+ * 把 root 里每一处 needle 包进 create() 造的空元素。
+ * 只处理落在单个文字节点里的匹配（原话与角标都是程序按整段插进来的，不会跨节点）；
+ * 从后往前包，包一层不改变文字内容，前面几处的偏移仍然有效（和 wrapNoteRange 同一个办法）。
+ */
+function wrapTextOccurrences(root, needle, create) {
+  if (!needle) return 0
+  const hits = []
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  while (walker.nextNode()) {
+    const node = walker.currentNode
+    for (let at = node.data.indexOf(needle); at >= 0; at = node.data.indexOf(needle, at + needle.length)) hits.push({ node, at })
+  }
+  let wrapped = 0
+  for (const { node, at } of hits.reverse()) {
+    const range = document.createRange()
+    range.setStart(node, at); range.setEnd(node, at + needle.length)
+    try { range.surroundContents(create()); wrapped++ } catch {}
+  }
+  return wrapped
+}
+/** 旧讨论里用户的原话：程序核对后带着中文引号插进来的那一段，页面按文字找出来加斜体。 */
+function decorateUserQuotes(root, block) {
+  for (const quote of block.userQuotes || []) wrapTextOccurrences(root, `“${quote}”`, () => make('span', 'user-quote'))
+}
+// 内部标记保留字数供备注定位，但页面隐藏；荧光覆盖完整讲解句，不再只在句尾放按钮。
+function decorateSourceMarks(root, block) {
+  const source = (result.blocks || []).find(b => b.id === block.id.replace('section-', 'source-'))
+  const anchors = sourceSentenceAnchors(block, source?.highlights?.length || 0)
+  wrapTextOccurrences(root, '[原文]', () => { const el = make('span', 'source-marker-token'); el.hidden = true; return el })
+  for (const anchor of anchors.slice().reverse()) {
+    let focusable = false
+    wrapTextRange(root, anchor.start, anchor.end, () => {
+      const mark = make('span', 'source-mark')
+      mark.dataset.hits = anchor.hits.join(',')
+      mark.dataset.sourceGroup = anchor.start + ':' + anchor.end
+      mark.setAttribute('role', 'button')
+      mark.setAttribute('aria-label', '查看这句话对应的原文')
+      mark.setAttribute('aria-haspopup', 'dialog')
+      mark.setAttribute('aria-describedby', 'reading-source-help')
+      // 同一句可能被加粗或备注拆开，只有一处进入键盘顺序。
+      mark.tabIndex = focusable ? -1 : 0; focusable = true
+      return mark
+    })
+  }
+}
+function sourceSentenceAnchors(block, limit) { return sentenceSourceAnchors(block.text, limit) }
+
+const sourceTip = make('div', 'source-preview')
+sourceTip.id = 'reading-source-preview'
+sourceTip.setAttribute('role', 'dialog'); sourceTip.setAttribute('aria-label', '对应原文')
+sourceTip.hidden = true; document.body.append(sourceTip)
+let sourceTipOwner = null, sourceTipTimer, activeSourceMarks = []
+function clearSourceHits() {
+  clearTimeout(sourceTipTimer)
+  sourceTipOwner?.setAttribute('aria-describedby', 'reading-source-help')
+  for (const mark of activeSourceMarks) mark.classList.remove('is-source-active')
+  activeSourceMarks = []
+  sourceTipOwner = null; sourceTip.hidden = true
+}
+function scheduleSourceHide() { clearTimeout(sourceTipTimer); sourceTipTimer = setTimeout(clearSourceHits, 160) }
+function showSourcePreview(mark, block) {
+  clearTimeout(sourceTipTimer)
+  if (activeSourceMarks.includes(mark) && !sourceTip.hidden) return
+  const source = result.blocks.find(b => b.id === block.id.replace('section-', 'source-'))
+  const ranges = mark.dataset.hits.split(',').map(n => source?.highlights?.[Number(n)]).filter(Boolean)
+  if (!source || !ranges.length) return clearSourceHits()
+  clearSourceHits(); sourceTipOwner = mark
+  activeSourceMarks = [...mark.closest('.reading-copy').querySelectorAll('.source-mark')]
+    .filter(other => other.dataset.sourceGroup === mark.dataset.sourceGroup)
+  for (const item of activeSourceMarks) item.classList.add('is-source-active')
+  const video = result.reading?.scope === '整个视频'
+  const excerpts = sourcePreviewParts(source.text, ranges)
+  const copy = sourceReferenceCopy({ video, context: excerpts.some(e => e.pieces.some(p => !p.highlighted)) })
+  sourceTip.replaceChildren(make('p', 'source-preview-title', copy.title), make('p', 'source-preview-explanation', copy.detail))
+  for (const excerpt of excerpts) {
+    const paragraph = make('p', 'source-preview-copy')
+    if (excerpt.before) paragraph.append(document.createTextNode('…'))
+    for (const piece of excerpt.pieces) paragraph.append(piece.highlighted
+      ? make('mark', '', piece.text) : document.createTextNode(piece.text))
+    if (excerpt.after) paragraph.append(document.createTextNode('…'))
+    sourceTip.append(paragraph)
+  }
+  sourceTip.hidden = false
+  mark.setAttribute('aria-describedby', 'reading-source-help ' + sourceTip.id)
+  if (!placeSourcePopover(sourceTip, activeSourceMarks)) clearSourceHits()
+}
+sourceTip.addEventListener('pointerenter', () => clearTimeout(sourceTipTimer))
+sourceTip.addEventListener('pointerleave', scheduleSourceHide)
+sourceTip.addEventListener('focusin', () => clearTimeout(sourceTipTimer))
+document.addEventListener('keydown', e => { if (e.key === 'Escape') clearSourceHits() })
+document.addEventListener('pointerdown', e => { if (!sourceTip.contains(e.target) && !e.target.closest?.('.source-mark')) clearSourceHits() })
+document.addEventListener('scroll', e => { if (!sourceTip.contains(e.target)) clearSourceHits() }, true)
+window.addEventListener('resize', clearSourceHits)
+/**
+ * 文内核查角标 [n]：只认这一份结果里真有的资料编号（validateReadingBite 已保证本段引用的
+ * 都是本段核查材料里给的；这里再兜一层，旧数据/坏数据对不上就保持原样文字）。
+ */
+const CITATION_RE = /\[(\d{1,4})\]/g
+function decorateCitations(root) {
+  if (!sourceByN.size) return
+  const hits = []
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  while (walker.nextNode()) {
+    const node = walker.currentNode
+    CITATION_RE.lastIndex = 0
+    let match
+    while ((match = CITATION_RE.exec(node.data))) {
+      const n = Number(match[1])
+      if (sourceByN.has(n)) hits.push({ node, at: match.index, end: match.index + match[0].length, n, digits: match[1] })
+    }
+  }
+  for (const hit of hits.reverse()) {
+    const range = document.createRange()
+    range.setStart(hit.node, hit.at); range.setEnd(hit.node, hit.end)
+    const marker = make('button', 'cite')
+    marker.type = 'button'
+    marker.dataset.n = String(hit.n)
+    marker.setAttribute('aria-label', `核查资料 ${hit.n}`)
+    const source = sourceByN.get(hit.n)
+    marker.title = source?.title ? `核查资料 [${hit.n}] · ${source.title}` : `核查资料 [${hit.n}]`
+    try {
+      // 空元素交给 surroundContents：原来的文字会被原样装进来，不会少一个字。
+      range.surroundContents(marker)
+      // [n] 这几个字一个都不能少：备注、选中解读都按字符偏移定位。方括号只留在文字里，
+      // 视觉上用 font-size:0 藏掉，只显示上标数字（见 CSS 的 .cite-bracket）。数字用原文的
+      // 写法（含 `[01]` 这类前导零），保证包完后的文字与包之前逐字相同。
+      marker.replaceChildren(make('span', 'cite-bracket', '['), make('span', 'cite-num', hit.digits), make('span', 'cite-bracket', ']'))
+    } catch {}
+  }
+}
+/**
+ * 把 [start,end) 这段文字逐节点包进 create() 造的元素。每次按当前 DOM 的文字节点重新定位——
+ * 包一层不改变文字长度，所以从后往前逐条包，前面那条的偏移仍然有效（这是为 Markdown 渲染
+ * 后仍能标出注释做的：文字节点被 <strong>/<em> 拆开，不能再按整块文字切片重建）。
+ * 跨节点的 range 按节点切开分别包，不会出现两段 range 互相切开。
+ */
+function wrapTextRange(root, start, end, create) {
+  if (!(end > start)) return
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  const nodes = []
+  let pos = 0
+  while (walker.nextNode()) {
+    const node = walker.currentNode
+    const from = Math.max(start, pos), to = Math.min(end, pos + node.data.length)
+    if (from < to) nodes.push({ node, from: from - pos, to: to - pos })
+    pos += node.data.length
+  }
+  for (const { node, from, to } of nodes.reverse()) {
+    const range = document.createRange()
+    range.setStart(node, from); range.setEnd(node, to)
+    range.surroundContents(create())
+  }
+}
+/** 注释高亮：包成 <mark data-note>，点它打开对应注释（见 contentBlock 的点击处理）。 */
+function wrapNoteRange(root, start, end, noteId) {
+  wrapTextRange(root, start, end, () => {
+    const mark = document.createElement('mark')
+    mark.dataset.note = noteId
+    mark.title = '查看备注'
+    return mark
+  })
+}
+/**
+ * 原文块的两种标注画在同一次遍历里（2026-12-10 修"一个标识都没有了"）：
+ *  - source-hit：正文 [原文] 对应的事实高亮：只在悬停/聚焦时出现；
+ *  - source-cite：作者引述/转述的别人观点，浅色底 + 悬停显示谁说的/核查结论。
+ * 两者可能落在同一句上：底色这条通道让给引述，那种地方的高亮改画成一条绿色下划线
+ * （见 guided-reading.css 的 .source-cite.source-hit.is-active），两层信息不会互相盖掉。
+ * 但它们的区间可能交叉，surroundContents 遇到交叉会抛错、整条都画不出来，
+ * 所以先按所有边界把原文切成互不重叠的小段，每段该带哪个就带哪个。
+ */
+function decorateSourceAnnotations(root, block) {
+  const hits = (Array.isArray(block.highlights) ? block.highlights : [])
+    .filter(h => Number.isInteger(h.start) && Number.isInteger(h.end) && h.end > h.start)
+    .map((hit, index) => ({ ...hit, index }))
+  const cites = (Array.isArray(block.citations) ? block.citations : [])
+    .filter(c => Number.isInteger(c.start) && Number.isInteger(c.end) && c.end > c.start)
+  if (!hits.length && !cites.length) return
+  const points = new Set([0, String(block.text || '').length])
+  for (const item of [...hits, ...cites]) { points.add(item.start); points.add(item.end) }
+  const sorted = [...points].sort((a, b) => a - b)
+  const pieces = []
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const start = sorted[i], end = sorted[i + 1]
+    if (end <= start) continue
+    const hit = hits.find(item => start >= item.start && end <= item.end)
+    const cite = cites.find(item => start >= item.start && end <= item.end)
+    if (hit || cite) pieces.push({ start, end, hit, cite })
+  }
+  for (const piece of pieces.sort((a, b) => b.start - a.start)) {
+    wrapTextRange(root, piece.start, piece.end, () => {
+      const span = make('span', [piece.hit ? 'source-hit' : '', piece.cite ? 'source-cite' : ''].filter(Boolean).join(' '))
+      if (piece.hit) span.dataset.hit = String(piece.hit.index)
+      if (piece.cite) {
+        span.tabIndex = 0
+        span.dataset.cite = `作者${piece.cite.stance}：${piece.cite.speaker}`
+        if (piece.cite.check?.status) span.dataset.check = piece.cite.check.status
+        if (piece.cite.check?.finding) span.dataset.finding = piece.cite.check.finding
+        span.setAttribute('role', 'note')
+        span.setAttribute('aria-label', `引述：作者${piece.cite.stance} ${piece.cite.speaker}${piece.cite.check?.status ? `，核定${piece.cite.check.status}` : ''}`)
+      }
+      return span
+    })
+  }
+}
+function paintNotes(block) {
+  const ui = blockViews.get(block.id)
+  if (!ui) return
+  renderCopy(ui.copy, block)
+  const offset = block.kind === 'source' ? block.start : 0
+  const relevant = notes.filter(n => noteInBlock(n, block)).sort((a, b) => b.start - a.start)
+  for (const note of relevant) {
+    wrapNoteRange(ui.copy, Math.max(0, note.start - offset), Math.min(block.text.length, note.end - offset), note.id)
+  }
+  ui.list.replaceChildren()
+  for (const note of notes.filter(n => noteInBlock(n, block))) {
+    const button = make('button', 'saved-note')
+    button.textContent = '注释 · 已加入侧栏待发送'
+    button.addEventListener('click', () => openNote({ ...note, block: block.id }))
+    ui.list.appendChild(button)
+  }
+}
+
+function contentBlock(block) {
+  const wrapper = make('div', 'annotatable-block')
+  const copy = make('div', 'reading-copy')
+  copy.dataset.block = block.id
+  // 讲解块里的注释高亮是 <mark>（见 paintNotes）；点它打开对应注释，正在划词时不抢。
+  copy.addEventListener('click', event => {
+    const mark = event.target.closest?.('mark[data-note]')
+    if (!mark || String(document.getSelection() || '').trim()) return
+    const note = notes.find(n => n.id === mark.dataset.note)
+    if (note) openNote({ ...note, block: block.id })
+  })
+  if (String(block.id).startsWith('section-')) {
+    copy.addEventListener('pointerover', event => {
+      const mark = event.target.closest?.('.source-mark')
+      if (mark) showSourcePreview(mark, block)
+    })
+    copy.addEventListener('pointerout', event => {
+      if (event.target.closest?.('.source-mark') && !event.relatedTarget?.closest?.('.source-mark')) scheduleSourceHide()
+    })
+    copy.addEventListener('focusin', event => {
+      const mark = event.target.closest?.('.source-mark')
+      if (mark) showSourcePreview(mark, block)
+    })
+    copy.addEventListener('focusout', scheduleSourceHide)
+    copy.addEventListener('click', event => {
+      const mark = event.target.closest?.('.source-mark')
+      if (mark && !String(document.getSelection() || '').trim()) showSourcePreview(mark, block)
+    })
+    copy.addEventListener('keydown', event => {
+      const mark = event.target.closest?.('.source-mark')
+      if (mark && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); showSourcePreview(mark, block) }
+    })
+  }
+  // 段尾的「添加到对话」平时隐形（CSS 悬停才出现），不占视觉但功能还在
+  const tools = make('div', 'sec-tools')
+  const add = make('button', '', '添加到对话')
+  add.addEventListener('click', () => {
+    if (selection?.block === block.id) openNote(selection)
+    else openNote({ kind: block.kind, block: block.id, start: block.start || 0, end: (block.start || 0) + block.text.length, quote: block.text })
+  })
+  tools.append(add)
+  const list = make('div', 'saved-notes')
+  wrapper.append(copy, tools, list)
+  blockViews.set(block.id, { copy, list }); paintNotes(block)
+  return wrapper
+}
+
+/** 加载中 / 出错 / 已删除：统一成居中一屏的状态卡，别只留一行小字 */
+function loadCard(title, sub, actionLabel, onAction) {
+  const card = make('div', 'load-card')
+  card.append(make('p', 'load-title', title))
+  if (sub) card.append(make('p', 'load-sub', sub))
+  if (actionLabel) {
+    const button = make('button', '', actionLabel)
+    button.addEventListener('click', onAction)
+    card.append(button)
+  }
+  return card
+}
+
+function render() {
+  const article = $('reading-document'); article.replaceChildren()
+  document.title = result.title + ' · 代读 · CoRead'
+  sourceByN = new Map((result.sources || []).map(source => [Number(source.n), source]))
+  // PDF 阅读器的结果带着覆盖锚点（页号）：把「读的是哪几页」也写进元信息，
+  // 与书页上的覆盖段、结果小条对上（微信读书 / 文章页没有锚点，这一段自然为空）。
+  const readingPages = Array.isArray(result.reading.anchors) ? result.reading.anchors.map(a => Number(a.page)).filter(Number.isInteger) : []
+  const pageRange = readingPages.length ? (Math.min(...readingPages) === Math.max(...readingPages)
+    ? `第 ${Math.min(...readingPages)} 页` : `第 ${Math.min(...readingPages)}–${Math.max(...readingPages)} 页`) : ''
+  // 视频代读的来源是站点字幕（B 站 / 小红书）：页面上所有"原文 / 网页原出处"的说法对它都不对
+  //（2026-12 文案体检）。这里按 scope 切两套名词，别在下面逐句写 if。
+  const isVideo = String(result.reading.scope || '') === '整个视频'
+  const SRC = isVideo ? '字幕' : '原文'
+  // 结果页要从"原文/字幕"跳回原视频：站名跟着来源走，不能写死 B 站（2026-12 接小红书时补）
+  const videoLinkText = (url) => {
+    try {
+      if (/(^|\.)xiaohongshu\.com$/i.test(new URL(String(url)).hostname)) return '去小红书看这条笔记'
+    } catch {}
+    return '去 B 站看这个视频'
+  }
+
+  // ── 文头：标题 → 一行元信息（操作都收进顶栏的「⋯」）─────────────────────
+  const head = make('header', 'doc-head')
+  const metaRow = make('div', 'doc-meta')
+  for (const bit of [result.reading.scope, `${result.reading.chars || result.reading.sourceText.length} 个字符`, pageRange,
+    new Date(result.createdAt).toLocaleString('zh-CN')].filter(Boolean)) {
+    metaRow.append(make('span', '', bit))
+  }
+  head.append(make('h1', '', result.title), metaRow)
+  article.append(head)
+  if (docMenuBtn) docMenuBtn.hidden = false
+
+  // ── 说明：目的 / 篇幅 / 覆盖，三行灰字，不做成卡片 ─────────────────────
+  const purpose = String(result.reading.intent || '').trim()
+  const burden = result.reading.burden
+  const coverage = String(result.reading.coverage || '').trim()
+  const noticeText = String(result.reading.notice || '').trim()
+  const lines = []
+  if (purpose) lines.push('本次取舍：' + (purpose.length > 160 ? purpose.slice(0, 160) + '…' : purpose))
+  if (burden) {
+    const num = (n) => Number(n || 0).toLocaleString('zh-CN')
+    lines.push(`篇幅：AI 讲解 ${num(burden.aiChars)} 字，建议亲读${SRC} ${num(burden.readChars)} 字（${Math.round(burden.readRatio * 100)}%）`)
+  }
+  if (coverage) lines.push('覆盖：' + coverage)
+  if (noticeText) lines.push('说明：' + noticeText)
+  if (lines.length) {
+    const box = make('div', 'doc-lines')
+    for (const line of lines) box.append(make('p', 'doc-line', line))
+    article.append(box)
+  }
+
+  if (result.blocks.some(block => block.kind === 'source' && block.highlights?.length)) {
+    const help = make('div', 'source-reference-help')
+    help.id = 'reading-source-help'
+    help.append(make('span', 'source-reference-swatch'), document.createTextNode(sourceReferenceCopy({ video: isVideo }).help))
+    help.firstChild.setAttribute('aria-hidden', 'true')
+    article.append(help)
+  }
+
+  // ── 引入：代读的总起（导语）────────────────────────────────────────────
+  if (result.blocks[0]?.text.trim()) {
+    const intro = make('section', 'doc-intro'); intro.id = 'intro'
+    intro.append(contentBlock(result.blocks[0]))
+    article.append(intro)
+  }
+
+  // ── 逐段：小标题 +（右上）取舍标签 + 理由 + 判断正文 +（可选）展开原文 ────
+  const sectionBlocks = result.blocks.filter(b => b.id.startsWith('section-'))
+  for (const explanation of sectionBlocks) {
+    const source = result.blocks.find(b => b.id === explanation.id.replace('section-', 'source-'))
+    const section = make('section', 'reading-section'); section.dataset.mode = explanation.mode; section.id = explanation.id
+    // 离开后略等一瞬，让鼠标能移入浮窗继续阅读和复制。
+    section.addEventListener('pointerleave', scheduleSourceHide)
+    const secHead = make('div', 'sec-head')
+    const mode = make('span', 'mode' + (explanation.mode === 'read' ? ' read' : ''), explanation.mode === 'read' ? '建议亲读' : '概括带过')
+    secHead.append(make('h2', '', explanation.title), mode)
+    section.append(secHead)
+    // 先给判断（读者要读的就是这段），原文细节默认收在下面的 details 里
+    if (explanation.text?.trim()) section.append(contentBlock(explanation))
+    const details = make('details', 'source-range'); details.id = source.id
+    details.open = !!view.openRanges?.includes(source.id)
+    details.append(make('summary', '', explanation.mode === 'read' ? '本处亲读' + SRC : '查看带过的' + SRC))
+    const original = make('div', 'source-content')
+    original.append(make('p', 'range-boundary', `指定${SRC}范围 · 开始`), contentBlock(source), make('p', 'range-boundary end', `指定${SRC}范围 · 结束`))
+    if (safeUrl(result.reading.url)) {
+      const link = make('a', 'source-link', isVideo ? videoLinkText(result.reading.url) : '打开原出处，查看上下文'); link.href = safeUrl(result.reading.url); link.target = '_blank'; link.rel = 'noopener noreferrer'; original.append(link)
+    }
+    details.append(original)
+    details.addEventListener('toggle', () => {
+      view.openRanges = [...document.querySelectorAll('.source-range[open]')].map(el => el.id); persistView()
+    })
+    // 亲读段的 summary 本身就是"展开这段原文"的入口（见 CSS 的强调色），
+    // 不再额外放一个重复的跳转链接。
+    section.append(details)
+    article.append(section)
+  }
+
+  // ── 核查资料：页尾，收起状态 ────────────────────────────────────────────
+  if (result.sources.length) {
+    const details = make('details', 'sources'); details.id = 'sources'; details.append(make('summary', '', `核查资料 · ${result.sources.length} 条`))
+    const list = make('ol')
+    for (const source of result.sources) {
+      const item = make('li', '', `[${source.n}] `)
+      item.dataset.n = String(source.n)
+      const label = source.title || source.url || '资料'
+      if (safeUrl(source.url)) { const link = make('a', '', label); link.href = safeUrl(source.url); link.target = '_blank'; link.rel = 'noopener noreferrer'; item.append(link) }
+      else item.append(make('span', '', label))
+      if (source.shown || source.text) item.append(make('p', '', source.shown || source.text))
+      list.append(item)
+    }
+    details.append(list); article.append(details)
+  }
+  // 目录在正文全部落位后生成：条目对应的元素 id 就在上面（intro / section-N / sources）。
+  buildToc(tocEntries(result.blocks, result.sources.length))
+  const hash = /^rd_([a-f0-9]{64})$/i.exec(result.conversation)?.[1]
+  if (embedded) {
+    // 原阅读器就在父页面；此处只显示结果，绝不再套一个阅读器。
+    showPage('result')
+  } else if (hash) {
+    $('reader-tab-label').textContent = '阅读器'
+    readerUrl = `reader.html?open=${hash}&name=${encodeURIComponent(result.title)}`
+    $('reader-frame').hidden = false
+  } else {
+    $('reader-tab-label').textContent = isVideo ? '字幕' : '原文'
+    $('source-reader-scroll').hidden = false
+    const source = { id: 'source-full', kind: 'source', title: '本次' + SRC, start: 0, end: result.reading.sourceText.length, text: result.reading.sourceText }
+    result.blocks.push(source)
+    const head = make('header', 'doc-head')
+    head.append(make('h1', '', result.title))
+    // 出处链接放到标题下（长稿的底部太远，读者想看原视频时找不到）
+    if (safeUrl(result.reading.url)) {
+      const link = make('a', 'source-link', isVideo ? videoLinkText(result.reading.url) : '打开网页原出处'); link.href = safeUrl(result.reading.url); link.target = '_blank'; link.rel = 'noopener noreferrer'
+      head.append(link)
+    }
+    $('source-reader-content').append(head, contentBlock(source))
+  }
+  showPage(pinnedPage)
+  requestAnimationFrame(() => { $('reading-scroll').scrollTop = view.scrollTop || 0; paintProgress() })
+}
+
+/* ── 目录：长文跳转 ──────────────────────────────────────────────────────────
+ * 顶栏一颗「目录」（嵌入阅读器时没有顶栏，换成右上角浮钮），点开一张清单，点一条
+ * 滚到那一段。清单按 tocEntries() 生成，元素 id 就是条目里的 targetId。
+ * 打开时把"现在读到哪一段"标出来——不然目录只能当跳板，看不出位置。
+ * 面板只有一份 DOM，两种入口共用；独立页与嵌入页的差别只在入口位置与顶部留白。
+ */
+function buildToc(entries) {
+  toc.entries = Array.isArray(entries) ? entries : []
+  toc.buttons = []
+  const list = $('toc-list')
+  if (!list) return
+  list.replaceChildren()
+  for (const entry of toc.entries) {
+    const item = make('li', 'toc-item')
+    const button = make('button')
+    button.type = 'button'
+    button.append(make('span', 'toc-label', entry.title))
+    // 只在"建议亲读"的段上标一个小字：让目录自己说明哪些段值得停下来。
+    if (entry.mode === 'read') button.append(make('span', 'toc-mode', '亲读'))
+    button.addEventListener('click', () => jumpTocTo(entry.targetId))
+    item.append(button); list.append(item); toc.buttons.push(button)
+  }
+  // 只有一条（比如只有导语或只有一段）时没有"跳"的意义，入口不出现。
+  const show = toc.entries.length >= 2
+  for (const button of [$('toc-btn'), $('toc-fab')]) if (button) button.hidden = !show
+  if (!show) closeToc()
+}
+function tocToggle() { return embedded ? $('toc-fab') : $('toc-btn') }
+/** 跳转后内容要停在顶栏下面（独立页顶栏是浮层，会盖住标题）；嵌入页没有顶栏，留一点空。 */
+function revealOffset() {
+  if (embedded) return 12
+  const topbar = document.querySelector('.topbar')
+  return (topbar ? topbar.getBoundingClientRect().height : 0) + 12
+}
+/** 滚到结果页里的某个元素并把焦点交过去（目录跳段、文内角标跳核查资料共用）。 */
+function revealTarget(target, focusSelector = '') {
+  const scroll = $('reading-scroll')
+  if (!scroll || !target) return
+  if ($('workspace')?.dataset.front !== 'result') showPage('result', true)
+  const delta = target.getBoundingClientRect().top - scroll.getBoundingClientRect().top - revealOffset()
+  scroll.scrollTop = Math.max(0, scroll.scrollTop + delta)
+  // 焦点跟着跳过去，键盘/读屏用户不会还留在原地。用 preventScroll：滚动已经开始了。
+  const focusTarget = (focusSelector && target.querySelector(focusSelector)) || target
+  if (!focusTarget.hasAttribute('tabindex')) focusTarget.tabIndex = -1
+  focusTarget.focus({ preventScroll: true })
+}
+function jumpTocTo(targetId) {
+  const target = document.getElementById(targetId)
+  closeToc()
+  if (!target) return
+  // 目录跳段同样要能回来：把当前滚到的地方记下来，原来那条返回记录被新跳转替换。
+  showJumpBack(null)
+  revealTarget(target, 'h2, summary, .reading-copy')
+}
+/** 文内角标跳走以后留一条回来的路：记下跳走时的位置，左下角出现「回到刚才的位置」。
+ *  跳过去的那一下也会触发滚动事件，先留 300ms 护栏，避免按钮刚出现就被自己收起；
+ *  之后手动滚回原处（±24px），它就自己消失，不留一块常驻家具。 */
+function showJumpBack(marker) {
+  const scroll = $('reading-scroll'), pill = $('jump-back')
+  if (!scroll || !pill) return
+  jumpBack = { scrollTop: scroll.scrollTop, marker: marker || null, guardUntil: performance.now() + 300 }
+  pill.hidden = false
+}
+function hideJumpBack() {
+  jumpBack = null
+  const pill = $('jump-back')
+  if (pill) pill.hidden = true
+}
+function returnFromJumpBack() {
+  const target = jumpBack
+  const scroll = $('reading-scroll')
+  hideJumpBack()
+  if (!target || !scroll) return
+  scroll.scrollTop = Math.max(0, target.scrollTop)
+  // 焦点回到刚才点的角标上并闪一下，眼睛和键盘都知道落回了哪一行；
+  // 注释刷新等操作可能把角标元素换掉，那就只回滚动位置。
+  if (target.marker?.isConnected) {
+    target.marker.focus({ preventScroll: true })
+    target.marker.classList.add('is-flash')
+    setTimeout(() => target.marker.classList.remove('is-flash'), 1600)
+  }
+}
+$('jump-back')?.addEventListener('click', returnFromJumpBack)
+// 键盘用户跳过去之后按 Esc 也能回来；弹窗/目录/「⋯」开着时 Esc 优先归它们。
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || !jumpBack || event.defaultPrevented) return
+  if ($('note-dialog')?.open || toc.open || ($('doc-menu') && !$('doc-menu').hidden)) return
+  event.preventDefault()
+  returnFromJumpBack()
+})
+/**
+ * 点文内 [n]：展开页尾核查资料，滚到那一条并闪一下（不弹窗、不离开正文）。
+ */
+function jumpToSource(n, marker) {
+  const details = $('sources')
+  const item = details?.querySelector(`li[data-n="${n}"]`)
+  if (!details || !item) return
+  details.open = true
+  showJumpBack(marker || null)
+  revealTarget(item)
+  item.classList.remove('is-flash')
+  void item.offsetWidth   // 让同一段高亮能重新触发
+  item.classList.add('is-flash')
+  clearTimeout(item.flashTimer)
+  item.flashTimer = setTimeout(() => item.classList.remove('is-flash'), 1600)
+}
+$('reading-document').addEventListener('click', event => {
+  const cite = event.target.closest?.('button.cite')
+  if (cite) jumpToSource(Number(cite.dataset.n), cite)
+})
+/** 按"容器顶部往下 revealOffset 处"判断当前段，标在目录里；返回下标。 */
+function syncTocCurrent() {
+  const scroll = $('reading-scroll')
+  if (!scroll || !toc.buttons.length) return 0
+  const line = scroll.getBoundingClientRect().top + revealOffset()
+  let current = 0
+  toc.entries.forEach((entry, index) => {
+    const target = document.getElementById(entry.targetId)
+    if (target && target.getBoundingClientRect().top <= line) current = index
+  })
+  toc.buttons.forEach((button, index) => {
+    if (index === current) button.setAttribute('aria-current', 'location')
+    else button.removeAttribute('aria-current')
+  })
+  return current
+}
+/** 把面板贴在入口下面（右侧对齐），高度不超过窗口剩下的地方。 */
+function placeToc() {
+  const panel = $('toc-panel'), toggle = tocToggle()
+  if (!panel || !toggle) return
+  const rect = toggle.getBoundingClientRect()
+  const top = Math.round(rect.bottom + 8)
+  panel.style.top = top + 'px'
+  panel.style.right = Math.max(12, Math.round(innerWidth - rect.right)) + 'px'
+  panel.style.maxHeight = Math.max(180, Math.min(560, innerHeight - top - 16)) + 'px'
+}
+function openToc() {
+  if (toc.open || !toc.entries.length) return
+  // 正在看原文/字幕时点目录：先切回结果视图再开，不然面板落在一个隐藏的页上。
+  if ($('workspace')?.dataset.front !== 'result') showPage('result', true)
+  closeDocMenu()
+  const current = syncTocCurrent()
+  placeToc()
+  const panel = $('toc-panel')
+  if (!panel) return
+  panel.hidden = false
+  toc.open = true
+  for (const button of [$('toc-btn'), $('toc-fab')]) if (button) button.setAttribute('aria-expanded', 'true')
+  const active = toc.buttons[current] || toc.buttons[0]
+  active?.focus({ preventScroll: true })
+}
+function closeToc(returnFocus = false) {
+  const panel = $('toc-panel')
+  if (!panel || !toc.open) return
+  panel.hidden = true
+  toc.open = false
+  for (const button of [$('toc-btn'), $('toc-fab')]) if (button) button.setAttribute('aria-expanded', 'false')
+  if (returnFocus) tocToggle()?.focus()
+}
+for (const button of [$('toc-btn'), $('toc-fab')]) {
+  if (!button) continue
+  button.addEventListener('click', event => {
+    event.stopPropagation()
+    if (toc.open) closeToc(true); else openToc()
+  })
+}
+document.addEventListener('click', event => {
+  if (toc.open && !event.target.closest?.('#toc-panel, #toc-btn, #toc-fab')) closeToc()
+})
+document.addEventListener('keydown', event => {
+  if (!toc.open) return
+  if (event.key === 'Escape') { event.preventDefault(); closeToc(true); return }
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+  const at = toc.buttons.indexOf(document.activeElement)
+  if (at < 0) return
+  event.preventDefault()
+  const count = toc.buttons.length
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1
+    : event.key === 'ArrowDown' ? (at + 1) % count : (at <= 0 ? count - 1 : at - 1)
+  toc.buttons[next]?.focus()
+})
+window.addEventListener('resize', () => closeToc())
+
+function positionSelectionNote(x, y) {
+  const button = $('selection-note')
+  button.style.left = Math.max(8, Math.min(x, innerWidth - button.offsetWidth - 8)) + 'px'
+  const above = y - button.offsetHeight - 8
+  button.style.top = Math.max(8, Math.min(above >= 8 ? above : y + 8, innerHeight - button.offsetHeight - 8)) + 'px'
+}
+
+document.addEventListener('selectionchange', () => {
+  if ($('note-dialog').open) return
+  const selected = document.getSelection()
+  const range = selected?.rangeCount ? selected.getRangeAt(0) : null
+  const start = range?.startContainer.nodeType === 3 ? range.startContainer.parentElement : range?.startContainer
+  const end = range?.endContainer.nodeType === 3 ? range.endContainer.parentElement : range?.endContainer
+  const blockEl = start?.closest?.('[data-block]')
+  if (!range || range.collapsed || !blockEl || blockEl !== end?.closest?.('[data-block]')) { selection = null; $('selection-note').hidden = true; return }
+  const block = result?.blocks.find(b => b.id === blockEl.dataset.block)
+  if (!block) return
+  const before = range.cloneRange(); before.selectNodeContents(blockEl); before.setEnd(range.startContainer, range.startOffset)
+  const localStart = before.toString().length, quote = range.toString()
+  const offset = block.start || 0
+  selection = { kind: block.kind, block: block.id, start: offset + localStart, end: offset + localStart + quote.length, quote }
+  $('selection-note').hidden = !quote.trim()
+  if (quote.trim()) {
+    const rect = range.getBoundingClientRect()
+    positionSelectionNote(rect.left, rect.top)
+  }
+})
+document.addEventListener('mouseup', event => {
+  if (event.button === 0 && selection && !$('selection-note').hidden && !event.target.closest('#selection-note')) positionSelectionNote(event.clientX, event.clientY)
+})
+// 滚动后旧位置已失效，收起浮钮，避免它停在与选中文字无关的位置。
+document.addEventListener('scroll', () => { $('selection-note').hidden = true }, true)
+window.addEventListener('resize', () => { $('selection-note').hidden = true; paintProgress() })
+$('selection-note').addEventListener('mousedown', e => e.preventDefault())
+$('selection-note').addEventListener('click', () => { if (selection) openNote(selection) })
+$('note-cancel').addEventListener('click', () => { if (!saving) $('note-dialog').close() })
+$('note-dialog').addEventListener('cancel', e => { if (saving) e.preventDefault() })
+async function saveNote(action) {
+  if (saving || !pendingNote) return
+  saving = true; $('note-error').textContent = ''
+  for (const button of $('note-dialog').querySelectorAll('button')) button.disabled = true
+  try {
+    let annotation
+    if (action === 'delete') annotation = pendingNote.annotation
+    else {
+      const response = await request({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...pendingNote, comment: $('note-comment').value, action: 'comment' }) })
+      annotation = response.annotation
+      if (pendingNote.id) annotation.id = pendingNote.id
+    }
+    await chrome.storage.local.set({ ['readingComment:' + annotation.id]: { conversation: result.conversation, annotation, ...(action === 'delete' ? { remove: true } : {}) } })
+    await refreshConversationNotes()
+    $('note-dialog').close(); document.getSelection()?.removeAllRanges(); selection = null; $('selection-note').hidden = true
+    notice(action === 'delete' ? '已移除待发送注释' : '已添加到侧栏待发送注释')
+  } catch (e) { $('note-error').textContent = e.message }
+  finally { saving = false; for (const button of $('note-dialog').querySelectorAll('button')) button.disabled = false }
+}
+$('note-form').addEventListener('submit', e => { e.preventDefault(); saveNote('save') })
+$('note-delete').addEventListener('click', () => saveNote('delete'))
+let scrollTimer
+$('reading-scroll').addEventListener('scroll', () => {
+  paintProgress()
+  syncTopbar()
+  // 目录开着时跟着滚动标"现在读到哪一段"；关着就不算，省掉每帧的布局读取。
+  if (toc.open) syncTocCurrent()
+  // 手动滚回刚才的位置就把「回到刚才的位置」收起来（护栏期内是程序自己在滚，不算）。
+  const scrollTop = $('reading-scroll').scrollTop
+  if (jumpBack && performance.now() > jumpBack.guardUntil && Math.abs(scrollTop - jumpBack.scrollTop) <= 24) hideJumpBack()
+  clearTimeout(scrollTimer); scrollTimer = setTimeout(() => { view.scrollTop = scrollTop; persistView() }, 150)
+})
+window.addEventListener('pagehide', () => { view.scrollTop = $('reading-scroll').scrollTop; persistView() })
+$('source-reader-scroll').addEventListener('scroll', () => {
+  syncTopbar()
+  view.sourceScrollTop = $('source-reader-scroll').scrollTop; persistView()
+})
+
+async function refreshConversationNotes() {
+  if (!result) return
+  const all = await chrome.storage.local.get(null)
+  const scope = result.conversation.startsWith('__coread_free_') ? result.conversation : 'book:' + result.conversation
+  const entries = new Map((all.replyCommentDraftsV1?.[scope] || []).map(a => [a.id, a]))
+  for (const [key, value] of Object.entries(all)) {
+    if (!key.startsWith('readingComment:') || value.conversation !== result.conversation) continue
+    if (value.remove) entries.delete(value.annotation.id)
+    else entries.set(value.annotation.id, value.annotation)
+  }
+  notes = [...entries.values()].filter(a => a.source?.messageId === result.id && a.source.format === 'guided-reading-text-v1').map(a => {
+    const block = result.blocks.find(b => b.id === a.source.blockId)
+    const kind = a.source.blockId.startsWith('source-') ? 'source' : 'explanation'
+    const offset = kind === 'source' ? block?.start || 0 : 0
+    return { id: a.id, annotation: a, kind, block: a.source.blockId, start: offset + a.source.startOffset, end: offset + a.source.endOffset, quote: a.text, comment: a.comment }
+  })
+  for (const block of result.blocks) paintNotes(block)
+}
+chrome.storage.onChanged?.addListener((changes, area) => { if (area === 'local' && Object.keys(changes).some(k => k === 'replyCommentDraftsV1' || k.startsWith('readingComment:'))) refreshConversationNotes().catch(() => {}) })
+// ── 引述标注的小浮层：鼠标停上去（或 Tab 聚焦）才出现，离开/滚动就收起。
+// 第一行"谁的观点"，第二行是这句话本身的核查结论（有没有原文、是否断章取义）。
+const citeTip = make('div', 'cite-tip'); citeTip.hidden = true; document.body.append(citeTip)
+function placeCiteTip(anchor) {
+  const status = anchor.dataset.check || ''
+  citeTip.replaceChildren()
+  citeTip.append(make('p', 'cite-head', (anchor.dataset.cite || '') + (status ? ` · ${status}` : '')))
+  if (anchor.dataset.finding) citeTip.append(make('p', 'cite-finding', anchor.dataset.finding))
+  citeTip.hidden = false
+  const box = anchor.getBoundingClientRect()
+  const tip = citeTip.getBoundingClientRect()
+  const left = Math.max(12, Math.min(window.innerWidth - tip.width - 12, box.left + box.width / 2 - tip.width / 2))
+  const above = box.top - tip.height - 8
+  citeTip.style.left = left + 'px'
+  citeTip.style.top = (above >= 8 ? above : box.bottom + 8) + 'px'
+}
+function hideCiteTip() { citeTip.hidden = true }
+document.addEventListener('pointerover', event => {
+  const anchor = event.target.closest?.('.source-cite')
+  if (anchor) placeCiteTip(anchor)
+})
+document.addEventListener('pointerout', event => {
+  if (event.target.closest?.('.source-cite') && !event.relatedTarget?.closest?.('.source-cite')) hideCiteTip()
+})
+document.addEventListener('focusin', event => {
+  const anchor = event.target.closest?.('.source-cite')
+  if (anchor) placeCiteTip(anchor)
+})
+document.addEventListener('focusout', event => {
+  if (event.target.closest?.('.source-cite')) hideCiteTip()
+})
+document.addEventListener('mousedown', hideCiteTip, true)
+document.addEventListener('scroll', hideCiteTip, true)
+
+try {
+  result = await request(); notes = []
+  if (!videoResultRevoked) render()
+  if (!videoResultRevoked && result.reading?.scope === '整个视频') {
+    const markViewed = () => {
+      if (document.visibilityState !== 'visible') return
+      try { localStorage.setItem('coread-video-viewed:' + result.id, '1') } catch {}
+      // 独立结果页也直接保存：侧栏关闭时，已读标记仍然能落到本机。
+      const viewedId = result.id
+      const saveViewed = async () => {
+        try {
+          const response = await fetch('http://127.0.0.1:7239/video-meta', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ viewed: [viewedId] }),
+          })
+          if (!response.ok) throw Error('video viewed save failed')
+        } catch { setTimeout(saveViewed, 5000) }
+      }
+      saveViewed()
+      document.removeEventListener('visibilitychange', markViewed)
+    }
+    document.addEventListener('visibilitychange', markViewed)
+    markViewed()
+  }
+  if (!videoResultRevoked) {
+    await refreshConversationNotes(); $('source-reader-scroll').scrollTop = view.sourceScrollTop || 0
+  }
+} catch (e) {
+  // 注意：render() 成功时会把 #load-status 一起替换掉，所以这里不能再假设它还在。
+  $('reading-document').replaceChildren(loadCard('打不开这份代读结果', e.message || '请确认 CoRead 主程序在运行，然后重试。', '重新加载', () => location.reload()))
+  $('reader-tab').disabled = true
+}

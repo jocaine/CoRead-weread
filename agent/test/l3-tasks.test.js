@@ -32,7 +32,8 @@ const LIB_SRC = fs.readFileSync(path.join(HERE, '..', 'lib', 'l3-tasks.js'), 'ut
 
 const NODE = (id, point) => ({
   id, point,
-  discussions: [{ question: `${point}这场讨论追的问题`, excerpts: [{ q: '用户原话一句', a: 'AI 原话一句' }] }],
+  discussions: [{ question: `${point}这场讨论追的问题`, excerpts: [{ q: '用户原话一句', a: 'AI 原话一句',
+    questionPreview: '用户问题缩影', answerSummary: 'AI回复小结', turnIndexVersion: 1 }] }],
 })
 
 // ── 材料 / 草稿 ─────────────────────────────────────────────────────────────
@@ -453,6 +454,10 @@ function fakeModel({ draft, reports = {}, ask = '请说清关于这一面当时�
   const calls = []
   const skip = new Set(dispatchSkip)
   const complete = async (o) => {
+    if (o.kind === '课题报告' && !o.messages.some(m => m.role === 'tool')) return {
+      role: 'assistant', content: null, tool_calls: [{ id: 'read-1', type: 'function',
+        function: { name: 'read_discussion_turns', arguments: '{"turnIds":[1]}' } }],
+    }
     const text = o.messages.map((m) => m.content).join('\n')
     calls.push({ kind: o.kind, text, system: o.system, maxTokens: o.maxTokens, thinking: o.thinking, contentOnly: o.contentOnly })
     if (o.kind === '课题草稿') return completeDraftFixture(draft)
@@ -487,6 +492,39 @@ function fakeModel({ draft, reports = {}, ask = '请说清关于这一面当时�
 }
 
 const REP = (body = '那次讨论把承载拆成三条，并指出缺一会让另外两个退化，所以断在账本这一环最常见。') => body
+
+test('普通回答按目录选读：携带命中说法和派题，未选轮次不进入模型或终稿', async () => {
+  const node = { id: 'A', point: '旧讨论', descriptions: ['相关说法'], discussions: [{ excerpts: [
+    { q: '选中的问题全文', a: '选中的回复全文', questionPreview: '第一轮缩影', answerSummary: '第一轮小结', turnIndexVersion: 1 },
+    { q: '未选的问题全文', a: '未选的回复全文', questionPreview: '第二轮缩影', answerSummary: '第二轮小结', turnIndexVersion: 1 },
+  ] }] }
+  let reads = 0
+  let finalText = ''
+  for await (const event of runTasksPipeline({ question: '本轮问题', anchored: '本轮问题', hits: ['A'],
+    retrievalMatches: [{ id: 'A', matchedText: '命中的完整说法' }], nodeOf: () => node,
+    complete: async o => {
+      if (o.kind === '课题草稿') return completeDraftFixture('回应当前问题')
+      if (o.kind === '课题派题') return 'K-1：交出当时的例子'
+      assert.equal(o.kind, '课题报告')
+      assert.match(o.messages[0].content, /命中的完整说法/)
+      assert.match(o.messages[0].content, /交出当时的例子/)
+      assert.match(o.messages[0].content, /第二轮缩影/)
+      assert.doesNotMatch(JSON.stringify(o.messages), /未选的问题全文|未选的回复全文/)
+      if (!o.messages.some(m => m.role === 'tool')) {
+        assert.doesNotMatch(o.messages[0].content, /选中的问题全文/)
+        reads++
+        return { role: 'assistant', content: null, tool_calls: [{ id: 'r1', type: 'function',
+          function: { name: 'read_discussion_turns', arguments: '{"turnIds":[1]}' } }] }
+      }
+      assert.match(o.messages.at(-1).content, /选中的回复全文/)
+      return '当时用户提问，助手给出了一个例子，尚未记录用户确认。'
+    },
+    stream: async function* (o) { finalText = JSON.stringify(o.messages); yield { accumulated: '回答' } },
+  })) {}
+  assert.equal(reads, 1)
+  assert.match(finalText, /助手给出了一个例子/)
+  assert.doesNotMatch(finalText, /未选的回复全文|选中的回复全文/)
+})
 
 function graphDeps({ parents = { A: ['P'] } } = {}) {
   const table = {}
@@ -1109,6 +1147,21 @@ test('源码：跨轮继承的接线（判栈提前 → 同栈才继承 → 累�
   // /stack-hits 取最近一轮 → 回答结束后打开图画的还是这一份，而不是累积的 cites。
   assert.match(SRC, /options\.turnUsed = ids\.slice\(\)/)
   assert.match(SRC, /applyStackTurn\(key, stackUnit, reply, stackDecision, sayOpts\.turnUsed\)/)
+  // 代读不是"接着上一轮话题的讨论"，既不判栈也不入栈（2026-12-08 用户定）：
+  // 判它要白花一次模型调用（实测每次代读 1.7–2.9s，有时还要再判一次专题化 = 3.7s），
+  // 那几秒正是用户点完代读、页面上什么都不出现的空档；入栈还会让下一句普通提问
+  // 拿一段代读请求去判同一性，栈里多出一个不属于任何讨论的条目。
+  assert.match(SRC, /const stackDecision = fixedReading \? null : await judgeStackTurn\(/, '代读不判栈')
+  assert.match(SRC, /if \(!fixedReading\) await applyStackTurn\(/, '代读不入栈')
+  // 代读成稿是**独立生成的一份阅读成品**，不是"这场讨论里 AI 说了什么"（2026-12-08 用户定）：
+  // 历史里留着（用户要就它提问），但不进流水账、不记成上一轮回复、不进画像固化。
+  // 这三处以前都把它当普通回答处理——成稿会被当对话喂给记忆固化，几千字变画像材料。
+  assert.match(SRC, /if \(key !== '_meta' && !isFreeKey\(key\) && !options\.guidedReading\) journalAppend\(\{ kind: 'msg', bookKey: key, role: 'user'/, '代读请求不进流水账')
+  assert.match(SRC, /if \(key !== '_meta' && !isFreeKey\(key\) && !options\.guidedReading\) journalAppend\(\{ kind: 'msg', bookKey: key, role: 'assistant'/, '代读成稿不进流水账')
+  assert.match(SRC, /if \(!fixedReading\) lastReplyByBook\[key\] =/, '代读成稿不记成上一轮 AI 回复')
+  assert.match(SRC, /\.\.\.\(options\.guidedReading \? \{ reading: true \} : \{\}\)/, '成稿在历史里打 reading 标记')
+  assert.match(SRC, /readingTurn = Boolean\(t\.user\.payload\?\.guidedReading\)/, '恢复历史时请求侧也打 reading 标记')
+  assert.match(SRC, /!m\.reading\)/, '自由对话归档的记忆跳过代读轮')
   assert.match(SRC, /\.\.\.\(used \? \{ used \} : \{\}\)/)
   // 判栈失败要清继承记录（说不清有没有换话题时，不带旧来路跨话题）
   assert.match(SRC, /判栈失败 → 继承记录已清/)

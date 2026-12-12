@@ -91,6 +91,8 @@ const HANDLERS = {
   readerBookInfo,
   readerContextQuery,
   readerCommand,
+  openGuidedReadingInPlace,
+  deleteGuidedReading,
   notesOpen,
   notesClose,
   testConnection,
@@ -855,6 +857,21 @@ async function readerContextQuery(msg) {
 async function readerBookInfo() {
   const tab = await activeTab()
   const url = String((tab && tab.url) || '')
+  // 代读叠页使用浏览器原有的插件侧栏；固定到这份结果所属的对话。
+  let guidedId = 0
+  try {
+    const u = new URL(url), own = new URL(chrome.runtime.getURL('guided-reading.html'))
+    if (u.protocol === own.protocol && u.host === own.host && u.pathname === own.pathname) guidedId = Number(u.searchParams.get('id'))
+  } catch {}
+  if (Number.isSafeInteger(guidedId) && guidedId > 0) {
+    try {
+      const response = await fetch(RECEIVER_URL + '/guided-reading?id=' + guidedId, { signal: AbortSignal.timeout(4000) })
+      if (!response.ok) throw Error('代读上下文暂不可读')
+      const document = await response.json()
+      return { ok: true, notReader: false, activeKind: 'guided', tabId: tab.id, url,
+        book: { bookId: document.conversation, name: document.title } }
+    } catch { return { ok: true, notReader: false, activeKind: 'guided', unknown: true, tabId: tab.id, url, book: null } }
+  }
   /**
    * ① 活动标签页**就是**我们的阅读器 → 问它开着哪本。
    *
@@ -1108,12 +1125,50 @@ function isPageSourceUrl(url) {
  */
 const RELAY_MARK = '__coreadFromBackground'
 
+async function deleteGuidedReading(msg) {
+  const id = Number(msg.messageId)
+  if (!Number.isSafeInteger(id) || id <= 0) return { ok: false, error: '代读结果编号无效。' }
+  try {
+    const response = await fetch(RECEIVER_URL + '/guided-reading?id=' + id, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'delete-result' }) })
+    const result = await response.json()
+    return response.ok ? result : { ok: false, error: result.error || '删除未完成。' }
+  } catch (e) { return { ok: false, error: e.message } }
+}
+async function openGuidedReadingInPlace(msg) {
+  const messageId = Number(msg?.messageId)
+  if (!Number.isSafeInteger(messageId) || messageId <= 0) return { ok: false, error: '代读结果编号无效。' }
+  const tab = await activeTab()
+  if (!tab?.id) return { ok: false, error: '请先回到原阅读器或文章标签页。' }
+  const payload = { action: 'coreadReadingDeckOpen', route: 'tab', messageId, bookId: String(msg.bookId || ''),
+    ...(msg.handoff ? { handoff: { content: String(msg.handoff.content || '').slice(0, 12000), resume: msg.handoff.resume || null, mapping: msg.handoff.mapping || null } } : {}) }
+  try {
+    const result = await chrome.tabs.sendMessage(tab.id, payload, { frameId: 0 })
+    if (result) return result
+  } catch {}
+  if (isReaderUrl(String(tab.url || ''))) {
+    try {
+      const result = await chrome.runtime.sendMessage({ ...payload, route: 'extension', targetTabId: tab.id })
+      if (result) return result
+    } catch {}
+    return { ok: false, error: '请刷新当前阅读器页面后重试，以加载同页代读功能。' }
+  }
+  try {
+    if (!/^https?:\/\//i.test(tab.url || '')) throw Error('当前页不是可用的原文页')
+    await chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] }, files: ['reading-deck-host.js'] })
+    const result = await chrome.tabs.sendMessage(tab.id, payload, { frameId: 0 })
+    if (result) return result
+  } catch {}
+  return { ok: false, error: '无法在当前页显示代读。请回到原阅读器或已授权的文章页后重试。' }
+}
+
 async function readerCommand(msg) {
   const payload = {
     action: 'readerCommand',
     type: msg && msg.type,
     id: msg && msg.id,
     text: msg && msg.text,
+    anchors: refAnchorsOf(msg),
     // showTranslation 用：要显示哪一版。白名单式转发，新字段必须加进来（漏了就是"点了没反应"）
     showPrecise: msg && msg.showPrecise,
     // quote = 用户在**译文里划出来的那一段**（2026-11，侧栏译文卡片的"划选共读"）。

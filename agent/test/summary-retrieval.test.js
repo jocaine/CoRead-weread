@@ -10,11 +10,12 @@ test('无补充侧面的讨论仍能创建节点，不重试、不凑 aliases', 
   await consolidateDiscussion(graph, {
     question: '顿河流通券为什么失去信用？',
     excerpts: [{ q: '是政权的问题吗？', a: '还需要进一步讨论。' }],
-  }, { callLLM: async () => {
+  }, { callLLM: async prompt => {
     calls++
+    if (prompt.includes('为收口讨论建立逐轮阅读索引')) return JSON.stringify({ turns: [{ turnId: 1, questionPreview: '流通券失信是否与政权有关', answerSummary: '助手说还需要进一步讨论' }] })
     return '{"descriptions":[]}'
   } })
-  assert.equal(calls, 1)
+  assert.equal(calls, 2, '检索描述与逐轮阅读索引各一次，不因空目录重试')
   assert.equal(graph.nodes.length, 1)
   assert.deepEqual(graph.nodes[0].aliases, [])
   assert.deepEqual(graph.nodes[0].descriptions, [])

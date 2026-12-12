@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { validOnwardHandoff } from '../extension/onward-handoff-model.js'
 /**
  * CoRead 本地接收端
  * 监听来自 Chrome 扩展的标注、正文、章节事件，写入本地文件。
@@ -6,6 +7,7 @@
  */
 
 import http from 'http'
+import { randomUUID } from 'node:crypto'
 import fs from 'fs'
 import path from 'path'
 import { execSync } from 'child_process'
@@ -26,8 +28,33 @@ import {
 import { writeFileAtomic } from '../agent/lib/atomic-write.js'
 // 聊天存储（2026-10-02 方案 B）：消息改存 SQLite（agent 与 receiver 共用同一个库，
 // WAL 下可同时读写）。旧 chat_input/chat_output.jsonl 迁移后只作备份，不再读写。
-import { openChatStore } from '../agent/lib/chat-store.js'
+import { openChatStore, visibleHistoryRows } from '../agent/lib/chat-store.js'
 import { normalizeReplyAnnotations } from '../agent/lib/reply-annotations.js'
+import { getReadingDocument, changeReadingNote, listReadingSummaries, manageReading, readingConversationAnnotation } from '../agent/lib/guided-reading-document.js'
+import { normalizeReadingAnchors } from '../extension/guided-reading-model.js'
+import { syncVideoMeta, syncVideoViewed } from '../agent/lib/video-meta.js'
+
+function readingSummary(message) {
+  const r = message.payload?.guidedReading
+  if (r?.scope === 'onward' && r.finished) return { guidedReading: { scope: r.scope, resume: r.resume, handoff: r.handoff } }
+  return r?.sourceText ? { guidedReading: { title: r.title, scope: r.scope, chars: r.chars } } : {}
+}
+
+function readingElapsedSeconds(message) {
+  if (message.payload?.guidedReading?.scope !== '整个视频' || !message.replyTo) return undefined
+  const question = chatStore().getMessage(message.replyTo)
+  if (!question || !Number.isFinite(question.ts) || message.timestamp < question.ts) return undefined
+  return Math.round((message.timestamp - question.ts) / 1000)
+}
+
+function isSilentReading(message) {
+  let request = message.payload?.guidedReading
+  if (!request && message.replyTo) {
+    const row = chatStore().getMessage(message.replyTo)
+    try { request = row?.payload && JSON.parse(row.payload).guidedReading } catch {}
+  }
+  return !!request
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // 数据路径：全部来自 agent/lib/paths.js（唯一真源，agent 与 receiver 共用）。
@@ -60,6 +87,34 @@ ensureDirs()
 
 // ── SSE ──────────────────────────────────────────────────────────────────────
 const sseClients = new Set()
+const onwardPageRequests = new Map()
+const onwardProgress = new Map()
+let lastChatTimestamp = 0
+const desktopVideoCompletions = []
+// 固定范围代读的逐段进度（2026-12-09）：agent 写 agent_state 行（step=reading），这里留着
+// 最近一份，给 /video-conversations 的「正在代读」行显示"5/19 · 段标题"用（侧栏 4 秒轮询）。
+const readingProgress = new Map()
+/**
+ * 删掉的视频记录 → 删除时间（短期墓碑，2026-12-09）。
+ *
+ * 为什么需要：用户删一条**还在代读**的项时，侧栏会先发停止信号再删库；但停止信号
+ * 要等 agent 走到下一个检查点才生效，若它已经过了最后一个检查点，结果仍会晚一步写回。
+ * 那条结果没有提问行可挂，列表（按 role='user' 聚合）也永远查不到它——不拦就是一条
+ * 谁都打不开的孤儿数据；侧栏若恰好开着，还会自动弹出一个"已删项"的结果页。
+ * 所以删除时记一笔，轮询里看到这个 conv 的新消息就直接删掉、不广播。
+ * 同一支视频重新发起代读时由 /chat 把墓碑清掉，不会误删新结果。只放内存：重启后消失
+ * 也无妨（迟到结果只在几分钟内出现，而且那时已经没有侧栏在等它）。
+ */
+const deletedVideoKeys = new Map()
+const DELETED_VIDEO_TTL = 60 * 60 * 1000
+function markDeletedVideo(key) {
+  const k = String(key || '')
+  if (!k) return
+  deletedVideoKeys.set(k, Date.now())
+  const now = Date.now()
+  for (const [old, at] of deletedVideoKeys) if (now - at > DELETED_VIDEO_TTL) deletedVideoKeys.delete(old)
+  while (deletedVideoKeys.size > 200) deletedVideoKeys.delete(deletedVideoKeys.keys().next().value)
+}
 
 // 事件缓冲区：带递增 _seq，用于断点续传
 let _eventSeq = 0
@@ -165,14 +220,29 @@ setInterval(() => {
         // 新提问本来由侧栏自己先渲染（发出去就地画气泡），不需要回推；
         // 而"排队中"与"已停止"的行推回去只会让屏幕上多出一个重复气泡。
         if (m.status !== 'ok' && m.status !== 'failed') continue
+        // 删除时还在代读的迟到结果（见 markDeletedVideo）：直接删掉，不弹结果页、不留孤儿。
+        // 墓碑由 /chat 在同名对话重新发起代读时清掉，所以这里删到的只会是被取消的那一轮。
+        if (deletedVideoKeys.has(m.conv)) {
+          try { chatStore().deleteMessages([m.id]) } catch {}
+          readingProgress.delete(m.conv)   // 这一轮已经作废，逐段进度没必要留着
+          console.log(`[video-conversation] 丢弃删除后迟到的结果 ${m.conv}（消息 #${m.id}）`)
+          continue
+        }
+        const elapsedSeconds = readingElapsedSeconds(m)
+        if (m.role === 'assistant' && m.status === 'ok' && m.payload?.guidedReading?.scope === '整个视频') {
+          desktopVideoCompletions.push({ resultId: m.id, title: String(m.payload.guidedReading.title || '视频代读').slice(0, 120), elapsedSeconds })
+          if (desktopVideoCompletions.length > 100) desktopVideoCompletions.shift()
+        }
         pushSSE('message', {
           id: m.id, role: m.role, content: m.content, timestamp: m.timestamp, bookKey: m.conv,
           replyAnnotations: m.payload?.replyAnnotations || [],
+          readingTask: isSilentReading(m), replyTo: m.replyTo,
           replyRef: replyReference(m),
           ...(m.status === 'failed' ? { failed: true, retryReplyId: m.replyTo ? m.id : undefined } : {}),
           // 终稿正文里的 [编号] 要能点开看原话（2026-10-27）：条目跟着消息一起走，
           // 不另开一条通道——否则重连补发、历史回放两处都得再对齐一次。
           ...(m.payload && Array.isArray(m.payload.sources) ? { sources: m.payload.sources } : {}),
+          ...readingSummary(m),
         })
       }
     }
@@ -204,7 +274,23 @@ setInterval(() => {
       const freshState = sl.slice(agentStateLastLine)
       agentStateLastLine = sl.length
       for (const line of freshState) {
-        try { pushSSE('agent-state', JSON.parse(line)) } catch {}
+        try {
+          const entry = JSON.parse(line)
+          // 固定范围代读的逐段进度（2026-12-09）：agent 写 step=reading，这里留最近一份，
+          // 给 /video-conversations 的「正在代读」行显示"5/19 · 段标题"用（侧栏 4 秒轮询）。
+          // 进度随提问时间归属；普通追问的 answer 事件不应清掉视频代读进度。
+          if (entry && entry.bookKey) {
+            if (entry.step === 'reading') {
+              if (!readingProgress.has(entry.bookKey) && readingProgress.size >= 64) readingProgress.delete(readingProgress.keys().next().value)
+              readingProgress.set(entry.bookKey, {
+                done: Number(entry.done) || 0, total: Number(entry.total) || 0,
+                title: String(entry.title || '').slice(0, 60), at: Number(entry.timestamp) || Date.now(),
+                turnTs: Number(entry.turnTs) || 0,
+              })
+            }
+          }
+          pushSSE('agent-state', entry)
+        } catch {}
       }
     }
   } catch {}
@@ -802,13 +888,125 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204); res.end(); return
   }
 
+  if (req.url === '/tray/video-completions' && req.method === 'POST') {
+    if (origin || req.headers.host !== '127.0.0.1:7239' || req.headers['x-coread-client'] !== 'tray') {
+      res.writeHead(403); res.end('{}'); return
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+    res.end(JSON.stringify({ videos: desktopVideoCompletions.splice(0).filter(video => chatStore().hasMessage(video.resultId)) }))
+    return
+  }
+
+  // agent 按需向打开的 PDF 阅读器取原文。书籍切换、关闭或断线都不能当作读到书末。
+  if (req.url.split('?')[0] === '/onward-progress') {
+    if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8')
+    res.setHeader('Cache-Control', 'no-store')
+    try {
+      if (req.method === 'GET') {
+        const params = new URL(req.url, 'http://localhost').searchParams
+        const tasks = [...onwardProgress.values()]
+          .filter(task => task.bookId === params.get('bookId') && Date.now() - task.updatedAt < 300000)
+          .sort((a, b) => b.startedAt - a.startedAt)
+        res.end(JSON.stringify(params.has('all') ? tasks : tasks[0] || null))
+        return
+      }
+      if (req.method !== 'POST') { res.writeHead(405); res.end('{}'); return }
+      const data = await readBody(req)
+      if (!/^rd_[a-f0-9]+$/i.test(data.bookId || '') || typeof data.runId !== 'string' ||
+          !['reading', 'reviewing', 'summarizing', 'done', 'stopped', 'error'].includes(data.phase)) throw Error('无效的代读进度')
+      const previous = onwardProgress.get(data.runId)
+      if (!Number.isFinite(data.startedAt) || previous?.startedAt > data.startedAt) { res.end('{}'); return }
+      const value = { bookId: data.bookId, runId: data.runId, startedAt: data.startedAt, phase: data.phase, turnTs: Number(data.turnTs) || 0,
+        current: normalizeReadingAnchors(data.current), passed: normalizeReadingAnchors(data.passed),
+        resume: normalizeReadingAnchors(data.resume), summary: typeof data.summary === 'string' ? data.summary.slice(0, 12000) : '', handoff: validOnwardHandoff(data.handoff, String(data.summary || '').slice(0, 12000)), updatedAt: Date.now() }
+      // 有上限的瞬时状态，进度不写进聊天记录。
+      if (!previous && onwardProgress.size >= 64) onwardProgress.delete(onwardProgress.keys().next().value)
+      onwardProgress.set(value.runId, value)
+      pushSSE('onward-progress', value)
+      res.end('{}')
+    } catch (e) { res.writeHead(400); res.end(JSON.stringify({ error: e.message })) }
+    return
+  }
+
+  if (req.url.split('?')[0] === '/reader-onward' && req.method === 'POST') {
+    if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8')
+    try {
+      const data = await readBody(req)
+      if (data.action === 'reply') {
+        const pending = onwardPageRequests.get(data.id)
+        if (pending && pending.bookId === data.bookId) pending.finish(data)
+        res.end('{}')
+        return
+      }
+      if (!/^rd_[a-f0-9]+$/i.test(data.bookId || '') ||
+          !Number.isSafeInteger(data.page) || data.page < 1 ||
+          !Number.isSafeInteger(data.offset) || data.offset < 0) throw Error('无效的 PDF 阅读位置。')
+      const id = randomUUID()
+      const finish = result => {
+        clearTimeout(timer)
+        onwardPageRequests.delete(id)
+        if (!res.destroyed) res.end(JSON.stringify(result))
+      }
+      const timer = setTimeout(() => finish({ error: 'PDF 阅读器未响应，请保持这本书打开后重试。' }), 20000)
+      onwardPageRequests.set(id, { bookId: data.bookId, finish })
+      res.on('close', () => { clearTimeout(timer); onwardPageRequests.delete(id) })
+      pushSSE('reader-onward', { id, bookId: data.bookId, page: data.page, offset: data.offset })
+    } catch (e) { res.writeHead(400); res.end(JSON.stringify({ error: e.message })) }
+    return
+  }
+
+  // 专页只读固定版本；备注独立保存，不进入 /chat 或模型调用。
+  if (req.url.split('?')[0] === '/guided-reading') {
+    if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8')
+    res.setHeader('Cache-Control', 'no-store')
+    try {
+      const url = new URL(req.url, 'http://localhost')
+      const id = Number(url.searchParams.get('id'))
+      if (req.method === 'GET') { res.end(JSON.stringify(getReadingDocument(chatStore(), id))); return }
+      if (req.method === 'POST') {
+        const request = await readBody(req)
+        const manages = ['delete-result', 'regenerate'].includes(request.action)
+        const document = manages ? null : getReadingDocument(chatStore(), id)
+        const result = manages ? manageReading(chatStore(), id, request.action)
+          : request.action === 'comment' ? readingConversationAnnotation(document, request) : changeReadingNote(chatStore(), document, request)
+        if (manages) {
+          if (request.action === 'delete-result') onwardProgress.delete(result.runId)
+          pushSSE('message', { type: 'readings-changed', bookKey: result.bookId,
+            ...(request.action === 'delete-result' ? { deletedId: id, runId: result.runId } : {}),
+            ...(result.deletedIds?.length ? { deletedIds: result.deletedIds } : {}) })
+        }
+        res.end(JSON.stringify(result)); return
+      }
+      res.writeHead(405); res.end('{}')
+    } catch (e) { res.writeHead(400); res.end(JSON.stringify({ error: e.message })) }
+    return
+  }
+
+  // 这本书已完成的代读（PDF 阅读器用）：重开阅读器后把覆盖范围标回来、把结果入口放在原书页里。
+  // 只回扩展页：结果虽不含正文全文，但带着阅读范围与标题，不该让任意网页读到。
+  if (req.method === 'GET' && req.url.split('?')[0] === '/guided-readings') {
+    if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8')
+    res.setHeader('Cache-Control', 'no-store')
+    try {
+      const url = new URL(req.url, 'http://localhost')
+      const bookId = String(url.searchParams.get('bookId') || '')
+      const readings = listReadingSummaries(chatStore(), bookId)
+      res.end(JSON.stringify({ readings }))
+    } catch (e) { res.writeHead(400); res.end(JSON.stringify({ error: e.message })) }
+    return
+  }
+
   // 存活探测（2026-10）：插件侧栏每 5 秒轮询一次，用来驱动右上角那个连接指示灯，
   // 并决定「能不能发送」。刻意做成极轻：不读盘、不查库、不碰任何数据、无副作用。
   // 不做来源限制：它不返回任何数据（任意网页本来就能用 OPTIONS 预检探到这个端口开着），
   // 而插件侧栏必须在任何情况下都能拿到明确答案。
   if (req.method === 'GET' && req.url.split('?')[0] === '/ping') {
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ ok: true, t: Date.now(), replyAnnotationsVersion: 1 }))
+    res.end(JSON.stringify({ ok: true, t: Date.now(), replyAnnotationsVersion: 1, guidedReadingVersion: 1, onwardReadingVersion: 1 }))
     return
   }
 
@@ -902,6 +1100,10 @@ const server = http.createServer(async (req, res) => {
       console.error(`[history] 读聊天库失败，本次不返回任何对话：${e.message}`)
       console.error(`[history] 库=${CHAT_DB}` + (fs.existsSync(CHAT_DB + '-shm') ? '（-shm 存在：可能是 -shm/-wal 状态异常，先退出主程序再重启）' : ''))
     }
+    // 失败回复按"重试替换"的口径回放（2026-12，规则见 chat-store 的 visibleHistoryRows）：
+    // 一条提问重试成功之后就只回放回答，修补前库里残留的旧 ⚠️ 不再显示；重试又失败的
+    // 历史数据里只留最新那条，不会每点一次多一条。
+    chatRows = visibleHistoryRows(chatRows)
     for (const m of chatRows) {
       // 「在途提问」也要回放（2026-11 修）。原先这里是不管角色一律 `status==='pending'` 跳过，
       // 后果实测成一条 bug：面板在 AI 回答期间被关掉再打开时，库里只有这条 pending 提问、
@@ -914,7 +1116,7 @@ const server = http.createServer(async (req, res) => {
       if (m.status === 'pending' && m.role !== 'user') continue
       if (m.role === 'user') {
         // 带书上下文的消息保留 bookId，供侧栏按书隔离引用与对话（AI-001）
-        const item = { id: m.id, role: 'user', content: m.content, _ts: m.timestamp, bookKey: m.conv, replyAnnotations: m.payload?.replyAnnotations || [] }
+        const item = { id: m.id, role: 'user', content: m.content, _ts: m.timestamp, bookKey: m.conv, replyAnnotations: m.payload?.replyAnnotations || [], readingTask: isSilentReading(m) }
         if (m.status === 'pending') item.pending = true
         if (m.bookId) {
           item.bookId = m.bookId
@@ -936,10 +1138,12 @@ const server = http.createServer(async (req, res) => {
         // 因此堆到了《大国大城》视图的末尾。带上它，侧栏就能精确归属。
         chatItems.push({
           id: m.id, role: m.role, content: m.content, _ts: m.timestamp || 0, bookKey: m.conv,
+          readingTask: isSilentReading(m),
           replyRef: replyReference(m),
           ...(m.status === 'failed' ? { failed: true, retryReplyId: m.replyTo ? m.id : undefined } : {}),
           // 历史回放也要带条目：否则刷新一次面板，正文里的 [编号] 就退化成纯文字（2026-10-27）
           ...(m.payload && Array.isArray(m.payload.sources) ? { sources: m.payload.sources } : {}),
+          ...readingSummary(m),
         })
       }
     }
@@ -1049,10 +1253,80 @@ const server = http.createServer(async (req, res) => {
       // 与侧栏防御一致：只认形如真实书 ID 的 base（排除测试/垃圾 bookId），
       // 保证选出的书能通过侧栏的上下文校验；双下划线前缀的哨兵上下文
       //（如自由模式 __coread_free_mode__）不是真实书籍，一并排除
-      .filter(b => /^[A-Za-z0-9_]{12,}$/.test(b.base) && !b.base.startsWith('__'))
+      // 视频代读的对话（video_ 开头）也不是书：它有自己的入口（侧栏「视频」页签的列表，
+      // 见 /video-conversations），混进书籍列表会让用户以为刚读的视频是一本书（2026-12 实报）。
+      .filter(b => /^[A-Za-z0-9_]{12,}$/.test(b.base) && !b.base.startsWith('__') && !/^video_/.test(b.base))
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ books: list }))
+    return
+  }
+
+  // 视频代读列表（GET /video-conversations）——2026-12
+  // 视频代读的对话按 video_<bvid>[_pN] 存（见 extension/sidebar.js 的 videoConversationKey），
+  // 它们不是书，不能进 /books；但用户总得能翻到"读过的视频"。这里只回列表需要的最小字段：
+  //   { videos: [{ key, title, count, updatedAt, latestId, chars, url }] }
+  // latestId = 该视频最近一次**成功**代读的结果消息 id：点列表就是打开那一份。
+  if (req.method === 'GET' && req.url.split('?')[0] === '/video-conversations') {
+    if (!originAllowed(origin, req)) { res.writeHead(403); res.end('{}'); return }
+    let videos = []
+    try {
+      const store = chatStore()
+      const rows = store.db.prepare(
+        "SELECT conv, book_title, MAX(ts) AS lastAt, COUNT(*) AS n FROM messages WHERE role = 'user' AND conv GLOB 'video_*' GROUP BY conv ORDER BY lastAt DESC",
+      ).all()
+      const latest = store.db.prepare(
+        "SELECT id, ts, payload FROM messages WHERE conv = ? AND role = 'assistant' AND status = 'ok' AND payload LIKE '%\"guidedReading\"%' ORDER BY id DESC LIMIT 1",
+      )
+      // 最近一次失败（2026-12 用户实报"这一项点不开"）。一场视频代读可能从头到尾一次都没成功
+      //（代读在分段那一步被拒，见 agent/lib/guided-reading.js 的 deliveryError），这时列表行
+      // 必须自己说出"失败了"——否则它和成功的行长得一模一样，点下去又没有结果可开，
+      // 用户的判断只能是"界面坏了"。
+      const lastFail = store.db.prepare(
+        "SELECT ts, error, content FROM messages WHERE conv = ? AND role = 'assistant' AND status = 'failed' ORDER BY id DESC LIMIT 1",
+      )
+      // 还在跑：这场对话里有 status=pending 的消息（agent 处理完才会置 ok/failed）。
+      // 侧栏靠它显示「正在代读…」，并在面板重开、切标签页之后仍然看得到进度——
+      // 这是服务端事实，不依赖侧栏内存（2026-12 用户实报"过一会儿就不知道有没有在工作"）。
+      const pendingStmt = store.db.prepare(
+        "SELECT COUNT(*) AS n, MIN(ts) AS since FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND json_extract(payload, '$.guidedReading.scope') = 'video'",
+      )
+      for (const r of rows) {
+        const pend = pendingStmt.get(r.conv) || {}
+        const hit = Number(pend.n) > 0 ? null : latest.get(r.conv) || null
+        let meta = {}
+        try { meta = hit ? (JSON.parse(hit.payload || '{}').guidedReading || {}) : {} } catch {}
+        const progress = readingProgress.get(r.conv)
+        // 三种状态互斥，列表只能处在其中一种：
+        //   · 有 hit   → 点开的是最近一次成功的结果（正在跑的话侧栏会另说"打开的是上一次的"）
+        //   · 在跑     → 运行态（pending），等它跑完
+        //   · 都没有   → 这次列表项的"失败"：一次成功的结果都没有。只有这种才带 failed，
+        //               免得"以前成功过、这次失败"也被标成失败（那样点开明明是有内容的）。
+        const fail = !hit && !(Number(pend.n) > 0) ? (lastFail.get(r.conv) || null) : null
+        videos.push({
+          key: r.conv,
+          title: String(r.book_title || meta.title || '视频代读'),
+          count: Number(r.n) || 0,
+          updatedAt: Number((hit && hit.ts) || r.lastAt) || 0,
+          latestId: (hit && Number(hit.id)) || 0,
+          chars: Number(meta.chars) || 0,
+          url: String(meta.url || ''),
+          pending: Number(pend.n) > 0,
+          pendingSince: Number(pend.since) || 0,
+          // 逐段进度（可能为空：还在分段、或旧主程序没有这个通道）。只在 pending 时有用。
+          progress: Number(pend.n) > 0 && progress && (!progress.turnTs || progress.turnTs === Number(pend.since)) ? progress : null,
+          // 失败态（只在"没有结果可开"时给）：文案来自那条 failed 消息的 error，去掉开头的 ⚠️
+          //（侧栏 toast 自己会加语气，符号留给气泡用）。
+          ...(fail ? {
+            failed: true,
+            lastError: String(fail.error || fail.content || '').replace(/^⚠️\s*/, '').slice(0, 200),
+            failedAt: Number(fail.ts) || 0,
+          } : {}),
+        })
+      }
+    } catch (e) { videos = [] }
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ videos }))
     return
   }
 
@@ -1679,6 +1953,33 @@ const server = http.createServer(async (req, res) => {
       // 来自侧栏或共读弹窗的用户消息
       const { content: rawContent, bookId, bookTitle, chapter, chapterUid, selectedText, refs } = data
       const content = String(rawContent || '')
+      const readingAnchors = ['selection', 'onward'].includes(data.guidedReading?.scope) ? normalizeReadingAnchors(data.guidedReading?.anchors) : []
+      // 读者这次的目的（可选）：决定带过/亲读的取舍，不进正文；最多 500 字，首尾空白丢掉。
+      const readingIntent = typeof data.guidedReading?.intent === 'string' ? data.guidedReading.intent.trim().slice(0, 500) : ''
+      const guidedReading = data.guidedReading?.version === 1 && typeof data.guidedReading.input === 'string'
+        ? { version: 1, input: data.guidedReading.input,
+          ...(data.guidedReading.scope === 'onward' && Number.isSafeInteger(data.guidedReading.chapterUidInt)
+            ? { chapterUidInt: data.guidedReading.chapterUidInt } : {}),
+          ...(['selection', 'chapter', 'article', 'onward', 'video'].includes(data.guidedReading.scope) ? { scope: data.guidedReading.scope } : {}),
+          ...(typeof data.guidedReading.sourceUrl === 'string' && /^https?:\/\//i.test(data.guidedReading.sourceUrl) ? { sourceUrl: data.guidedReading.sourceUrl } : {}),
+          /**
+           * 视频代读的正文与标题：**必须原样落库**。
+           *
+           * 视频字幕只能在浏览器里取（页面上下文才带 B 站登录 cookie），agent 读的是
+           * 库里这条 payload；这里少写一个字段，agent 那边就是"没有可读正文"。
+           * 2026-12 实测踩过：白名单只放 version/input/scope/sourceUrl，scope 也不认
+           * video，于是整次代读当场失败，报的却是"请选择正文"（见 guided-reading.js 的
+           * resolveReadingSource）。正文按 20 万字兜底，真正的上限由 agent 的
+           * MAX_READING_CHARS（8 万）把关，那里报错更清楚，不要在这里静默截断。
+           */
+          ...(data.guidedReading.scope === 'video'
+            ? { text: String(data.guidedReading.text || '').slice(0, 200000),
+              title: String(data.guidedReading.title || '').slice(0, 300) }
+            : {}),
+          ...(readingIntent ? { intent: readingIntent } : {}),
+          // PDF 阅读器送来的覆盖范围（页号 + 页内偏移）：随提问落库，成稿时再由 agent 写进结果。
+          ...(readingAnchors.length ? { anchors: readingAnchors } : {}),
+        } : null
       let replyAnnotations
       try {
         replyAnnotations = normalizeReplyAnnotations(data.replyAnnotations, { store: chatStore(), conv: bookId ? baseBookId(bookId) : '_common', normalizeConv: baseBookId })
@@ -1686,7 +1987,8 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: e.message })); return
       }
       if (!String(content || '').trim() && !replyAnnotations.length) { res.writeHead(400); res.end(); return }
-      const entry = { role: 'user', content: String(content || ''), timestamp: Date.now() }
+      lastChatTimestamp = Math.max(Date.now(), lastChatTimestamp + 1)
+      const entry = { role: 'user', content: String(content || ''), timestamp: lastChatTimestamp }
       if (bookId) {
         entry.bookId = bookId
         entry.bookTitle = bookTitle || ''
@@ -1699,22 +2001,32 @@ const server = http.createServer(async (req, res) => {
       if (Array.isArray(refs)) entry.refs = refs
       // 入库为"待处理"（status=pending）：agent 轮询到就回答，答完置 ok、失败置 failed（可重试）。
       // 旧实现是往 chat_input.jsonl 追加一行 + 由 agent 维护游标与指纹台账去重（三套机制）。
-      const msgId = (() => {
+      const queued = (() => {
         try {
-          return chatStore().insertMessage({
+          const message = {
             conv: bookId ? baseBookId(bookId) : '_common',
             role: 'user', content: entry.content, ts: entry.timestamp, status: 'pending',
-            payload: replyAnnotations.length ? { replyAnnotations } : undefined,
+            payload: replyAnnotations.length || guidedReading ? {
+              ...(replyAnnotations.length ? { replyAnnotations } : {}),
+              ...(guidedReading ? { guidedReading } : {}),
+            } : undefined,
             bookId, bookTitle: bookTitle || '', chapter: chapter || '', chapterUid: chapterUid || '',
             selectedText: selectedText || '', refs: Array.isArray(refs) ? refs : undefined,
-          })
-        } catch (e) { console.log('[chat] 写库失败: ' + e.message); return 0 }
+          }
+          return guidedReading?.scope === 'video'
+            ? chatStore().queueVideoReading(message)
+            : { id: chatStore().insertMessage(message), ts: entry.timestamp, deletedIds: [] }
+        } catch (e) { console.log('[chat] 写库失败: ' + e.message); return null }
       })()
-      if (!msgId) {
+      if (!queued?.id) {
         res.writeHead(503, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: 'CoRead 暂时无法保存消息，请稍后重试。' }))
         return
       }
+      // 同一支视频重新发起代读：删掉它的墓碑，否则刚排队的新结果会被当成
+      // "删除后迟到的旧结果"直接删掉（见 markDeletedVideo）。
+      if (bookId && /^video_/.test(baseBookId(bookId))) deletedVideoKeys.delete(baseBookId(bookId))
+      if (queued.deletedIds.length) pushSSE('readings-changed', { bookKey: baseBookId(bookId), deletedIds: queued.deletedIds })
 
       // 自由对话活动登记（2026-11 多对话）：刷新该对话的最近活跃时间，并在它还没有
       // 标题时用首条用户消息兜底起名（不覆盖用户手动改过的标题，见 touchConversation）
@@ -1744,7 +2056,7 @@ const server = http.createServer(async (req, res) => {
       // 返回落库 timestamp：侧栏据此把本地渲染的提问注册为"历史已渲染"（_histKeys），
       // 使面板打开期间的增量历史重拉（回复恢复轮询）不会把用户刚发的提问重复渲染一遍
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ ok: true, id: msgId, timestamp: entry.timestamp }))
+      res.end(JSON.stringify({ ok: true, id: queued.id, timestamp: queued.ts }))
       return
 
     } else if (url === '/session-stop') {
@@ -1766,13 +2078,14 @@ const server = http.createServer(async (req, res) => {
         || /^mia_[0-9a-z]+$/i.test(conv)          // marxists.org 网页阅读源
         || /^[0-9a-f]{16,}$/i.test(conv)          // 微信读书：纯十六进制书 ID
         || /^rd_[0-9a-f]+$/i.test(conv)           // CoRead 自己的阅读器（PDF）
+        || /^video_[A-Za-z0-9_]+$/.test(conv)     // 视频代读（video_<bvid>[_pN]）
         || isFreeKey(conv)                        // 自由对话（哨兵 + 多对话）
       if (!conv || !okShape) {
         res.writeHead(400); res.end(JSON.stringify({ error: 'bad conv' })); return
       }
       try {
-        fs.mkdirSync(path.dirname(sessionStopFile(conv)), { recursive: true })
-        fs.writeFileSync(sessionStopFile(conv), JSON.stringify({ conv, targetTs, ts: Date.now() }))
+        fs.mkdirSync(path.dirname(sessionStopFile(conv, targetTs)), { recursive: true })
+        fs.writeFileSync(sessionStopFile(conv, targetTs), JSON.stringify({ conv, targetTs, ts: Date.now() }))
       } catch (e) {
         console.log('[session-stop] 写信号失败: ' + e.message)
         res.writeHead(500); res.end(JSON.stringify({ error: e.message })); return
@@ -1782,6 +2095,40 @@ const server = http.createServer(async (req, res) => {
       pushSSE('message-stopped', { bookKey: conv, timestamp: targetTs })
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ ok: true }))
+      return
+
+    } else if (url === '/video-meta') {
+      if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+      try {
+        const entries = syncVideoMeta(chatStore().db, data?.entries, { onlyMissing: data?.onlyMissing === true })
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        const viewed = syncVideoViewed(chatStore().db, data?.viewed)
+        res.end(JSON.stringify({ entries, viewed }))
+      } catch (error) {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: error.message }))
+      }
+      return
+
+    } else if (url === '/video-conversations') {
+      // 视频对话删除（POST /video-conversations）——2026-12 用户定调：
+      // 删一项 = **连带这场对话里的代读结果一起删**。代读结果就是这场对话里的
+      // assistant 消息（payload 带 guidedReading），所以删整个 conv 就够，不用再逐个删。
+      // 这里只认 video_ 开头的 key：这个接口不该成为"删任意书对话"的后门。
+      const action = String((data && data.action) || '')
+      if (action !== 'delete') { res.writeHead(400); res.end(JSON.stringify({ error: 'unknown action' })); return }
+      const key = String((data && data.key) || '')
+      if (!/^video_[A-Za-z0-9_]+$/.test(key)) { res.writeHead(400); res.end(JSON.stringify({ error: 'bad key' })); return }
+      const removed = (() => { try { return chatStore().deleteConversation(key) } catch { return { messages: 0, events: 0 } } })()
+      // conversations 表里那行（如果建过）一并清掉：列表读的是消息，但墓碑留着会让
+      // 以后"按对话查历史"翻出空壳。
+      try { chatStore().db.prepare('DELETE FROM conversations WHERE key = ?').run(key) } catch {}
+      // 删除时这一轮可能还在跑：记墓碑挡住迟到的结果，并把逐段进度清掉（见 markDeletedVideo）
+      markDeletedVideo(key)
+      readingProgress.delete(key)
+      console.log(`[video-conversation] delete ${key}（消息 ×${removed.messages} 事件 ×${removed.events}）`)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, removed: { messages: removed.messages, events: removed.events } }))
       return
 
     } else if (url === '/free-conversations') {

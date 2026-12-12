@@ -110,6 +110,7 @@ export function createEmbeddingTraining({
   function record(input) {
     try {
       if (!records) throw Error('反馈文件损坏，未追加记录')
+      if (input.sourceKey && records.some(r => r.sourceKey === input.sourceKey)) return true
       if (!validFeedback(input)) {
         throw Error('训练反馈必须有原始问题、候选描述和布尔相关标签')
       }
@@ -183,6 +184,14 @@ export function createEmbeddingTraining({
       throw error
     }).finally(() => { running = null; schedule() })
     return running
+  }
+  // 离线补录先交到收件文件，由主进程独占追加，避免与用户使用时的记录争抢序号。
+  const backfillFile = path.join(dir, 'reading-backfill.jsonl')
+  if (records && fs.existsSync(backfillFile)) {
+    for (const line of fs.readFileSync(backfillFile, 'utf8').split('\n').filter(Boolean)) {
+      try { if (!record(JSON.parse(line))) break }
+      catch (error) { diagnostic({ stage: 'reading-backfill', error: error.message }); break }
+    }
   }
   schedule() // 重启后接着处理未训练的反馈。
   return { record, diagnostic, trainNow, notifyIdle: schedule, get pendingQuestions() { return pending().length },

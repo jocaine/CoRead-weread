@@ -165,6 +165,24 @@ export const L3_TRACE_DIR = path.join(RUNTIME_DIR, 'l3-trace')
 export const L3_DUMP_FILE = path.join(CONFIG_DIR, 'l3-dump')
 export const L3_DUMP_JSON = path.join(CONFIG_DIR, 'l3-dump.json')
 
+// 视频字幕润色的改动台账（2026-12-09 用户定）：模型每次润色（补标点之外）的替换/删字/被拒
+// 都记一行 JSONL，放在 runtime（可随时删）。用途：事后核对"删字白名单、改动间距"这些规则
+// 是不是卡太死/放太松；不是给运行时读的。
+export const POLISH_AUDIT_FILE = path.join(RUNTIME_DIR, 'polish-audit.jsonl')
+
+/**
+ * 代读过程的现场日志（2026-12-11 用户定）。
+ *
+ * 为什么要有：代读失败时，用户看到的只有一句"本次代读未能完成内容核对"——**为什么没通过
+ * 一句都没有**。2026-12 一支视频两次分段都"接不上"，查了三个小时才从 agent 的标准输出里
+ * 找到那两行原因，而那份日志当时显示 0 字节（Node 写标准输出是先攒在缓冲区、不立刻落盘的），
+ * 差点就当成"没有日志可查"。所以这份日志**同步写盘**（appendFileSync），不走标准输出。
+ *
+ * 放 logs\（可随时清空）而不是 data\：它是诊断现场，不是用户数据；但**别在打包/升级时删**，
+ * 出事那一刻的现场只在这里。
+ */
+export const READING_LOG = path.join(LOGS_DIR, 'reading.jsonl')
+
 // profile\：对用户的长期理解
 export const GRAPH_FILE = path.join(PROFILE_DIR, 'knowledge-graph.json')
 /** 用户自己的训练反馈、检查点、当前模型；随 data 一起备份。 */
@@ -230,6 +248,7 @@ export const STREAM_FILE = path.join(RUNTIME_DIR, 'stream.jsonl')
 // 读法：node agent/scripts/usage-report.mjs（`agent/package.json` 里没挂，直接跑脚本）。
 export const USAGE_FILE = path.join(RUNTIME_DIR, 'usage.jsonl')
 export const GRAPH_VECTOR_CACHE_FILE = path.join(RUNTIME_DIR, 'graph-vectors.json')
+export const TURN_INDEX_CACHE_FILE = path.join(RUNTIME_DIR, 'discussion-turn-index.json')
 
 // ── 浏览器插件的扩展 ID（2026-10：托盘「打开 CoRead 阅读器」用）───────────────
 // 它是干什么的：CoRead 自带的阅读器是**扩展自己的页面**，地址形如
@@ -286,8 +305,9 @@ export function extensionReaderUrl(id) {
 // 在 A 对话点停止会在 agent 处理 B 对话时被误判。hash 同时挡住路径穿越——
 // key 来自请求体，不能直接拼进文件名。
 const SESSION_STOP_RE = /^session-stop-[0-9a-f]{16}\.json$/
-export function sessionStopFile(conv) {
-  const h = createHash('sha256').update(String(conv || '')).digest('hex').slice(0, 16)
+export function sessionStopFile(conv, turnTs) {
+  const target = turnTs > 0 ? JSON.stringify([conv, turnTs]) : String(conv || '')
+  const h = createHash('sha256').update(target).digest('hex').slice(0, 16)
   return path.join(RUNTIME_DIR, `session-stop-${h}.json`)
 }
 /** runtime\ 下现存的全部停止信号（启动清场用；文件是瞬态的，删了无害） */
@@ -304,6 +324,7 @@ export const TOOL_HISTORY_FILE = path.join(TOOLBOX_DIR, 'translation-history.jso
 
 // logs\：不属于用户数据
 export const DEBUG_LOG = path.join(LOGS_DIR, 'debug.jsonl')
+export const CONCURRENCY_LOG = path.join(LOGS_DIR, 'concurrency.jsonl')
 
 /**
  * 旧布局的落点（2026-10 重构之前）。

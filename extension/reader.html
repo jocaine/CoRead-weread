@@ -94,7 +94,35 @@
 <div id="rd-tip" class="rd-tip" hidden>
   <button id="rd-tip-translate" type="button">翻译</button>
   <button id="rd-tip-ref" type="button" title="把选中的这段设为当前引用（不翻译）">设为引用</button>
+  <button id="rd-tip-reading" type="button" title="代读选中文字：概括带过，并提示值得亲读之处">AI 代读</button>
   <button id="rd-tip-copy" type="button" title="仅复制原文">复制</button>
+</div>
+
+<!-- 选段后的代读确认：贴着选区出现的小 popover，不再把侧栏拉出来再盖一层模态。
+     范围、目的、开始/取消都在这张卡里；开始后代读进度回到页边（见 renderReadingMarks）。 -->
+<div id="rd-reading-pop" class="rd-reading-pop" role="dialog" aria-modal="false"
+     aria-labelledby="rd-reading-pop-title" hidden>
+  <div class="rd-reading-pop-head">
+    <span id="rd-reading-pop-title">AI 代读</span>
+    <button id="rd-reading-pop-close" type="button" aria-label="关闭" title="关闭">✕</button>
+  </div>
+  <p id="rd-reading-pop-meta" class="rd-reading-pop-meta"></p>
+  <div id="rd-reading-pop-modes" class="rd-reading-pop-modes" role="group" aria-label="代读方式">
+    <button type="button" data-mode="fixed" aria-pressed="true">AI 代读</button>
+    <button type="button" data-mode="onward" aria-pressed="false">从这里替我读</button>
+  </div>
+  <div class="rd-reading-pop-presets" role="group" aria-label="常用的代读目的">
+    <button type="button" data-purpose="conclusion">只看结论</button>
+    <button type="button" data-purpose="argument">关注论证</button>
+  </div>
+  <textarea id="rd-reading-pop-intent" rows="2" maxlength="500"
+            placeholder="想了解什么，或希望略过什么（可选）"></textarea>
+  <p id="rd-reading-pop-note" class="rd-reading-pop-note"></p>
+  <p id="rd-reading-pop-error" class="rd-reading-pop-error" role="alert"></p>
+  <div class="rd-reading-pop-actions">
+    <button id="rd-reading-pop-cancel" type="button">取消</button>
+    <button id="rd-reading-pop-start" class="primary" type="button">开始代读</button>
+  </div>
 </div>
 
 <!-- 框选完成后的动作条（2026-11）：翻译，还是只识别原文。
@@ -148,6 +176,8 @@
 
 <div id="rd-toast" class="rd-toast" hidden></div>
 
+<script src="guided-reading-entry.js"></script>
+<script src="reading-deck-host.js"></script>
 <script type="module" src="reader.js"></script>
 </body>
 </html>

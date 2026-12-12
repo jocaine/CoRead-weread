@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>代读 · CoRead</title><link rel="stylesheet" href="guided-reading.css"></head>
+<body>
+  <!-- 顶栏只留四样：品牌、两个视图的切换、目录、一个「⋯」菜单（重新生成/删除都收进去）。
+       没有说明文字、没有分割竖线——能看得懂的东西不解释。 -->
+  <header class="topbar">
+    <a class="brand" href="reader.html" target="_blank">CoRead</a>
+    <div class="view-switch" role="tablist" aria-label="切换阅读视图">
+      <button id="result-tab" role="tab" aria-controls="result-sheet" aria-selected="true">代读结果</button>
+      <button id="reader-tab" role="tab" aria-controls="reader-sheet" aria-selected="false" tabindex="-1"><span id="reader-tab-label">原文</span></button>
+    </div>
+    <div class="topbar-actions">
+      <!-- 目录：点开一张跳转清单（长文自己滚太费劲）。宽屏与嵌入两种形态共用一个面板。 -->
+      <button id="toc-btn" class="icon-btn toc-btn" type="button" aria-expanded="false"
+              aria-controls="toc-panel" hidden>目录</button>
+      <button id="doc-menu-btn" class="icon-btn" type="button" aria-haspopup="menu" aria-expanded="false"
+              aria-controls="doc-menu" aria-label="更多操作" hidden>···</button>
+      <div id="doc-menu" class="doc-menu" role="menu" hidden>
+        <button role="menuitem" type="button" data-action="regenerate">重新生成</button>
+        <button role="menuitem" type="button" data-action="delete-result" class="danger">删除代读</button>
+      </div>
+    </div>
+  </header>
+  <div id="workspace" data-front="result">
+    <!-- 阅读进度：一根 2px 的细线 -->
+    <div id="read-progress" aria-hidden="true"></div>
+    <section id="reader-sheet" class="page-sheet back-sheet" role="tabpanel" aria-labelledby="reader-tab" inert>
+      <iframe id="reader-frame" title="原书阅读器" hidden></iframe>
+      <main id="source-reader-scroll" hidden><article id="source-reader-content"></article></main>
+    </section>
+    <section id="result-sheet" class="page-sheet front-sheet" role="tabpanel" aria-labelledby="result-tab">
+      <!-- 目录面板：条目由 guided-reading-page.js 按逐段标题生成，打开时标出"现在读到哪一段"。
+           独立标签页用顶栏的「目录」，嵌入阅读器（没有顶栏）用右上角浮钮；两种形态共用一个面板。 -->
+      <button id="toc-fab" class="toc-fab" type="button" aria-expanded="false" aria-controls="toc-panel" hidden>目录</button>
+      <!-- 文内角标跳走之后留一条回来的路：记下跳走时的滚动位置，左下出现这颗按钮。 -->
+      <button id="jump-back" class="jump-back" type="button" hidden>← 回到刚才的位置</button>
+      <nav id="toc-panel" class="toc-panel" aria-labelledby="toc-head" hidden>
+        <p id="toc-head" class="toc-head">目录</p>
+        <ol id="toc-list" class="toc-list"></ol>
+      </nav>
+      <main id="reading-scroll" tabindex="-1"><article id="reading-document"><p id="load-status" role="status">正在打开代读结果…</p></article></main>
+    </section>
+  </div>
+  <button id="selection-note" hidden>添加到对话</button>
+  <dialog id="note-dialog" aria-labelledby="note-title"><form id="note-form">
+    <h2 id="note-title">添加到对话</h2>
+    <blockquote id="note-quote"></blockquote>
+    <textarea id="note-comment" rows="5" maxlength="12000" placeholder="补充想法（可选）" aria-label="补充想法（可选）"></textarea>
+    <p id="note-error" role="alert"></p>
+    <div class="note-actions">
+      <button id="note-delete" type="button" class="plain danger" hidden>移除</button><span></span>
+      <button id="note-cancel" type="button" class="plain">取消</button>
+      <button id="note-save" class="primary" type="submit">添加</button>
+    </div>
+  </form></dialog>
+  <p id="page-notice" role="status" hidden></p>
+  <script type="module" src="guided-reading-page.js"></script>
+</body></html>

@@ -138,6 +138,12 @@ export class ChatStore {
       );
       CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
       CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind);
+      CREATE TABLE IF NOT EXISTS reading_notes (
+        scope TEXT NOT NULL,
+        id TEXT NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (scope, id)
+      );
     `)
     const v = this.getMeta('schema_version')
     if (!v) this.setMeta('schema_version', String(SCHEMA_VERSION))
@@ -227,24 +233,98 @@ export class ChatStore {
     this.db.prepare(`UPDATE messages SET ${sets.join(', ')} WHERE id = ?`).run(...vals)
   }
 
+  queueVideoReading(message) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const existing = this.db.prepare(
+        "SELECT id, ts FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND json_extract(payload, '$.guidedReading.scope') = 'video' ORDER BY id LIMIT 1",
+      ).get(message.conv)
+      if (existing) {
+        this.db.exec('COMMIT')
+        return { ...existing, deletedIds: [] }
+      }
+      const id = this.insertMessage(message)
+      // 删掉这个视频的所有旧稿，避免列表回退到更早的一版。提问与普通聊天保留。
+      const deletedIds = this.db.prepare(
+        "DELETE FROM messages WHERE conv = ? AND role = 'assistant' AND json_extract(payload, '$.guidedReading.scope') = '整个视频' RETURNING id",
+      ).all(message.conv).map(row => row.id)
+      this.db.exec('COMMIT')
+      return { id, ts: message.ts, deletedIds }
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+
   getMessage(id) {
     return this.db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(id)) || null
   }
 
-  // 只允许失败的问题重新入队；重复点击或已经答完时不重复提交，原引用原样保留。
+  hasMessage(id) {
+    return Boolean(this.db.prepare('SELECT 1 FROM messages WHERE id = ?').get(Number(id)))
+  }
+
+  listReadingNotes(scope) {
+    return this.db.prepare('SELECT data FROM reading_notes WHERE scope = ? ORDER BY rowid').all(scope).map(r => JSON.parse(r.data))
+  }
+
+  /**
+   * 这本书已完成的代读结果（阅读器用：重开页面时把覆盖范围标回来）。
+   *
+   * 只回 role=assistant / status=ok / payload 里带 guidedReading 的行，并且**在 SQL 里就按
+   * 书筛掉**：代读结果带着整份原文，若把整本书的消息都读出来再过滤，一份"打开书"就会解析
+   * 几十万字。按 id 倒序取最近 limit 条，返回时翻回正序（旧 → 新，与 /history 同一口径）。
+   */
+  listGuidedReadings(conv, { limit = 100 } = {}) {
+    if (!conv) return []
+    const rows = this.db.prepare(
+      "SELECT * FROM messages WHERE conv = ? AND role = 'assistant' AND status = 'ok' AND payload LIKE '%\"guidedReading\"%' ORDER BY id DESC LIMIT ?",
+    ).all(String(conv), Number(limit)).map(rowToMessage)
+    return rows.reverse()
+  }
+
+  saveReadingNote(scope, note) {
+    this.db.prepare('INSERT INTO reading_notes(scope,id,data) VALUES(?,?,?) ON CONFLICT(scope,id) DO UPDATE SET data=excluded.data').run(scope, note.id, JSON.stringify(note))
+  }
+  deleteReadingNote(scope, id) { this.db.prepare('DELETE FROM reading_notes WHERE scope = ? AND id = ?').run(scope, id) }
+
+  /**
+   * 手动重试：只允许失败的问题重新入队；重复点击或已经答完时不重复提交，原引用原样保留。
+   *
+   * 语义是**替换**，不是"再追加一条"：
+   *   · 这次重试提交时，就把同一条提问（reply_to）下的失败回复删掉 —— 重试成功后历史里
+   *     不该还挂着那条 ⚠️（以前只把提问改回 pending，失败回复留在库里，成功一次就是
+   *     "⚠️ + 回答"两条）；
+   *   · 重试若再次失败，agent 会写一条新的失败回复；旧的那条已经删了，所以屏幕上始终
+   *     只有一条失败提示，不会点一次多一条。
+   * 删除与入队放在同一个事务里：要么"旧失败已撤 + 提问重新入队"，要么都不动。
+   * 只删同一条提问下的失败回复，别的轮次不碰。
+   */
   retryFailedReply(replyId) {
     const reply = this.getMessage(replyId)
     if (!reply || reply.role !== 'assistant' || reply.status !== 'failed' || !reply.reply_to) return null
-    const changed = this.db.prepare("UPDATE messages SET status = 'pending', error = NULL WHERE id = ? AND role = 'user' AND status = 'failed'").run(reply.reply_to)
-    return changed.changes ? rowToMessage(this.getMessage(reply.reply_to)) : null
+    const questionId = Number(reply.reply_to)
+    const user = this.db.prepare("SELECT id FROM messages WHERE id = ? AND role = 'user' AND status = 'failed'").get(questionId)
+    if (!user) return null
+    this.db.exec('BEGIN')
+    try {
+      this.db.prepare("DELETE FROM messages WHERE role = 'assistant' AND status = 'failed' AND reply_to = ?").run(questionId)
+      this.db.prepare("UPDATE messages SET status = 'pending', error = NULL WHERE id = ?").run(questionId)
+      this.db.exec('COMMIT')
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+    return rowToMessage(this.getMessage(questionId))
   }
 
   /** 队列：待处理（含失败可重试）的用户消息，按 id 升序 = 到达顺序。 */
-  listPending({ limit = 50, includeFailed = false } = {}) {
+  listPending({ limit = 50, includeFailed = false, excludeIds = [] } = {}) {
     const statuses = includeFailed ? "('pending','failed')" : "('pending')"
+    const exclude = excludeIds.length ? ' AND id NOT IN (SELECT value FROM json_each(?))' : ''
     return this.db.prepare(
-      `SELECT * FROM messages WHERE role = 'user' AND status IN ${statuses} ORDER BY id ASC LIMIT ?`,
-    ).all(Number(limit)).map(rowToMessage)
+      `SELECT * FROM messages WHERE role = 'user' AND status IN ${statuses}${exclude} ORDER BY id ASC LIMIT ?`,
+    ).all(...(exclude ? [JSON.stringify(excludeIds)] : []), Number(limit)).map(rowToMessage)
   }
 
   /** 按对话取消息（可选增量：sinceId）。 */
@@ -584,3 +664,36 @@ export function rowToMessage(r) {
   }
 }
 function safeJson(s) { try { return JSON.parse(s) } catch { return undefined } }
+
+/**
+ * `/history` 的显示口径：被重试取代的失败回复不再回放（2026-12）。
+ *
+ * 旧实现里重试只把提问改回 pending，失败回复一直追加。结果一条提问可能同时挂着
+ * 「⚠️ 失败」和后来成功的回答（用户报"重试成功后原来的失败显示还在"），重试再失败
+ * 一次还会再多一条 ⚠️。新流程在重试提交时就删掉旧失败回复（见 retryFailedReply），
+ * 这里再给修补前的旧数据兜底：
+ *   · 同一条提问已经有成功回答 → 所有失败回复都不回放（用户要看的是最终结果）；
+ *   · 还没有成功回答 → 只回放最新那条失败回复（它仍可点「重试」）。
+ * 只处理认得出提问（replyTo 非空）的行；更早的裸失败气泡（没有 replyTo）原样保留。
+ *
+ * @param {Array<object>} rows `listMessages` / `listMessagesForBook` 出来的消息对象
+ * @returns {Array<object>} 过滤后的行（顺序不变）
+ */
+export function visibleHistoryRows(rows) {
+  const answered = new Set()
+  const latestFailed = new Map()
+  for (const m of rows) {
+    if (m.role !== 'assistant' || m.replyTo == null) continue
+    const questionId = Number(m.replyTo)
+    if (m.status === 'failed') {
+      if (!latestFailed.has(questionId) || Number(m.id) > latestFailed.get(questionId)) latestFailed.set(questionId, Number(m.id))
+    } else {
+      answered.add(questionId)
+    }
+  }
+  return rows.filter((m) => {
+    if (m.role !== 'assistant' || m.status !== 'failed' || m.replyTo == null) return true
+    const questionId = Number(m.replyTo)
+    return !answered.has(questionId) && latestFailed.get(questionId) === Number(m.id)
+  })
+}

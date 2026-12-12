@@ -208,29 +208,17 @@ test('侧栏脚本可在扩展页 DOM 上装载（顶层代码不抛错，无未
   assert.equal(X.getState().freeKey, '__coread_free_mode__', '默认落在历史哨兵对话上')
 })
 
-/**
- * 由**其它模块运行时注入**的 id：它们本来就不在 sidebar.html 里。
- *
- * 登记规则（别放宽这条）：只有"注入方文件里确实创建了这个 id"才准登记在这里 ——
- * 下面那条测试会反查。否则这张表会慢慢变成"缺失一律放过"，真删掉一个静态 id 也没人发现。
- */
-const INJECTED_IDS = new Map([
-  // 教程引导浮标：tutorial-guide.js 自己建 DOM（该文件的 TIP_ID）；
-  // sidebar.js 只在探针里读它，且对"没显示 / 还不存在"有兜底。
-  ['tut-guide-tip', 'tutorial-guide.js'],
-])
-
 test('sidebar.js 引用的 DOM id 全部存在于 sidebar.html', () => {
+  // 这里原先有一张"由别的文件运行时注入"的豁免表，唯一条目是教程浮标
+  // tut-guide-tip → tutorial-guide.js。2026-12 教程整套删掉（a757fe8）后，那条豁免
+  // 指向一个不存在的文件，测试自己先红了 —— 于是整张表撤掉。
+  // ⚠️ 真要再登记豁免，规则不变：登记的文件里必须真能找到那个 id（反查），
+  //    别让这张表慢慢变成"缺失一律放过"，那等于把这条测试删了。
   const { ids } = loadSidebar({ convList: [] })
   const js = fs.readFileSync(JS, 'utf8')
   const refs = new Set([...js.matchAll(/getElementById\('([A-Za-z0-9_-]+)'\)/g)].map((m) => m[1]))
-  const missing = [...refs].filter((r) => !ids.has(r) && !INJECTED_IDS.has(r))
+  const missing = [...refs].filter((r) => !ids.has(r))
   assert.deepEqual(missing, [], '缺失的 id: ' + missing.join(', '))
-  // 豁免表要对得上：登记成"别处注入"的 id，那个文件里必须找得到
-  for (const [id, file] of INJECTED_IDS) {
-    const src = fs.readFileSync(path.join(__dirname, '..', '..', 'extension', file), 'utf8')
-    assert.ok(src.includes(id), `${id} 登记为 ${file} 注入，但那个文件里没有它 —— 豁免表过期了`)
-  }
 })
 
 // ── 进入自由模式：拉清单、建对话条 ──────────────────────────────────────────
@@ -541,6 +529,25 @@ function cssRuleBody(html, selector) {
   const m = new RegExp('(?:^|[},])\\s*' + esc2 + '\\s*(?:,[^{}]*)?\\{([^}]*)\\}', 'm').exec(html)
   return m ? m[1] : ''
 }
+
+// 删除确认框必须压在"能弹出它的面板"之上（2026-12 实机 bug）：
+// 从自由对话列表点 🗑 时，列表(1400)比确认框(1250)高 —— 确认框其实就在屏幕正中，
+// 只是被列表的半透明遮罩 + 不透明白面板整个盖住，用户看到的是"弹窗跑到下面去了 / 几乎看不见"。
+// 这里只钉层号顺序：真浏览器里的视觉在这里复现不了，但这一类事故已经犯过两次
+// （上一次是译文对照面板 1200 盖住确认框，见 sidebar.html 里 #confirm-overlay 那段注释），
+// 所以用数字把它锁住，第三次加浮层面板时会当场失败。
+test('删除确认框：层号必须高于自由对话列表，且低于会意图整屏视图', () => {
+  const html = htmlSource()
+  const z = (sel) => Number((/z-index\s*:\s*(\d+)/.exec(cssRuleBody(html, sel)) || [])[1] || 0)
+  const confirm = z('#confirm-overlay')
+  const list = z('#free-conv-overlay')
+  const graph = z('#graph-overlay')
+  assert.ok(confirm > 0 && list > 0, '两条规则都得有层号（否则本测试等于没测）')
+  assert.ok(confirm > list,
+    `确认框(${confirm}) 必须高于自由对话列表(${list})，否则从列表里删对话时确认框会被列表盖住`)
+  assert.ok(confirm < graph,
+    `确认框(${confirm}) 不该压过会意图整屏视图(${graph})`)
+})
 
 test('读书模式：对话条与「本次引用」窗体都不可见（CSS 层强制 hidden 生效）', () => {
   const html = htmlSource()

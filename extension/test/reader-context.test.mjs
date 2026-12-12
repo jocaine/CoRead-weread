@@ -160,6 +160,58 @@ test('不是从标签页来的快照（扩展页面自己发的）→ fromActive
 
 const READER_BOOK = { bookId: 'rd_0123456789abcdef', hash: '0123456789abcdef', name: '第一次共读' }
 
+test('代读叠页让原有插件侧栏跟随结果所属书籍，不查后台其他阅读器', async t => {
+  const oldFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = oldFetch })
+  globalThis.fetch = async url => {
+    assert.match(String(url), /\/guided-reading\?id=2009$/)
+    return { ok: true, json: async () => ({ conversation: 'rd_0123456789abcdef', title: '当前代读' }) }
+  }
+  const state = setupBackground({ activeTab: { id: 7, url: 'chrome-extension://test/guided-reading.html?id=2009' } })
+  const reply = await tell(state, { action: 'readerContextQuery', req: 'deck-test' })
+  assert.equal(reply.req, 'deck-test')
+  assert.equal(reply.activeKind, 'guided')
+  assert.equal(reply.book.bookId, 'rd_0123456789abcdef')
+  assert.equal(state.sent.length, 0)
+})
+
+test('代读上下文读不到时保持未知，不清书；别的扩展同名页面不能冒充本页', async t => {
+  const oldFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = oldFetch })
+  let calls = 0
+  globalThis.fetch = async () => { calls++; throw Error('服务未启动') }
+  const own = setupBackground({ activeTab: { id: 7, url: 'chrome-extension://test/guided-reading.html?id=2009' } })
+  assert.equal((await tell(own, { action: 'readerContextQuery' })).unknown, true)
+  const other = setupBackground({ activeTab: { id: 7, url: 'chrome-extension://other/guided-reading.html?id=2009' } })
+  assert.equal((await tell(other, { action: 'readerContextQuery' })).notReader, true)
+  assert.equal(calls, 1)
+})
+
+test('打开代读只发给当前标签页，原阅读器通过同页中继接收，不创建或跳转标签页', async () => {
+  const state = setupBackground({ activeTab: { id: 7, url: 'chrome-extension://test/reader.html' } })
+  chrome.tabs.create = () => { throw Error('禁止新建标签页') }
+  chrome.tabs.update = () => { throw Error('禁止替换原阅读器网址') }
+  chrome.runtime.sendMessage = async msg => {
+    state.broadcast.push(msg)
+    return { ok: true, openedInPlace: true }
+  }
+  const reply = await tell(state, { action: 'openGuidedReadingInPlace', messageId: 2009, bookId: 'rd_0123456789abcdef' })
+  assert.equal(reply.openedInPlace, true)
+  const direct = state.sent.find(x => x.msg.action === 'coreadReadingDeckOpen')
+  assert.equal(direct.id, 7)
+  assert.equal(direct.msg.messageId, 2009)
+  assert.equal(state.broadcast[0].targetTabId, 7)
+  assert.equal(state.broadcast[0].route, 'extension')
+})
+
+test('原标签页尚未加载同页功能时明确报错，不用新标签页作为兜底', async () => {
+  const state = setupBackground({ activeTab: { id: 7, url: 'chrome-extension://test/reader.html' } })
+  chrome.tabs.create = () => { throw Error('禁止新建标签页') }
+  const result = await tell(state, { action: 'openGuidedReadingInPlace', messageId: 2009 })
+  assert.equal(result.ok, false)
+  assert.match(result.error, /刷新当前阅读器/)
+})
+
 test('pickLastTab：优先取最近用过的那一个（lastAccessed 压过标签栏位置）', () => {
   assert.equal(pickLastTab([
     { id: 1, index: 5, lastAccessed: 1000 },
@@ -349,4 +401,14 @@ test('refAnchorsOf：没有锚点（老数据 / 扫描件）→ 空数组，不�
 test('refAnchorsOf：最多留 8 段（再多只可能是上游出错）', () => {
   const many = Array.from({ length: 20 }, (_, i) => ({ page: i + 1, start: 0, end: 4 }))
   assert.equal(refAnchorsOf({ anchors: many }).length, 8)
+})
+
+test('网页交还中继保留逐句原文映射，不只传交代正文', async () => {
+  const state = setupBackground({ activeTab: { id: 7, url: 'chrome-extension://test/reader.html' } })
+  chrome.runtime.sendMessage = async msg => { state.broadcast.push(msg); return { ok: true, openedInPlace: true } }
+  const mapping = { version: 1, parts: [{ start: 0, end: 3, kind: 'covered', sourceIds: [1] }], units: [{ id: 1, text: '原句。', kind: 'covered' }] }
+  await tell(state, { action: 'openGuidedReadingInPlace', messageId: 2009, bookId: 'rd_0123456789abcdef', handoff: { content: '交代。', mapping } })
+  const direct = state.sent.find(x => x.msg.action === 'coreadReadingDeckOpen')
+  assert.deepEqual(JSON.parse(JSON.stringify(direct.msg.handoff.mapping)), mapping)
+  assert.deepEqual(JSON.parse(JSON.stringify(state.broadcast[0].handoff.mapping)), mapping)
 })

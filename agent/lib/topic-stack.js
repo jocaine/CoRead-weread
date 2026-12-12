@@ -202,6 +202,7 @@ export function makeStackEntry(message) {
   return {
     role: 'user',
     content: String(message.userNote || '').trim(),
+    ...(message.questionPreview ? { questionPreview: String(message.questionPreview) } : {}),
     ...(selected && typeof selected === 'object' && String(selected.text || '').trim() ? { selected } : {}),
     // 这条消息当时在读哪本书（与 selected 无关：纯打字提问也带着）。
     // 收口固化时节点靠它记"属于哪本书"——图上一个节点的颜色就是这本书的颜色。

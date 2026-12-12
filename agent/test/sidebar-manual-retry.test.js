@@ -6,8 +6,8 @@ import vm from 'node:vm'
 const source = fs.readFileSync(new URL('../../extension/sidebar.js', import.meta.url), 'utf8')
 const helper = source.slice(source.indexOf('function addRetryButton('), source.indexOf('function renderCompleteAssistant('))
 
-test('失败回复按钮：复用问题身份，提交后等待回答；提交失败可以再次点击', async () => {
-  let click, request, waiting, shown, reject = true
+test('失败回复按钮：复用问题身份，提交成功撤掉旧失败气泡；提交失败可以再次点击', async () => {
+  let click, request, waiting, shown, removed = 0, reject = true
   const pendingRefs = []
   const ref = { bookId: 'bookA', bookTitle: '原书', chapter: '原章', selectedText: '原引用' }
   const button = { addEventListener: (_, fn) => { click = fn } }
@@ -25,10 +25,11 @@ test('失败回复按钮：复用问题身份，提交后等待回答；提交�
     startWaiting: (...args) => { waiting = args },
     showThinking: book => { shown = book },
   })
-  vm.runInContext(helper + '\naddRetryButton', context)({ querySelector: () => box }, 42)
+  vm.runInContext(helper + '\naddRetryButton', context)({ querySelector: () => box, remove: () => { removed++ } }, 42)
   await click()
   assert.equal(button.disabled, false)
   assert.equal(button.title, '服务未启动')
+  assert.equal(removed, 0, '提交失败：旧失败气泡保留，按钮还能再点')
   reject = false
   await click()
   assert.deepEqual(request, { url: 'http://localhost/chat-retry', body: { replyId: 42 } })
@@ -38,4 +39,5 @@ test('失败回复按钮：复用问题身份，提交后等待回答；提交�
   assert.equal(pendingRefs[0].ref, ref, '重试的引用进入回复显示队列')
   assert.equal(context._awaitTs, 123)
   assert.equal(button.disabled, true)
+  assert.equal(removed, 1, '提交成功：旧失败气泡当场撤掉（重试结果回来时不会和回答并存、越点越多）')
 })

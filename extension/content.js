@@ -613,7 +613,27 @@ function getDirectSelectionText() {
 // ── 5. 注入 CoRead 按钮到 weread 工具栏（AI-011：划线内容 → 引用栏搜索） ──
 function injectToolbarButton() {
   const container = document.querySelector('.reader_toolbar_itemContainer')
-  if (!container || container.querySelector('.coread-toolbar-btn')) return
+  if (!container) return
+  if (!container.querySelector('.coread-reading-btn')) {
+    const reading = document.createElement('div')
+    reading.className = 'toolbarItem coread-reading-btn'
+    reading.style.cssText = 'cursor:pointer;display:flex;align-items:center;justify-content:center;width:64px;flex-shrink:0;color:#fff;font-size:12px;'
+    reading.textContent = 'AI 代读'
+    reading.title = '代读选中文字，概括带过并提示值得亲读之处'
+    reading.addEventListener('mousedown', e => e.preventDefault())
+    reading.addEventListener('click', async e => {
+      e.stopPropagation()
+      _copiedText = getDirectSelectionText()
+      if (!_copiedText) {
+        document.querySelector('.toolbarItem.wr_copy')?.click()
+        await new Promise(r => setTimeout(r, 250))
+      }
+      if (!_copiedText) { reading.title = '未取得选中文字，请重新选择后重试'; return }
+      await globalThis.CoreadGuidedReading.openSelection({ ...getReadingContext(), selectedText: _copiedText, sourceUrl: location.href })
+    })
+    container.appendChild(reading)
+  }
+  if (container.querySelector('.coread-toolbar-btn')) return
 
   const btn = document.createElement('div')
   btn.className = 'toolbarItem coread-toolbar-btn'

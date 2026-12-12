@@ -1,4 +1,9 @@
+import { readingLineRects, lineBottomAbove, pagePercent, pagePercentClamp, pagePercentOffset, setFlagTop, setFlagLeft, placeAiFlag, alignFlagConnector } from './reading-line-geometry.js'
+import { createOnwardProgress } from './reader-onward-progress.js'
+import { readOnwardChunk } from './reader-onward.js'
 import { findUniqueText } from './reader-search.js'
+import { confirmReadingDelete } from './reading-delete.js'
+import { readingInsetBox } from './reading-inset-position.js'
 /**
  * CoRead 阅读器：读 PDF，划词翻译，译文按字符偏移锚回原文。
  *
@@ -40,6 +45,7 @@ import { RECEIVER_URL } from './translate-protocol.js'   // 后台地址的真�
 import { fracInBox, positionFromBoxes, deltaToPosition } from './reader-position.js'
 // PDF 里的超链接（注释 /Link）怎么铺、怎么命中：纯函数，单测在 extension/test/reader-links.test.mjs
 import { isLinkAnnotation, linkTarget, linkBoxes, linkAt, destTop } from './reader-links.js'
+import { normalizeReadingAnchors } from './guided-reading-model.js'
 
 // ── 运行环境 ──────────────────────────────────────────────────────────────────
 // 扩展页面里走 chrome.runtime.getURL；自测（普通页面）里退回相对路径，
@@ -61,6 +67,20 @@ const MAX_SCALE = 4
 const RENDER_MARGIN = '900px 0px'
 const MAX_CONCURRENT_RENDERS = 2
 const STORE_PREFIX = 'rd:book:'
+/**
+ * 「代读结果提示」记在本地的两件事（2026-12）：
+ *   · 收起过哪几条结果条（只藏小条，覆盖段标记仍留着）——用户按 ✕ 是有意的，刷新后别又冒出来；
+ *   · 接收端接口的缓存时刻，避免每次页面可见都重复拉一遍。
+ * 用 localStorage 而不是 chrome.storage：它只服务于这一个页面的显示状态，丢了最大代价是多弹一次提示。
+ */
+/**
+ * 老结果找回覆盖范围后的锚点缓存（2026-12）：结果本身没存锚点（本功能上线前生成，
+ * 或重试沿用了旧请求），阅读器按原文在书页里找回一次后记在这里，下次打开不必再找。
+ */
+const READING_ANCHOR_CACHE = 'rd:reading-anchors:'
+const READINGS_TTL_MS = 2000
+/** 拉"这本书有哪些代读"失败后的重试节奏（与 refreshRefs 同一套退避，最多约 12 秒） */
+const READINGS_RETRY_MAX = 4
 /**
  * 需要"这条译文存在"才有意义的命令（多标签页路由用，见文件末尾 onMessage 里的 readerCommand）。
  * 没有这条记录的阅读器页面**不响应**这些命令，免得先答一句「未找到」把真正干活的页面盖掉。
@@ -128,6 +148,15 @@ const els = {
   tipTranslate: $('rd-tip-translate'),
   tipRef: $('rd-tip-ref'),
   tipCopy: $('rd-tip-copy'),
+  readingPop: $('rd-reading-pop'),
+  readingPopMeta: $('rd-reading-pop-meta'),
+  readingPopModes: $('rd-reading-pop-modes'),
+  readingPopIntent: $('rd-reading-pop-intent'),
+  readingPopNote: $('rd-reading-pop-note'),
+  readingPopError: $('rd-reading-pop-error'),
+  readingPopStart: $('rd-reading-pop-start'),
+  readingPopCancel: $('rd-reading-pop-cancel'),
+  readingPopClose: $('rd-reading-pop-close'),
   boxTip: $('rd-box-tip'),
   boxTranslate: $('rd-box-translate'),
   boxRecognize: $('rd-box-recognize'),
@@ -217,6 +246,33 @@ const state = {
   saveTimer: null,
   translateOverride: null,   // 自测用的替身
   lastSelection: null,
+  /**
+   * 这本书已经完成的代读（2026-12）：`{id, createdAt, title, scope, chars, anchors, sections}`，
+   * 按完成时间从旧到新。来自接收端 `/guided-readings`，每次打开书、页面重新可见、
+   * 或事件流报来新结果时刷新。页面上真正画出来的标记不在这里：标记随页面渲染重算，
+   * 见 readingPageGroups() / renderReadingMarks()。
+   */
+  readings: [],
+  /**
+   * 本书**已完成**的自主代读（scope=onward）：起点、覆盖范围、接读点、结果正文。
+   * 2026-12-10 用户实报：从下一段再发起一次「从这里替我读」时，上一段的页边标记
+   * 会被顶没。根因是页边进度一次只画"最新一条"；这里保留全部已完成记录，
+   * 由 renderOnwardHistory() 把除当前进度之外的旧范围也画出来。
+   */
+  onwardHistory: [],
+  readingsAt: 0,
+  readingsFail: 0,
+  readingsTimer: null,
+  readingEventSource: null,
+  /** 上一次尝试用文字找回老结果覆盖范围的时刻（节流，见 recoverReadingAnchors） */
+  readingLocateAt: 0,
+  /** 找不到页内锚点的老结果：右下角保留一枚浮动小旗，别让入口消失 */
+  /** 找不到页内锚点的老结果：右下角保留一枚浮动小旗，别让入口消失 */
+  readingFallback: null,
+  /** 刚点过「选段代读」的范围：等 agent_state 报 step=reading 才画「正在读」 */
+
+  /** 固定范围代读进行中的页边标记：{bookId, anchors, at, progress:{done,total,title}} */
+  pendingReadings: new Map(),
   savePending: null,      // { key, name }：排队中的那次保存写给谁（见 scheduleSave）
   /**
    * 正在进行的"落位纠偏"（2026-11 二次改版，见 restorePosition）：
@@ -1142,6 +1198,10 @@ async function loadDocument(bytes, name) {
   syncNotes()
   // 拉"这本书已引用过哪些段落"（下划线的事实来源）。不 await：打开书不该等网络。
   refreshRefs('open')
+  // 这本书已有的代读结果与覆盖锚点：重开阅读器之后仍要把范围标回来
+  connectReadingEvents()
+  refreshReadings('open')
+  restoreOnwardProgress()
 
   io.disconnect()
   for (const p of state.pages) io.observe(p.wrap)
@@ -1179,6 +1239,9 @@ function closeDoc() {
   endBoxSelect('close')
   hideBoxTip()
   io.disconnect()
+  onwardRuns.clear()
+  selectedOnwardRun = ''
+  onwardView.reset()
   state.doc = null
   state.pages = []
   state.entries = []
@@ -1187,6 +1250,16 @@ function closeDoc() {
   // 引用落在书里的锚点同理：那是**上一本**的页内偏移，留下来会把线画到新书的错页
   state.refMarks = []
   state.locateAnchors = []
+  // 换书就换一份代读标记：上一本的页内偏移画到新书上会标错页
+  state.readings = []
+  state.onwardHistory = []
+  state.readingsAt = 0
+  state.readingsFail = 0
+  state.readingLocateAt = 0
+  clearTimeout(state.readingsTimer)
+  state.readingsTimer = null
+  state.pendingReadings.clear()
+  if (state.readingFallback) { state.readingFallback.remove(); state.readingFallback = null }
   state.pendingLocate = null   // 上一本书没画完的跳引用目标，换书后作废
   state.activeId = ''
   state.revealId = ''
@@ -1335,6 +1408,10 @@ function enqueueRender(num, force = false) {
   const p = state.pages[num - 1]
   if (!p) return
   if (p.rendered && !p.needsRender) return       // 已经画好且没过期
+  // 正在这一页上渲染（从进 renderPage 到画完文字层）：再排一次会并发创建第二套
+  // canvas + textLayer，页内文字偏移随之翻倍，已存的代读锚点就会指到别的段落——
+  // 2026-12-10 在真实代读记录里看到过「偏移刚好差一页文字长度」的脏数据。
+  if (p.rendering) return
   if (p.renderTask || state.renderQueue.includes(num)) return
   // 布局刚变过（缩放、对照栏开合）时会来一波密集的交叉观察回调：页面的高度一变，
   // 原本在观察边距之外的页会成片"进入视野"。这时候只画真正看得见的页，
@@ -1385,6 +1462,10 @@ function recoverStaleVisible() {
 function pumpRenderQueue() {
   while (state.rendering < MAX_CONCURRENT_RENDERS && state.renderQueue.length) {
     const num = state.renderQueue.shift()
+    const page = state.pages[num - 1]
+    // 标记「这一页正在渲染」要早于第一个 await：renderPage 开头有 getPage() 的等待，
+    // 那段空档里 enqueueRender 原本会放行第二次渲染（见 enqueueRender 里的说明）。
+    if (page) page.rendering = true
     state.rendering++
     renderPage(num)
       .catch((e) => {
@@ -1397,7 +1478,11 @@ function pumpRenderQueue() {
         updateStatus()
         toast('第 ' + num + ' 页渲染失败：' + msg, true)
       })
-      .finally(() => { state.rendering--; pumpRenderQueue() })
+      .finally(() => {
+        if (page) page.rendering = false
+        state.rendering--
+        pumpRenderQueue()
+      })
   }
 }
 
@@ -2077,6 +2162,7 @@ async function pageTextOf(p) {
     const fix = await spacedPage(p)
     return {
       total: pageTextIndex(p.layer).total,
+      raw: pageTextIndex(p.layer).spans.map(span => span.textContent || "").join(""),
       slice: (a, b) => (fix ? textFromSpacedOffsets(p.layer, fix, a, b) : textFromOffsets(p.layer, a, b)),
     }
   }
@@ -2097,6 +2183,7 @@ async function pageTextOf(p) {
   }
   return {
     total,
+    raw: items.map(item => item.str).join(""),
     slice: (a, b) => joinLines(fix ? linesFromFixedItems(fix, a, b) : linesFromItems(items, a, b)),
   }
 }
@@ -3327,7 +3414,9 @@ function refRanges() {
 }
 
 function refreshHighlights() {
-  if (!window.CSS || !CSS.highlights) return
+  // 老 Chrome（105 以前）没有 CSS Custom Highlight：代读的行标记与小标签都是普通 DOM，
+  // 不依赖它，仍要照常出现（否则"结果入口"会随着高亮能力一起消失）。
+  if (!window.CSS || !CSS.highlights) { renderReadingMarks(); return }
   const all = []
   const active = []
   for (const e of state.entries) {
@@ -3350,6 +3439,878 @@ function refreshHighlights() {
   const refs = refRanges()
   if (refs.length) CSS.highlights.set('rd-ref', new Highlight(...refs))
   else CSS.highlights.delete('rd-ref')
+  // 代读标记（2026-12）：正文行标记与小标签，每次重算都跟着页面渲染更新
+  renderReadingMarks()
+}
+
+// ── 代读：覆盖范围标记与结果入口（2026-12）─────────────────────────────────
+/**
+ * 把这条代读的覆盖段标在书页上，并在段旁浮一条结果入口。
+ *
+ * 为什么标在这里、而不是继续在侧栏放一张「代读已完成」的卡：用户是在 PDF 上划的范围，
+ * 回头核对时看的是书页——「AI 到底读了哪一段」和「结果在哪」必须在同一处，
+ * 侧栏那张卡只能告诉他有结果，却指不出范围。微信读书页与文章页暂不标（没有可回写的锚点），
+ * 仍走侧栏入口卡。
+ *
+ * 数据流：划选时阅读器把 anchors（页号 + 页内偏移）交给侧栏 → 随提问落库 → 成稿时
+ * 写进结果 → 重开页面从 GET /guided-readings 读回。页面上只画能解析成 Range 的部分，
+ * 还没渲染的页在 renderPage 之后由 refreshHighlights 补上。
+ */
+/**
+ * 结果区贴在「这一段最后一行」下面，而不是这一页的页脚。
+ *
+ * 为什么必须这样：PDF 每页是固定版面（整页一张画布），没法像网页一样把后面的
+ * 正文往下顶。所以“紧贴”只能是在页内绝对定位、盖在同页下方文字之上——因此它
+ * 自带白底，否则下面的字会透上来。放不下时优先翻到这段上方，不去压这段本身。
+ */
+function syncReadingInset(page) {
+  const inset = page.readingInset
+  if (!inset) return
+  const range = page.readingInsetAnchor ? resolveAnchor(page.readingInsetAnchor) : null
+  const rects = range ? Array.from(range.getClientRects()) : []
+  const pageRect = page.wrap.getBoundingClientRect()
+  // 量出「这一段上方最近一行文字的底边」，让块贴着行边界收，不去切字。
+  const usable = rects.filter(r => r && r.width > 0 && r.height > 0)
+  const gapTop = page.readingInsetAbove && usable.length
+    ? lineBottomAbove(page.layer, Math.min(...usable.map(r => r.top)) - pageRect.top, pageRect)
+    : null
+  const box = readingInsetBox(rects, pageRect, inset.offsetHeight || 0, { above: page.readingInsetAbove, gapTop })
+  if (!box) {
+    // 锚点回不来（扫描件、旧记录）：退回页面之后，至少别把入口弄丢。
+    if (inset.parentElement === page.wrap) page.wrap.after(inset)
+    inset.style.position = 'static'
+    inset.style.margin = '12px 0 0'
+    inset.style.left = inset.style.top = inset.style.width = ''
+    return
+  }
+  if (inset.parentElement !== page.wrap) page.wrap.appendChild(inset)
+  inset.style.position = 'absolute'
+  inset.style.margin = '0'
+  inset.style.left = box.left + 'px'
+  inset.style.top = box.top + 'px'
+  inset.style.width = box.width + 'px'
+}
+function mountReadingResult(element, anchor, { above = false } = {}) {
+  const page = anchor && state.pages[anchor.page - 1]
+  if (!page) {
+    if (element.parentElement !== els.pages) els.pages.appendChild(element)
+    element.style.width = 'min(760px, 100%)'
+    return
+  }
+  if (!page.readingInset) {
+    page.readingInset = document.createElement('div')
+    page.readingInset.className = 'rd-reading-insets'
+    page.wrap.appendChild(page.readingInset)
+  }
+  page.readingInsetAnchor = anchor
+  page.readingInsetAbove = above
+  if (element.parentElement !== page.readingInset) page.readingInset.appendChild(element)
+  element.style.width = ''
+  syncReadingInset(page)
+  // 内容排版完高度才定得下来，量过高度再定一次位（决定放下方还是翻到上方）。
+  requestAnimationFrame(() => { if (page.readingInset?.isConnected) syncReadingInset(page) })
+}
+async function deleteOnwardResult(reading) {
+  if (!reading.resultId) return false
+  if (!await confirmReadingDelete()) return false
+  const response = await receiverJson('/guided-reading?id=' + reading.resultId, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'delete-result' }),
+  })
+  if (!response.ok) throw Error(response.error || '删除未完成')
+  // 删哪条就清哪条：结果卡片与它画的横杠都一起走，不等下一次刷新。
+  onwardView.removeResult(reading.resultId, reading.runId)
+  await refreshReadings('deleted', { force: true })
+  return true
+}
+/**
+ * 把「交代里的一句」加到对话：写进 chrome.storage 的待发送注释，侧栏会接住。
+ *
+ * 为什么不走侧栏的 DOM：交代是嵌在书页上的，侧栏里没有这条 assistant 气泡可划选。
+ * 侧栏的 reply-comments 会消费 readingComment:* 这类键（与代读结果页同一套通道），
+ * 用户随后在侧栏提问时，这条注释连同原文一起发给主程序。
+ */
+async function addOnwardToConversation({ messageId, text, startOffset, endOffset, sourceText }) {
+  const bookId = currentBookId()
+  if (!bookId) throw Error('请先打开一本书')
+  if (!Number.isSafeInteger(Number(messageId))) throw Error('结果还没保存好，请稍等一秒再试')
+  const id = 'rc_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
+  await chrome.storage.local.set({ ['readingComment:' + id]: { conversation: bookId, annotation: {
+    id, text, comment: '',
+    source: { messageId: Number(messageId), startOffset, endOffset, text: sourceText, format: 'onward-handoff-v1' },
+  } } })
+  toast('已加入侧栏待发送注释，可在侧栏写一句想法')
+}
+const onwardRuns = new Map()
+let selectedOnwardRun = ''
+const activeOnwardRuns = () => [...onwardRuns.values()].filter(run =>
+  run.bookId === currentBookId() && Date.now() - run.updatedAt < 300000)
+const onwardView = createOnwardProgress({
+  getActiveRuns: activeOnwardRuns,
+  onSelectRun: runId => {
+    const run = onwardRuns.get(runId)
+    if (run) { selectedOnwardRun = runId; onwardView.update(run) }
+  },
+  onStopRun: run => stopPendingReading({ bookId: run.bookId, timestamp: run.turnTs }),
+  container: document.body, getBookId: currentBookId, mountResult: mountReadingResult,
+  onDelete: deleteOnwardResult, onError: message => toast(message, true),
+  onAddToConversation: addOnwardToConversation,
+  getPage: page => state.pages[page - 1], resolveAnchor,
+  onResume: anchors => { if (anchors?.length) scrollToAnchor(anchors[0], anchors) },
+  // 页边轨道/起点小旗被点：读到哪儿就带用户看哪儿（2026-12-10 用户要的"点线即到"）
+  onJump: anchor => { if (anchor) scrollToAnchor(anchor) },
+  // 打开历史自有代读的结果卡时，让阅读器把页边所有已完成读数重画一遍
+  onMarksChanged: () => renderReadingMarks(),
+  // 悬停页边轨道/小旗：临时把这条代读的**精确范围**标在正文上
+  onPreview: anchors => { if (anchors) setReadingPreview(anchors); else clearReadingPreview() },
+  // 展开/收起会改变结果块高度，覆盖位置要按新高度重算一次，否则会盖住不该盖的那行。
+  onResize: () => { for (const page of state.pages) syncReadingInset(page) },
+  // 页边小旗互相避让（段落代读 × 自主代读重叠时上下错开）
+  onLayout: layoutAiFlags,
+})
+function updateOnwardRun(data) {
+  if (!data || data.bookId !== currentBookId()) return
+  const existing = onwardRuns.get(data.runId)
+  if (existing && existing.updatedAt > data.updatedAt) return
+  const finished = ['done', 'stopped', 'error'].includes(data.phase)
+  if (finished) onwardRuns.delete(data.runId)
+  else onwardRuns.set(data.runId, data)
+  if (!selectedOnwardRun || data.runId === selectedOnwardRun || !onwardRuns.has(selectedOnwardRun)) {
+    const next = finished ? activeOnwardRuns()[0] || data : data
+    selectedOnwardRun = next.runId
+    onwardView.update(next)
+  } else {
+    onwardView.render()
+  }
+}
+async function restoreOnwardProgress() {
+  const bookId = currentBookId()
+  if (!bookId) return
+  try {
+    const data = await receiverJson('/onward-progress?all&bookId=' + encodeURIComponent(bookId))
+    for (const run of Array.isArray(data) ? data : [data]) updateOnwardRun(run)
+  } catch {}
+}
+
+function removeReadingMarks(id) {
+  state.readings = state.readings.filter(reading => reading.id !== Number(id))
+  state.readingsAt = 0
+  renderReadingMarks()
+}
+
+window.addEventListener('coread-reading-deleted', event => {
+  removeReadingMarks(event.detail.id)
+  refreshReadings('deleted', { force: true })
+})
+
+/** 这条代读覆盖了哪几页（老结果还在往后找页时写“起”，不假装已经覆盖完）。 */
+function readingPageSpan(reading) {
+  const pages = (reading.anchors || []).map(anchor => Number(anchor.page)).filter(Number.isInteger)
+  if (!pages.length) return ''
+  const from = Math.min(...pages)
+  const to = Math.max(...pages)
+  return from === to ? `第 ${from} 页${reading.anchorsPartial ? '起' : ''}` : `第 ${from}–${to} 页`
+}
+
+function readingSummaryText(reading) {
+  const chars = Number(reading.chars) || 0
+  return [chars ? `覆盖 ${chars.toLocaleString('zh-CN')} 字符` : '', readingPageSpan(reading)]
+    .filter(Boolean).join(' · ')
+}
+
+function readingFlagTitle(reading) {
+  return ['AI 代读', readingSummaryText(reading), '点击查看结果'].filter(Boolean).join(' · ')
+}
+
+/**
+ * 代读小旗：一段代读只有一个入口，放在页边括号的起点。
+ * 「×」只收起小旗，不删结果；页边虚线仍然可以点开结果。
+ * 找不到页内锚点的老结果用右下角浮旗兜底（由 renderReadingFallback 创建）。
+ */
+function readingFlag(reading, { floating = false } = {}) {
+  const wrap = document.createElement('div')
+  wrap.className = 'rd-ai-flag-wrap' + (floating ? ' is-floating' : '')
+  wrap.dataset.readingId = String(reading.id)
+  const flag = document.createElement('button')
+  flag.type = 'button'
+  flag.className = 'rd-ai-flag'
+  flag.title = readingFlagTitle(reading)
+  flag.setAttribute('aria-label', readingFlagTitle(reading))
+  const chars = Number(reading.chars) || 0
+  const pageSpan = readingPageSpan(reading)
+  flag.innerHTML = '<b>AI 代读</b>'
+    + '<span>' + (chars ? chars.toLocaleString('zh-CN') + ' 字' : '已读') + '</span>'
+    + (pageSpan ? '<span>' + pageSpan + '</span>' : '')
+  flag.addEventListener('click', () => openReading(reading.id))
+  wrap.appendChild(flag)
+  // 不再给"已完成"的小旗加 ×：× 看起来像关闭/删除，实际只是把标签藏起来、
+  // 括号还在，而且没有恢复入口（2026-12-11 用户反馈这个产品逻辑奇怪）。
+  // 要移除标记就删除这条代读（结果页的 ⋯ → 删除），括号和小旗一起消失。
+  return wrap
+}
+
+/** 老结果一条锚点都没找回来：右下角留一枚浮旗，结果至少还有入口。 */
+function renderReadingFallback() {
+  if (state.readingFallback) { state.readingFallback.remove(); state.readingFallback = null }
+  if (!hasBook()) return
+  const missing = state.readings.filter(reading => !reading.anchors.length)
+  const reading = missing.at(-1)
+  if (!reading) return
+  const wrap = readingFlag(reading, { floating: true })
+  wrap.title = readingFlagTitle(reading) + ' · 还没能在书页里定位'
+  document.body.appendChild(wrap)
+  state.readingFallback = wrap
+}
+
+/**
+ * 固定范围代读正在读：页边同一套闭合括号，但起点小旗写「AI 正在读 · 5/19」。
+ * 只有用户在 PDF 里点过「选段代读」、且 agent 真的开始逐段读（step=reading）后才出现；
+ * 读完成/失败后立刻换成正式结果标记，不在页面上留下一个假的进度条。
+ */
+function finishPendingReading(data) {
+  for (const pending of state.pendingReadings.values()) {
+    if (pending.id === Number(data.replyTo)) state.pendingReadings.delete(pending.timestamp)
+  }
+}
+
+function drawPendingReading() {
+  for (const pending of state.pendingReadings.values()) drawPendingReadingTask(pending)
+}
+
+function drawPendingReadingTask(pending) {
+  if (!pending || pending.bookId !== currentBookId()) return
+  if (!Array.isArray(pending.anchors) || !pending.anchors.length) return
+  if (Date.now() - (pending.at || 0) > 5 * 60 * 1000) { state.pendingReadings.delete(pending.timestamp); return }
+  const groups = readingPageGroups({ anchors: pending.anchors })
+  if (!groups.length) return
+  const startPage = pending.anchors[0].page
+  const progress = pending.progress
+  const label = progress && progress.total
+    ? (Number(progress.done) || 0) + '/' + progress.total
+    : '准备中'
+  const detail = progress?.title || ''
+  for (const group of groups) {
+    const rect = group.rect
+    const railLeft = Math.max(4, Math.round(group.left - 20))
+    const rail = document.createElement('span')
+    rail.className = 'rd-ai-rail is-pending'
+    rail.setAttribute('aria-hidden', 'true')
+    rail.style.left = pagePercentClamp(group.left, rect, -20, 4, 'width') || railLeft + 'px'
+    rail.style.top = pagePercent(Math.round(group.top), rect) || Math.round(group.top) + 'px'
+    rail.style.height = pagePercent(Math.max(2, Math.round(group.bottom - group.top)), rect) || Math.max(2, Math.round(group.bottom - group.top)) + 'px'
+    rail.addEventListener('mouseenter', () => setReadingPreview(pending.anchors))
+    rail.addEventListener('mouseleave', clearReadingPreview)
+    readingLayerOf(group.page).appendChild(rail)
+    if (group.pageNum !== startPage) continue
+    const wrap = document.createElement('div')
+    wrap.className = 'rd-ai-flag-wrap'
+    const flag = document.createElement('div')
+    flag.className = 'rd-ai-flag is-static is-pending'
+    flag.title = ['AI 正在读', label, detail].filter(Boolean).join(' · ')
+    const name = document.createElement('b')
+    name.textContent = 'AI 正在读'
+    const meta = document.createElement('span')
+    meta.textContent = label
+    flag.append(name, meta)
+    // 「停止这次代读」写成文字按钮，不再用和"关闭/删除"同形的 ×：
+    // 同一个 × 在一处是停止任务、在另一处是关闭标签，语义容易混（2026-12-11 用户反馈）。
+    const stop = document.createElement('button')
+    stop.type = 'button'
+    stop.className = 'rd-ai-flag-stop'
+    stop.textContent = '停止'
+    stop.title = '停止这次代读'
+    stop.setAttribute('aria-label', '停止这次代读')
+    flag.appendChild(stop)
+    // 窄旗会重建 innerHTML，点击用事件代理挂在 flag 上，停止按钮仍能生效
+    flag.addEventListener('click', event => {
+      if (!event.target?.closest?.('.rd-ai-flag-stop')) return
+      event.stopPropagation()
+      stopPendingReading(pending)
+    })
+    wrap.appendChild(flag)
+    placeAiFlag(wrap, flag, {
+      pageRect: rect, textLeft: group.left, top: Math.max(2, Math.round(group.top) - 2),
+      sideOffset: -120, railOffset: -20, narrowText: '正在读',
+      narrowHtml: '<b>正在读</b><button type="button" class="rd-ai-flag-stop">停止</button>',
+    })
+    readingLayerOf(group.page).appendChild(wrap)
+    alignFlagConnector(wrap, group.top, rect)
+  }
+}
+
+
+function openReading(id) {
+  const bookId = currentBookId()
+  const deck = globalThis.CoreadReadingDeck
+  if (deck?.open) {
+    const result = deck.open(Number(id), bookId)
+    if (result?.ok) return
+    if (result?.error) { toast(result.error, true); return }
+  }
+  if (!canMessage()) { toast('当前页面无法打开代读结果，请从 CoRead 阅读器里重试。', true); return }
+  // 同页叠放功能没加载（例如扩展刚更新过）：用后台那条老通道再试一次，并给出刷新提示
+  chrome.runtime.sendMessage({ action: 'openGuidedReadingInPlace', messageId: Number(id), bookId })
+    .then(result => { if (!result?.ok) throw Error(result?.error || '当前页未能展示代读结果。') })
+    .catch(e => toast(String(e.message || e), true))
+}
+
+/** 停止固定范围代读：写 receiver 的 session-stop 信号，同时撤掉页边「正在读」。 */
+async function stopPendingReading(pending) {
+  const conv = pending?.bookId || currentBookId()
+  const targetTs = Number(pending?.timestamp) || 0
+  if (!targetTs) return
+  try {
+    const response = await fetch(RECEIVER_URL + '/session-stop', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conv, targetTs }),
+    })
+    if (!response.ok) throw Error('停止请求未送达')
+  } catch {
+    toast('未能停止这次代读，请重试', true)
+    return
+  }
+  state.pendingReadings.delete(targetTs)
+  renderReadingMarks()
+  toast('已停止这次代读')
+}
+
+function readingLayerOf(page) {
+  if (!page.readingLayer) {
+    const layer = document.createElement('div')
+    layer.className = 'rd-readings'
+    layer.setAttribute('aria-label', 'AI 代读页边标记')
+    page.wrap.appendChild(layer)
+    page.readingLayer = layer
+  }
+  return page.readingLayer
+}
+
+// ── 老结果：按原文找回覆盖范围（2026-12）──────────────────────────────────
+/**
+ * 本功能上线前生成的代读没有存锚点；另一条常见路径是“重试旧的失败提问”，
+ * 重试沿用了当时那条请求，也不会带上新锚点。这类结果如果直接按“没有锚点”处理，
+ * 标签只能悬在屏幕角落，看不出它对应哪段原文——用户实报的正是这个。
+ *
+ * 补救办法：结果里存着这次的完整原文（`sourceText`），拿它在**已经渲染出来的书页**
+ * 里按去空白后的文字找回起止。只在能完整对上整段原文时才标，对不上就不猜。
+ * 找到后缓存在本机，下一次打开这本书不必再找。
+ */
+function readingAnchorCacheKey() {
+  return state.hash ? READING_ANCHOR_CACHE + state.hash : ''
+}
+
+function readReadingAnchorCache() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(readingAnchorCacheKey()) || '{}')
+    return raw && typeof raw === 'object' ? raw : {}
+  } catch { return {} }
+}
+
+function saveReadingAnchors(reading) {
+  try {
+    const cache = readReadingAnchorCache()
+    cache[reading.id] = reading.anchors
+    const keys = Object.keys(cache)
+    for (const key of keys.slice(0, Math.max(0, keys.length - 50))) delete cache[key]
+    localStorage.setItem(readingAnchorCacheKey(), JSON.stringify(cache))
+  } catch {}
+}
+
+/** 一页文字层的纯文字与去空白版（与老引用兜底共用同一份缓存，见 anchorOfTextOnPage）。 */
+function pagePlainTextOf(page) {
+  if (!page || !page.layer) return null
+  if (page.plainText === undefined) {
+    const spans = pageTextIndex(page.layer).spans
+    page.plainText = spans.map(s => s.textContent || '').join('')
+    page.compactText = compactRefText(page.plainText)
+  }
+  return page.plainText
+}
+
+/** 从某一页的某个紧凑偏移开始，把完整原文一段段铺到后续页上；对不上就放弃。 */
+function walkReadingAnchors(startPage, startAt, want) {
+  const anchors = []
+  let remaining = want
+  let compactAt = startAt
+  let num = startPage.num
+  while (remaining.length) {
+    const page = state.pages[num - 1]
+    // 后续页还没渲染：先把已经对上的这一段交出去，等它渲染后再接着找；
+    // 不能因为“后面还没画”就把起点也不标——那样标签又只能悬在屏幕角落。
+    if (!page || !page.layer || !page.rendered) return anchors.length ? { anchors, complete: false } : null
+    const plain = pagePlainTextOf(page)
+    if (plain === null) return anchors.length ? { anchors, complete: false } : null
+    const available = page.compactText.length - compactAt
+    if (available <= 0) { num++; compactAt = 0; continue }
+    const take = Math.min(remaining.length, available)
+    if (page.compactText.slice(compactAt, compactAt + take) !== remaining.slice(0, take)) return null
+    const start = rawOffsetOfCompact(plain, compactAt)
+    const end = rawOffsetOfCompact(plain, compactAt + take)
+    if (start < 0 || end <= start) return null
+    anchors.push({ page: page.num, start, end })
+    remaining = remaining.slice(take)
+    num++
+    compactAt = 0
+  }
+  return { anchors, complete: true }
+}
+
+/**
+ * 在已渲染的页里找回这段原文的起止。
+ *
+ * 先找一段较长的开头（160 字）以减少同文误命中；开头正好跨页时退到 64 字。
+ * 找到候选页后**必须把整段原文逐页对上**才返回——只对上开头就把线画到别处，
+ * 比不画更坏。后续页还没渲染就先返回 null，等 renderPage 之后的 refreshHighlights 再试。
+ */
+function locateReadingAnchors(sourceText) {
+  const want = compactRefText(sourceText)
+  if (want.length < 8) return null
+  const prefixes = [...new Set([want.slice(0, 160), want.slice(0, 64)])].filter(p => p.length >= 8)
+  const current = Math.max(1, currentPage() || 1)
+  const candidates = state.pages
+    .filter(p => p.layer && p.rendered)
+    .sort((a, b) => Math.abs(a.num - current) - Math.abs(b.num - current) || a.num - b.num)
+  for (const prefix of prefixes) {
+    for (const candidate of candidates) {
+      if (pagePlainTextOf(candidate) === null) continue
+      let at = candidate.compactText.indexOf(prefix)
+      let tries = 0
+      while (at >= 0 && tries < 4) {
+        const found = walkReadingAnchors(candidate, at, want)
+        if (found?.anchors?.length) return found
+        at = candidate.compactText.indexOf(prefix, at + 1)
+        tries++
+      }
+    }
+  }
+  return null
+}
+
+/** 找回锚点是否有变化（部分找回时避免每 400ms 重画一次）。 */
+function sameReadingAnchors(a, b) {
+  if (a.length !== b.length) return false
+  return a.every((anchor, i) => anchor.page === b[i].page && anchor.start === b[i].start && anchor.end === b[i].end)
+}
+
+/** 给还没锚点（或只找回了部分页）的老结果找回范围；节流，避免每次页面渲染都全量扫一遍。 */
+function recoverReadingAnchors() {
+  if (!hasBook()) return false
+  const pending = state.readings.filter(reading => reading.sourceText && (reading.anchorsPartial || !reading.anchors.length))
+  if (!pending.length) return false
+  const now = Date.now()
+  if (now - (state.readingLocateAt || 0) < 400) return false
+  state.readingLocateAt = now
+  let changed = false
+  for (const reading of pending) {
+    const found = locateReadingAnchors(reading.sourceText)
+    if (!found?.anchors?.length) continue
+    const different = !sameReadingAnchors(reading.anchors, found.anchors)
+    reading.anchors = found.anchors
+    reading.anchorsPartial = !found.complete
+    if (found.complete) {
+      reading.sourceText = ''   // 找回之后不再需要整篇原文占内存
+      saveReadingAnchors(reading)
+      changed = true
+    } else if (different) changed = true
+  }
+  return changed
+}
+
+/**
+ * 把一条代读的覆盖范围按页合并成「页边括号」需要的数据：
+ * 每页一条竖向范围（top/bottom）和文字左边界；跨页时代读数在一个页面只占一段。
+ */
+function readingPageGroups(reading) {
+  const byPage = new Map()
+  for (const anchor of reading.anchors || []) {
+    const page = state.pages[Number(anchor.page) - 1]
+    if (!page || !page.layer) continue
+    const range = resolveAnchor(anchor)
+    if (!range) continue
+    let lines
+    let pageRect
+    try {
+      pageRect = page.wrap.getBoundingClientRect()
+      lines = readingLineRects(range, pageRect)
+    } catch { continue }
+    if (!lines.length) continue
+    const group = byPage.get(anchor.page) || { page, pageNum: Number(anchor.page), lines: [], rect: pageRect }
+    group.lines.push(...lines)
+    byPage.set(anchor.page, group)
+  }
+  return [...byPage.values()].map(group => {
+    const top = Math.min(...group.lines.map(line => line.top))
+    const bottom = Math.max(...group.lines.map(line => line.top + line.height))
+    const left = Math.min(...group.lines.map(line => line.left))
+    return { ...group, top, bottom, left }
+  }).sort((a, b) => a.pageNum - b.pageNum)
+}
+
+/**
+ * 页边小旗互斥：段落代读、正在读、自主代读结果可能在同一页的同一高度，
+ * 叠在一起会互相压住。按 top 排序，后一枚撞上前一枚时往下错开。
+ *
+ * 小旗的纵向位置现在是**百分比**（页面缩放时自动跟随，见 reading-line-geometry.js），
+ * 所以这里不能再用 parseFloat(style.top) 当像素用：先按 dataset 里的像素基线算出
+ * 各自的真实位置，避让的偏移量再用 calc(百分比 + 像素) 叠上去。
+ */
+function layoutAiFlags() {
+  for (const page of state.pages) {
+    const pageRect = page.wrap?.getBoundingClientRect()
+    const pageHeight = Number(pageRect?.height) || 0
+    const flags = [...(page.wrap?.querySelectorAll('.rd-ai-flag-wrap') || [])].filter(el => !el.hidden)
+    // 先把上一轮推开的偏移清掉，量出来的高度/基线才是这一轮的
+    for (const el of flags) {
+      el.style.top = el.dataset.topPct
+        ? Number(el.dataset.topPct).toFixed(3) + '%'
+        : (Number(el.dataset.topPx) || 0) + 'px'
+    }
+    const items = flags.map(el => {
+      const topPx = el.dataset.topPct && pageHeight
+        ? Number(el.dataset.topPct) / 100 * pageHeight
+        : Number(el.dataset.topPx) || 0
+      return { el, base: topPx, height: el.offsetHeight || 0 }
+    }).sort((a, b) => a.base - b.base)
+    let floor = -Infinity
+    for (const item of items) {
+      let top = item.base
+      if (item.height && top < floor + 6) top = floor + 6
+      const push = Math.round(top - item.base)
+      if (push > 0) {
+        if (item.el.dataset.topPct && pageHeight) {
+          item.el.style.top = `calc(${Number(item.el.dataset.topPct).toFixed(3)}% + ${push}px)`
+        } else {
+          item.el.style.top = Math.round(item.base + push) + 'px'
+        }
+        // 旗子被推开，但连接线仍要指回原来的起点行
+        item.el.style.setProperty('--rd-ai-line-shift', -push + 'px')
+      } else {
+        item.el.style.removeProperty('--rd-ai-line-shift')
+      }
+      if (item.height) floor = Math.max(floor, top + item.height)
+    }
+  }
+}
+
+/**
+ * 悬停页边轨道/小旗时，把这条代读的**精确范围**临时标在正文上（行内起止也能看见）。
+ *
+ * 为什么需要它（2026-12-10 用户指出）：页边竖线只能表达"覆盖了哪几行"，
+ * 而选段可能从一行中间开始、到另一行中间结束；锚点里的字符偏移才是真范围。
+ * 精确范围如果常驻在正文上，又会和读者的绿色划线抢眼——所以只在悬停/聚焦时出现。
+ */
+function setReadingPreview(anchors) {
+  if (!window.CSS || !CSS.highlights) return
+  const ranges = []
+  for (const anchor of anchors || []) {
+    const range = resolveAnchor(anchor)
+    if (range) ranges.push(range)
+  }
+  if (ranges.length) CSS.highlights.set('rd-ai-preview', new Highlight(...ranges))
+  else CSS.highlights.delete('rd-ai-preview')
+}
+function clearReadingPreview() {
+  if (window.CSS && CSS.highlights) CSS.highlights.delete('rd-ai-preview')
+}
+
+function renderReadingMarks() {
+  onwardView.render()
+  clearReadingPreview()
+  // 老结果没有锚点：先从书页文字里把范围找回来，再画
+  recoverReadingAnchors()
+  for (const page of state.pages) {
+    page.readingLayer?.replaceChildren()
+    syncReadingInset(page)
+  }
+  if (state.readingFallback) { state.readingFallback.remove(); state.readingFallback = null }
+  for (const reading of state.readings) {
+    if (!reading.anchors.length) continue
+    const groups = readingPageGroups(reading)
+    if (!groups.length) continue
+    const startPage = reading.anchors[0].page
+    for (const group of groups) {
+      const rect = group.rect
+      const railLeft = Math.max(4, Math.round(group.left - 20))
+      const rail = document.createElement('button')
+      rail.type = 'button'
+      rail.className = 'rd-ai-rail'
+      rail.dataset.readingId = String(reading.id)
+      // 纵向用百分比：页面被缩放时标记跟着页面盒子一起走，不需要"重画一次"（见 reading-line-geometry）
+      rail.style.left = pagePercentClamp(group.left, rect, -20, 4, 'width') || railLeft + 'px'
+      rail.style.top = pagePercent(Math.round(group.top), rect) || Math.round(group.top) + 'px'
+      rail.style.height = pagePercent(Math.max(2, Math.round(group.bottom - group.top)), rect) || Math.max(2, Math.round(group.bottom - group.top)) + 'px'
+      const label = [reading.title || 'AI 代读', readingSummaryText(reading), '点击查看结果']
+        .filter(Boolean).join(' · ')
+      rail.title = label
+      rail.setAttribute('aria-label', '查看代读结果：' + (reading.title || 'AI 代读'))
+      rail.addEventListener('click', event => {
+        event.preventDefault()
+        event.stopPropagation()
+        openReading(reading.id)
+      })
+      // 悬停/聚焦：临时标出精确范围（行内起止），移开就撤
+      const preview = () => setReadingPreview(reading.anchors)
+      rail.addEventListener('mouseenter', preview)
+      rail.addEventListener('mouseleave', clearReadingPreview)
+      rail.addEventListener('focus', preview)
+      rail.addEventListener('blur', clearReadingPreview)
+      readingLayerOf(group.page).appendChild(rail)
+
+      if (group.pageNum === startPage) {
+        const flag = readingFlag(reading)
+        placeAiFlag(flag, flag.querySelector('.rd-ai-flag'), {
+          pageRect: rect, textLeft: group.left, top: Math.max(2, Math.round(group.top) - 2),
+          sideOffset: -120, railOffset: -20, narrowText: '代读',
+        })
+        readingLayerOf(group.page).appendChild(flag)
+        // 连接线对准这枚括号的顶端（不是旗子自己的一半高度处）
+        alignFlagConnector(flag, group.top, rect)
+        flag.addEventListener('mouseenter', preview)
+        flag.addEventListener('mouseleave', clearReadingPreview)
+      }
+    }
+  }
+  drawPendingReading()
+  renderOnwardHistory()
+  renderReadingFallback()
+  layoutAiFlags()
+}
+
+/**
+ * 已完成、但当前不由页边进度显示的自主代读：把它的覆盖范围也画出来。
+ *
+ * 为什么要有这一层（2026-12-10 用户实报）：页边进度一次只跟"最新一条"自主代读；
+ * 从下一段再点一次「从这里替我读」时，上一条已完成的标记会整条消失，看着像被新的一次
+ * "顶没"了。已完成的范围本应像段落代读一样留在书上，所以这里补画：开口实线轨道 +
+ * 起点旁的「AI 代读结果 · 查看」小旗，点它打开那一条的结果卡。
+ * 当前正由页边进度画的那条要跳过（由 marksResultId 告知），否则同一范围会画两遍。
+ */
+function renderOnwardHistory() {
+  const activeId = Number(onwardView.marksResultId?.() || 0)
+  for (const reading of state.onwardHistory) {
+    if (Number(reading.id) === activeId) continue
+    const groups = readingPageGroups(reading)
+    if (!groups.length) continue
+    const openSaved = (event) => {
+      event?.preventDefault?.()
+      event?.stopPropagation?.()
+      onwardView.openSaved(reading)
+    }
+    const startPage = reading.anchors[0].page
+    for (const group of groups) {
+      const rect = group.rect
+      const rail = document.createElement('button')
+      rail.type = 'button'
+      rail.className = 'rd-ai-rail is-onward is-history'
+      rail.title = '查看这条自主代读结果'
+      rail.setAttribute('aria-label', '查看这条自主代读结果')
+      rail.style.left = pagePercentClamp(group.left, rect, -32, 2, 'width') || Math.max(2, Math.round(group.left - 32)) + 'px'
+      rail.style.top = pagePercent(Math.round(group.top), rect) || Math.round(group.top) + 'px'
+      rail.style.height = pagePercent(Math.max(2, Math.round(group.bottom - group.top)), rect) || Math.max(2, Math.round(group.bottom - group.top)) + 'px'
+      rail.addEventListener('click', openSaved)
+      const preview = () => setReadingPreview(reading.anchors)
+      rail.addEventListener('mouseenter', preview)
+      rail.addEventListener('mouseleave', clearReadingPreview)
+      rail.addEventListener('focus', preview)
+      rail.addEventListener('blur', clearReadingPreview)
+      readingLayerOf(group.page).appendChild(rail)
+
+      if (group.pageNum !== startPage) continue
+      // 起点实心点：和"当前正在读"的轨道保持同一套形状语言（2026-12-10 用户实报缺了圆点）
+      const dot = document.createElement('span')
+      dot.className = 'rd-ai-dot'
+      dot.setAttribute('aria-hidden', 'true')
+      dot.style.left = pagePercentClamp(group.left, rect, -35, 0, 'width') || Math.max(0, Math.round(group.left - 32) - 3) + 'px'
+      dot.style.top = pagePercentOffset(Math.round(group.top), rect, -4) || (Math.round(group.top) - 4) + 'px'
+      readingLayerOf(group.page).appendChild(dot)
+
+      const wrap = document.createElement('div')
+      wrap.className = 'rd-ai-flag-wrap'
+      const flag = document.createElement('button')
+      flag.type = 'button'
+      flag.className = 'rd-ai-flag is-result is-history'
+      flag.title = '查看这条自主代读结果'
+      flag.setAttribute('aria-label', '查看这条自主代读结果')
+      flag.innerHTML = '<b>AI 代读结果</b><span>查看</span>'
+      flag.addEventListener('click', openSaved)
+      wrap.appendChild(flag)
+      placeAiFlag(wrap, flag, {
+        pageRect: rect, textLeft: group.left, top: Math.max(2, Math.round(group.top) - 2),
+        sideOffset: -132, railOffset: -32, narrowText: '查看结果',
+      })
+      readingLayerOf(group.page).appendChild(wrap)
+      alignFlagConnector(wrap, group.top, rect)
+      flag.addEventListener('mouseenter', preview)
+      flag.addEventListener('mouseleave', clearReadingPreview)
+    }
+  }
+}
+
+function readingPayload(value) {
+  const id = Number(value?.id)
+  if (!Number.isSafeInteger(id) || id <= 0) return null
+  return {
+    id,
+    createdAt: Number(value.createdAt) || 0,
+    title: String(value.title || '代读'),
+    scope: String(value.scope || ''),
+    chars: Math.max(0, Number(value.chars) || 0),
+    anchors: normalizeReadingAnchors(value.anchors),
+    // 老结果只找回了部分页时为 true：后续页渲染出来后还要接着找（见 recoverReadingAnchors）
+    anchorsPartial: false,
+    // 老结果没有锚点时接收端会把原文带回来（有锚点的不带），用于在书页里找回范围
+    sourceText: typeof value.sourceText === 'string' ? value.sourceText : '',
+    sections: Array.isArray(value.sections)
+      ? value.sections.filter(s => s && (s.kind === 'read' || s.kind === 'pass')).map(s => ({ kind: s.kind, from: Number(s.from) || 0, to: Number(s.to) || 0 }))
+      : [],
+  }
+}
+
+/**
+ * 这本书有哪些已完成的代读。打开书、页面重新可见、事件流报来新结果时各拉一次。
+ * 失败不清空已有标记：接收端可能刚重启（与 refreshRefs 同一个取舍），退避重试。
+ */
+async function refreshReadings(reason, opts = {}) {
+  if (!hasBook()) return false
+  const now = Date.now()
+  if (!opts.force && reason !== 'open' && state.readingsAt && now - state.readingsAt < READINGS_TTL_MS) return false
+  state.readingsAt = now
+  const bookId = currentBookId()
+  try {
+    const response = await fetch(RECEIVER_URL + '/guided-readings?bookId=' + encodeURIComponent(bookId), { cache: 'no-store' })
+    if (!response.ok) throw new Error('HTTP ' + response.status)
+    const data = await response.json()
+    if (!Array.isArray(data?.readings)) throw new Error('返回格式不对')
+    // 请求期间换了书：这份结果属于上一本，不能画到这一本上
+    if (!hasBook() || currentBookId() !== bookId) return false
+    const handoffs = data.readings.filter(reading => reading.scope === 'onward')
+    // 保留**全部**已完成的自主代读：页边进度只画最新一条，但旧范围不能因此消失
+    //（2026-12-10 用户实报：从下一段再点一次「从这里替我读」，上一段的标记被顶没）。
+    state.onwardHistory = handoffs.map(reading => {
+      const id = Number(reading.id)
+      const anchors = normalizeReadingAnchors(reading.anchors)
+      if (!Number.isSafeInteger(id) || id <= 0 || !anchors.length) return null
+      return {
+        id,
+        createdAt: Number(reading.createdAt) || 0,
+        runId: String(reading.runId || ''),
+        content: String(reading.content || ''), handoff: reading.handoff,
+        resume: normalizeReadingAnchors(reading.resume?.anchors),
+        anchors,
+      }
+    }).filter(Boolean).sort((a, b) => (a.createdAt - b.createdAt) || (a.id - b.id))
+    const latest = handoffs.at(-1)
+    if (latest) onwardView.update({ bookId, phase: 'done', runId: latest.runId || 'saved:' + latest.id,
+      updatedAt: latest.createdAt, resultId: latest.id, current: [], passed: latest.anchors || [],
+      resume: latest.resume?.anchors || [], summary: latest.content || '', handoff: latest.handoff })
+    const previous = new Map(state.readings.map(reading => [reading.id, reading]))
+    state.readings = data.readings.filter(reading => reading.scope !== 'onward').map(readingPayload).filter(Boolean)
+      .sort((a, b) => (a.createdAt - b.createdAt) || (a.id - b.id))
+    // 服务端仍没锚点、但本页已经找回了一部分：沿用，别因为一次刷新把标好的范围丢掉
+    for (const reading of state.readings) {
+      if (reading.anchors.length) continue
+      const old = previous.get(reading.id)
+      if (!old?.anchors?.length) continue
+      reading.anchors = old.anchors
+      reading.anchorsPartial = old.anchorsPartial
+      reading.sourceText = old.anchorsPartial ? (reading.sourceText || old.sourceText) : ''
+    }
+    // 以前找回过的老结果锚点：直接从本机缓存补上，免得每次打开书都重新扫一遍书页
+    const cached = readReadingAnchorCache()
+    for (const reading of state.readings) {
+      if (reading.anchors.length) continue
+      const anchors = normalizeReadingAnchors(cached[reading.id])
+      if (anchors.length) { reading.anchors = anchors; reading.anchorsPartial = false; reading.sourceText = '' }
+    }
+    state.readingsFail = 0
+    refreshHighlights()
+    return true
+  } catch (e) {
+    if (hasBook() && currentBookId() === bookId) state.readingsAt = 0
+    scheduleReadingsRetry(reason)
+    return false
+  }
+}
+
+function scheduleReadingsRetry(reason) {  const n = (state.readingsFail = (state.readingsFail || 0) + 1)
+  if (n > READINGS_RETRY_MAX) return
+  clearTimeout(state.readingsTimer)
+  state.readingsTimer = setTimeout(() => {
+    state.readingsTimer = null
+    if (hasBook()) refreshReadings('retry:' + (reason || '') + '#' + n, { force: true })
+  }, Math.min(8000, 800 * Math.pow(2, n - 1)))
+}
+
+/**
+ * 直接订阅接收端的事件流，等新结果落库。
+ *
+ * 为什么不靠侧栏转发：代读可能在侧栏关着的时候完成（用户在书里继续读），
+ * 而阅读器自己开着就能收到——这条通道与侧栏无关，谁先连上谁先知道。
+ */
+async function replyOnwardPage(request) {
+  const doc = state.doc
+  const bookId = currentBookId()
+  try {
+    const result = await readOnwardChunk(request, { totalPages: doc?.numPages || 0, pageTextAt })
+    if (doc !== state.doc || bookId !== currentBookId()) throw Error('阅读器已切换书籍，请重新发起代读。')
+    await receiverJson('/reader-onward', { method: 'POST', body: JSON.stringify({
+      action: 'reply', id: request.id, bookId, ...result,
+    }) })
+  } catch (e) {
+    await receiverJson('/reader-onward', { method: 'POST', body: JSON.stringify({
+      action: 'reply', id: request.id, bookId, error: e.message,
+    }) }).catch(() => {})
+  }
+}
+
+function connectReadingEvents() {
+  if (state.readingEventSource || typeof EventSource === 'undefined') return
+  try {
+    const source = new EventSource(RECEIVER_URL + '/events')
+    state.readingEventSource = source
+    source.onmessage = (event) => {
+      let data
+      try { data = JSON.parse(event.data) } catch { return }
+      // 固定范围代读的逐段进度：只有用户刚在 PDF 里点过「选段代读」才认，
+      // 画在页边（和自主代读的进度卡完全分开）。
+      if (data?.type === 'agent-state') {
+        const pending = state.pendingReadings.get(Number(data.turnTs))
+        if (data.step === 'reading' && pending && pending.bookId === data.bookKey) {
+          pending.progress = {
+            done: Number(data.done) || 0, total: Number(data.total) || 0,
+            title: String(data.title || ''),
+          }
+          pending.at = Date.now()
+          renderReadingMarks()
+        }
+        return
+      }
+      if (data?.type === 'onward-progress') {
+        updateOnwardRun(data)
+        return
+      }
+      if (data?.type === 'reader-onward') {
+        if (data.bookId === currentBookId()) replyOnwardPage(data)
+        return
+      }
+      if (data.type === 'readings-changed' && data.bookKey === currentBookId()) {
+        if (data.deletedId) onwardView.removeResult(data.deletedId, data.runId)
+        refreshReadings('manage-event', { force: true }); return
+      }
+      if (data?.type !== 'message' || !hasBook()) return
+      if (data.readingTask && data.failed && data.bookKey === currentBookId()) {
+        finishPendingReading(data)
+        renderReadingMarks()
+        toast('代读未完成：' + String(data.content || '').replace(/^⚠️\s*/, ''), true); return
+      }
+      if (data.role !== 'assistant' || !data.guidedReading) return
+      if (String(data.bookKey || '') !== currentBookId()) return
+      finishPendingReading(data)
+      refreshReadings('event', { force: true })
+    }
+    // 断线由 EventSource 自己重连；这里不把一次网络错误当成功能失败
+    source.onopen = () => restoreOnwardProgress()
+    source.onerror = () => {}
+  } catch {}
 }
 
 /** 点页面上某处时命中哪一条译文：图片条目按页内比例，文字条目按锚点矩形 */
@@ -3402,7 +4363,7 @@ function onReaderClick(ev) {
   if (state.boxChoice) return
   if (ev.button !== 0) return
   const el = ev.target
-  if (el && el.closest && el.closest('button, a, input, textarea, .rd-tip, .rd-toc, .rd-del-box, #rd-toast')) return
+  if (el && el.closest && el.closest('button, a, input, textarea, .rd-tip, .rd-toc, .rd-del-box, #rd-toast, .rd-ai-rail, .rd-ai-flag-wrap')) return
   const sel = window.getSelection()
   if (sel && !sel.isCollapsed && String(sel.toString() || '').trim()) return
   if (els.scroll.contains(el)) clearLocateHighlight()
@@ -3658,6 +4619,9 @@ async function onReaderCommand(msg) {
    */
   if (type === 'locate') {
     if (msg.bookId && msg.bookId !== currentBookId()) return { ok: true, found: false, reason: 'wrong-book' }
+    if (Array.isArray(msg.anchors) && msg.anchors.length) {
+      return { ok: true, found: scrollToAnchor(msg.anchors[0], msg.anchors) }
+    }
     return locateRef(String(msg.text || ''))
   }
   // 快捷键由后台中继过来：侧栏有焦点时页面收不到按键，只能走这条路
@@ -4446,6 +5410,187 @@ els.notes.addEventListener('click', requestNotesOpen)
 els.tipTranslate.addEventListener('click', translateSelection)
 // 划词「设为引用」：不翻译，直接把选中的原文交给共读侧（2026-11）
 els.tipRef.addEventListener('click', () => { referenceSelection() })
+
+// ── 选段代读：贴着选择区的 popover（2026-12 三次反馈）──────────────────────
+// 之前是点按钮 → 拉出 Chrome 侧栏 → 侧栏里再盖一层模态。现在确认这一步留在书页上：
+// 小 popover 里放范围、目的、开始/取消；提交后进度回到页边，结果仍回页边。
+const READING_PURPOSE_PRESETS = {
+  conclusion: '我对具体细节不感兴趣，只想得到一个大概的结论；结论成立所需的关键前提和证据问题仍要保留。',
+  argument: '我想弄清作者的论证，关键推理处需要亲读；其余背景和例子可以带过。',
+}
+let _readingPop = null            // { hit, selectedText, returnFocus }
+let _readingPopMode = 'fixed'
+let _readingPopSubmitting = false
+
+function readingPopPresetsEl() {
+  return els.readingPop?.querySelector('.rd-reading-pop-presets') || null
+}
+
+function readingPopSetMode(mode) {
+  _readingPopMode = mode === 'onward' ? 'onward' : 'fixed'
+  for (const button of els.readingPopModes?.querySelectorAll('button') || []) {
+    button.setAttribute('aria-pressed', String(button.dataset.mode === _readingPopMode))
+  }
+  const presets = readingPopPresetsEl()
+  if (presets) presets.hidden = _readingPopMode === 'onward'
+  els.readingPopIntent.placeholder = _readingPopMode === 'onward'
+    ? '略过调查过程，讲到结果时交给我'
+    : '想了解什么，或希望略过什么（可选）'
+  els.readingPopNote.textContent = _readingPopMode === 'onward'
+    ? '从选中文字开始往后读，到适合你接手的地方停下。你会看到前情、停下的理由和接读原句。'
+    : '按内容划分片区，说明哪些可由 AI 概括带过、哪些值得亲读及其理由。'
+}
+
+function closeReadingPopover() {
+  if (!els.readingPop || els.readingPop.hidden) return
+  els.readingPop.hidden = true
+  const focus = _readingPop?.returnFocus
+  _readingPop = null
+  if (focus && document.contains(focus)) focus.focus({ preventScroll: true })
+}
+
+function positionReadingPopover(rect) {
+  if (!els.readingPop || !rect) return
+  els.readingPop.style.visibility = 'hidden'
+  els.readingPop.style.left = '0px'
+  els.readingPop.style.top = '0px'
+  const width = els.readingPop.offsetWidth
+  const height = els.readingPop.offsetHeight
+  let left = rect.left + Math.min(rect.width / 2, 24) - 12
+  left = Math.max(12, Math.min(left, innerWidth - width - 12))
+  let top = rect.bottom + 8
+  if (top + height > innerHeight - 12) top = rect.top - height - 8
+  top = Math.max(12, top)
+  els.readingPop.style.left = Math.round(left) + 'px'
+  els.readingPop.style.top = Math.round(top) + 'px'
+  els.readingPop.style.visibility = ''
+}
+
+function openReadingPopover(hit, selectedText, rect) {
+  if (!els.readingPop || !hit || !selectedText) return
+  _readingPop = { hit, selectedText, returnFocus: document.activeElement }
+  const anchors = Array.isArray(hit.anchors) ? hit.anchors : []
+  const pages = anchors.map(anchor => Number(anchor.page)).filter(Number.isInteger)
+  const pageText = pages.length
+    ? (Math.min(...pages) === Math.max(...pages) ? `第 ${Math.min(...pages)} 页` : `第 ${Math.min(...pages)}–${Math.max(...pages)} 页`)
+    : '选中文字'
+  els.readingPopMeta.textContent = pageText + ' · ' + selectedText.replace(/\s+/g, '').length.toLocaleString('zh-CN') + ' 字'
+  els.readingPopError.textContent = ''
+  els.readingPopIntent.value = ''
+  for (const button of els.readingPop.querySelectorAll('.rd-reading-pop-presets button')) button.setAttribute('aria-pressed', 'false')
+  readingPopSetMode('fixed')
+  els.readingPopStart.disabled = false
+  els.readingPopStart.textContent = '开始代读'
+  els.readingPop.hidden = false
+  positionReadingPopover(rect)
+  els.readingPopIntent.focus({ preventScroll: true })
+}
+
+function buildReadingQuestion(bookTitle, selectedText, label) {
+  const quoted = String(selectedText || '').split('\n').map(line => '> "' + line + '"').join('\n')
+  return '[引用]《' + (bookTitle || '') + '》\n' + quoted + '\n\n' + (label || '')
+}
+
+async function submitReadingPopover() {
+  if (!_readingPop || _readingPopSubmitting) return
+  const { hit, selectedText } = _readingPop
+  const mode = _readingPopMode
+  const intent = String(els.readingPopIntent.value || '').trim().slice(0, 500)
+  const anchors = Array.isArray(hit.anchors) ? hit.anchors : []
+  els.readingPopError.textContent = ''
+  if (!selectedText) { els.readingPopError.textContent = '未取得选中的正文。'; return }
+  if (selectedText.length > 80000) { els.readingPopError.textContent = '请选择 80,000 个字符以内的正文。'; return }
+  if (!hasBook() || !state.hash) { els.readingPopError.textContent = '请先打开一本书。'; return }
+  const bookId = readerBookId(state.hash)
+  const bookTitle = state.name || ''
+  _readingPopSubmitting = true
+  els.readingPopStart.disabled = true
+  els.readingPopStart.textContent = '正在提交…'
+  try {
+    const ping = await fetch(RECEIVER_URL + '/ping').then(res => res.json()).catch(() => null)
+    if (!ping?.ok) throw Error('CoRead 本机服务没有运行，请双击 Start-CoRead.vbs 启动后重试。')
+    if (!ping.guidedReadingVersion) throw Error('请先从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用代读。')
+    if (mode === 'onward' && !ping.onwardReadingVersion) throw Error('请先从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用自主代读。')
+    const label = mode === 'onward'
+      ? '从这里替我读' + (intent ? ' · ' + intent : '')
+      : 'AI 代读' + (intent ? ' · ' + intent : '')
+    const guidedReading = {
+      version: 1,
+      input: mode === 'onward' ? intent : selectedText,
+      scope: mode === 'onward' ? 'onward' : 'selection',
+      ...(mode !== 'onward' && intent ? { intent } : {}),
+      ...(anchors.length ? { anchors } : {}),
+    }
+    const body = {
+      content: buildReadingQuestion(bookTitle, selectedText, label),
+      bookId, bookTitle, selectedText, guidedReading,
+    }
+    const response = await fetch(RECEIVER_URL + '/chat', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    })
+    const receipt = await response.json().catch(() => null)
+    if (!response.ok) throw Error(receipt?.error || `请求失败（HTTP ${response.status}）`)
+    // 提交成功：页边先出现「AI 正在读」，之后 agent 的逐段进度会更新它。
+    const timestamp = Number(receipt?.timestamp) || 0
+    state.pendingReadings.set(timestamp, { id: Number(receipt?.id), bookId, anchors, at: Date.now(), progress: null, timestamp })
+    closeReadingPopover()
+    hideTip()
+    window.getSelection()?.removeAllRanges()
+    renderReadingMarks()
+  } catch (e) {
+    els.readingPopError.textContent = e.message || '代读未能提交，请重试。'
+  } finally {
+    _readingPopSubmitting = false
+    if (els.readingPop) {
+      els.readingPopStart.disabled = false
+      els.readingPopStart.textContent = '开始代读'
+    }
+  }
+}
+
+if (els.readingPop) {
+  for (const button of els.readingPopModes.querySelectorAll('button')) {
+    button.addEventListener('click', () => readingPopSetMode(button.dataset.mode))
+  }
+  for (const button of els.readingPop.querySelectorAll('.rd-reading-pop-presets button')) {
+    button.addEventListener('click', () => {
+      const text = READING_PURPOSE_PRESETS[button.dataset.purpose] || ''
+      els.readingPopIntent.value = text
+      for (const preset of els.readingPop.querySelectorAll('.rd-reading-pop-presets button')) {
+        preset.setAttribute('aria-pressed', String(preset === button))
+      }
+      els.readingPopIntent.focus()
+    })
+  }
+  els.readingPopIntent.addEventListener('input', () => {
+    for (const preset of els.readingPop.querySelectorAll('.rd-reading-pop-presets button')) preset.setAttribute('aria-pressed', 'false')
+  })
+  els.readingPopStart.addEventListener('click', submitReadingPopover)
+  els.readingPopCancel.addEventListener('click', closeReadingPopover)
+  els.readingPopClose.addEventListener('click', closeReadingPopover)
+  document.addEventListener('mousedown', event => {
+    if (els.readingPop.hidden) return
+    if (event.target.closest?.('#rd-tip, #rd-reading-pop')) return
+    closeReadingPopover()
+  })
+  document.addEventListener('keydown', event => {
+    if (els.readingPop.hidden || event.key !== 'Escape') return
+    event.preventDefault()
+    closeReadingPopover()
+  })
+  window.addEventListener('resize', () => closeReadingPopover())
+}
+
+document.getElementById('rd-tip-reading')?.addEventListener('mousedown', e => e.preventDefault())
+document.getElementById('rd-tip-reading')?.addEventListener('click', async () => {
+  const hit = state.lastSelection || selectionAnchors()
+  if (!hit) { toast('请先选中文字', true); return }
+  const selectedText = String(await textOfSelection(hit)).trim()
+  if (!selectedText) { toast('未取得选中的正文', true); return }
+  const rect = els.tip.getBoundingClientRect()
+  hideTip()
+  openReadingPopover(hit, selectedText, rect)
+})
 els.tipCopy.addEventListener('click', async () => {
   const hit = state.lastSelection
   if (hit) copyText(await sourceText(hit.anchors))
@@ -4459,6 +5604,8 @@ els.scroll.addEventListener('scroll', () => {
   // 框选动作条是按拖框那一刻的屏幕位置摆的；一滚动它就和框错位了，直接收起。
   // 划词浮标不在这里收：它有既有的 selectionchange / mousedown 那套（改动前就这样）。
   hideBoxTip()
+  // 代读确认 popover 贴着选区，滚动后位置就没有意义了，直接关掉。
+  closeReadingPopover()
   onScroll()
 }, { passive: true })
 /**
@@ -4476,7 +5623,7 @@ document.addEventListener('keydown', () => cancelRestore('用户按键'))
 document.addEventListener('mouseup', () => setTimeout(onSelectionSettled, 0))
 // 页面重新可见（切回这个标签页）→ 对一次账：别的路径可能刚删/刚加过引用
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) refreshRefs('visible')
+  if (!document.hidden) { refreshRefs('visible'); refreshReadings('visible') }
 })
 document.addEventListener('click', onReaderClick)
 // 双击空白处（既不在译文高亮上，也没选中文字）→ 收起侧栏里的译文对照
@@ -4542,10 +5689,13 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') flushSave()
 })
 
-// 拖入文件
-document.addEventListener('dragover', (e) => { e.preventDefault() })
+// 拖入文件（2026-12：拖拽期间给整页一圈提示，用户才看得见"可以放"）
+const setDragOver = (on) => document.body.classList.toggle('rd-drag-over', on)
+document.addEventListener('dragover', (e) => { e.preventDefault(); setDragOver(true) })
+document.addEventListener('dragleave', (e) => { if (!e.relatedTarget) setDragOver(false) })
 document.addEventListener('drop', (e) => {
   e.preventDefault()
+  setDragOver(false)
   const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]
   if (f) openFile(f)
 })
@@ -4683,6 +5833,51 @@ window.__readerTest = {
   syncNotes,
   // 「已引用段落」这条链（重启后划线的持久化 / 拉取重试）——自测要直接驱动它
   refreshRefs,
+  // 「代读覆盖范围」这条链（范围标记、结果小条、重开书之后还能不能对上）——自测要直接驱动它
+  refreshReadings,
+  mountReadingResult: (element, id, anchor) => mountReadingResult(element, anchor || state.readings.find(reading => reading.id === Number(id))?.anchors[0]),
+  openReading,
+  // 老结果按原文找回覆盖范围（自测要直接验，不必等节流）
+  locateReadingAnchors,
+  async pageTextProbe(num) {
+    if (!state.doc) return ''
+    const p = state.pages[num - 1]
+    if (!p) return ''
+    const page = p.page || await state.doc.getPage(num)
+    const textContent = await page.getTextContent()
+    return (textContent.items || []).filter(item => item && typeof item.str === 'string').map(item => item.str).join('')
+  },
+  // 页边「正在读」进度（自测直接驱动，不必真的跑一轮代读）
+  setPendingReading(pending) {
+    state.pendingReadings.clear()
+    if (pending) state.pendingReadings.set(pending.timestamp, pending)
+    renderReadingMarks()
+    return state.pendingReadings.size > 0
+  },
+  readingsState() {
+    return {
+      count: state.readings.length,
+      ids: state.readings.map(r => r.id),
+      flags: state.pages.flatMap(p => [...(p.readingLayer?.querySelectorAll('.rd-ai-flag-wrap') || [])].map(el => ({
+        readingId: Number(el.dataset.readingId) || 0,
+        page: p.num,
+        text: el.textContent.replace(/\s+/g, ' ').trim(),
+        hidden: !!el.hidden,
+        style: { left: el.style.left, top: el.style.top },
+      }))),
+      floatingFlag: state.readingFallback ? {
+        readingId: Number(state.readingFallback.dataset.readingId) || 0,
+        text: state.readingFallback.textContent.replace(/\s+/g, ' ').trim(),
+      } : null,
+      rails: state.pages.flatMap(p => [...(p.readingLayer?.querySelectorAll('.rd-ai-rail') || [])].map(el => ({
+        readingId: Number(el.dataset.readingId) || 0,
+        page: p.num,
+        top: el.style.top,
+        height: el.style.height,
+        left: el.style.left,
+      }))),
+    }
+  },
   saveRecord,
   refsSeen,
   onReaderCommand,

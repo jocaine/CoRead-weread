@@ -10,6 +10,9 @@
 
 import { installTranslateBackground } from './translate-background.js'
 import { reportExtensionToHost } from './translate-protocol.js'
+import { installFavoriteBackground } from './favorite-background.js'
+
+installFavoriteBackground()
 
 const RECEIVER = 'http://127.0.0.1:7239'
 
@@ -132,6 +135,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === 'openPanel') {
     openSidePanelForTab(sender.tab?.id).then(sendResponse)
     return true   // 异步回报（调用方要把结果写进日志）
+  }
+
+  // 视频代读没有原页面可以挂结果 → 开一个独立结果页（2026-12）。
+  // 与「阅读原文/代读结果」那套同一个页面（guided-reading.html?id=<消息号>），只是不带
+  // embedded=1：它自己就是一个整页，不塞进原文页的 deck 里。
+  if (msg.action === 'openReadingResultPage') {
+    const id = Number(msg.messageId) || 0
+    if (!Number.isSafeInteger(id) || id <= 0) { sendResponse({ ok: false, error: '代读结果编号无效。' }); return false }
+    chrome.tabs.create({
+      url: chrome.runtime.getURL('guided-reading.html') + '?id=' + id,
+    }).then(
+      (tab) => sendResponse({ ok: true, tabId: tab && tab.id }),
+      (e) => sendResponse({ ok: false, error: String((e && e.message) || e) }),
+    )
+    return true   // 异步回报
   }
 
   // 引用删除后 → 通知微信读书 tab 刷新共读标记

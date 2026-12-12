@@ -522,6 +522,8 @@ export async function searchVerifyPoints(queries = [], opts = {}) {
   }))
 
   const text = formatSearchBlock(groups, lim)
+  const failed = groups.filter(g => g.error)
+  if (failed.length) stats.error = `${failed.length}/${groups.length} 条查询失败，不能视作没有证据`
   const items = pickSearchItems(groups, lim)   // 与 text 同源同序：正文里的 [n] 靠它对上
   stats.kept = items.length                    // 印出去几条，就报几条
   stats.chars = text.length

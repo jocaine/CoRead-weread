@@ -24,7 +24,7 @@ function replyCommentNumbers(entries) {
   const drafts = new Map(), turns = new Map(), sent = new Map(), replies = new Map(), cancelled = new Set()
   const storage = globalThis.chrome?.storage?.local
   const storageKey = 'replyCommentDraftsV1'
-  let scopeFor = key => key || '', writeQueue = Promise.resolve()
+  let scopeFor = key => key || '', configured = false, writeQueue = Promise.resolve()
   let context = () => '', active = '', selection = null, frame = 0, editing = null
   const msgs = document.getElementById('msgs'), wrap = document.getElementById('input-wrap')
   const panel = document.createElement('div')
@@ -125,6 +125,30 @@ function replyCommentNumbers(entries) {
     }
     rebind(); paint()
   }).catch(e => console.warn('[CoRead] 注释草稿读取失败', e))
+  let externalQueue = Promise.resolve()
+  function consumeReadingComments() {
+    externalQueue = externalQueue.then(async () => {
+      await ready
+      if (!configured) return
+      const all = await storage?.get(null)
+      const consumed = []
+      for (const [key, value] of Object.entries(all || {})) {
+        if (!key.startsWith('readingComment:') || !value?.annotation?.source || !value.conversation) continue
+        const scope = scopeFor(value.conversation)
+        const entry = fromData(value.annotation, scope)
+        const entries = drafts.get(scope) || []
+        if (value.remove) drafts.set(scope, entries.filter(e => e.id !== entry.id))
+        else if (!sent.has(entry.id)) drafts.set(scope, [...entries.filter(e => e.id !== entry.id), entry])
+        consumed.push(key)
+      }
+      if (consumed.length) { await persistDrafts(); await storage.remove(consumed); rebind(); paint() }
+    }).catch(e => console.warn('[CoRead] 代读注释接收失败', e))
+    return externalQueue
+  }
+  globalThis.chrome?.storage?.onChanged?.addListener((changes, area) => {
+    if (area === 'local' && Object.entries(changes).some(([key, change]) => key.startsWith('readingComment:') && change.newValue)) consumeReadingComments()
+  })
+  ready.then(consumeReadingComments)
 
   function closeEditor() {
     editorPanel.hidden = true; editing = null
@@ -319,7 +343,7 @@ function replyCommentNumbers(entries) {
   }).observe(msgs, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] })
   window.CoreadReplyComments = {
     ready,
-    configure(getContext, getScope) { context = getContext; if (getScope) scopeFor = getScope; active = context(); rebind(); paint() },
+    configure(getContext, getScope) { context = getContext; if (getScope) scopeFor = getScope; configured = true; active = context(); rebind(); paint(); consumeReadingComments() },
     bindReply(el, id) {
       if (!el || !Number(id)) return
       el.dataset.messageId = String(id); replies.set(Number(id), el)

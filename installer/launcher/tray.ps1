@@ -390,8 +390,24 @@ function Stop-All {
     if ($agentHandle) {
       $agentExited = $false
       while (-not $agentExited -and $waited -lt 90) {
-        Start-Sleep -Seconds 3
+        # 等待期间继续处理窗口消息，避免退出窗口表现为卡死。
+        $until = [DateTime]::UtcNow.AddSeconds(3)
+        while ([DateTime]::UtcNow -lt $until) {
+          [System.Windows.Forms.Application]::DoEvents()
+          Start-Sleep -Milliseconds 50
+        }
         $waited += 3
+        $phase = '正在等待后台结束工作…'
+        try {
+          $state = [IO.File]::ReadAllText($stopFile, [Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
+          switch ($state.phase) {
+            'answers' { $phase = '正在等待当前回答完成…' }
+            'memory' { $phase = '正在保存本次对话的记忆…' }
+            'training' { $phase = '正在结束本地学习任务…' }
+          }
+        } catch {}
+        $script:quitLabel.Text = "$phase`r`n已等待 $waited 秒，完成后会自动退出。`r`n请稍候，最长等待约 90 秒。"
+        $notify.Text = "CoRead 正在退出（已等待 $waited 秒）"
         try { $agentExited = $agentHandle.HasExited } catch { $agentExited = $true }
       }
     }
@@ -1338,10 +1354,28 @@ $menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
 $itemQuit = New-Object System.Windows.Forms.ToolStripMenuItem
 $itemQuit.Text = '退出 CoRead'
 $itemQuit.add_Click({
+  if ($script:quitting) { $script:quitForm.Activate(); return }
   $script:quitting = $true          # 先置位，避免自愈逻辑在退出途中又把进程拉起来
   $timer.Stop()
   $notify.Text = 'CoRead 正在退出…'
+  $menu.Enabled = $false
+  $script:quitForm = New-Object System.Windows.Forms.Form
+  $script:quitForm.Text = 'CoRead 正在退出'
+  $script:quitForm.ClientSize = New-Object System.Drawing.Size(440, 120)
+  $script:quitForm.StartPosition = 'CenterScreen'
+  $script:quitForm.FormBorderStyle = 'FixedDialog'
+  $script:quitForm.ControlBox = $false
+  $script:quitForm.TopMost = $true
+  $script:quitLabel = New-Object System.Windows.Forms.Label
+  $script:quitLabel.Location = New-Object System.Drawing.Point(20, 20)
+  $script:quitLabel.Size = New-Object System.Drawing.Size(400, 85)
+  $script:quitLabel.Text = "正在通知后台结束工作…`r`n完成当前工作并保存记忆后会自动退出。`r`n请稍候，最长等待约 90 秒。"
+  $script:quitForm.Controls.Add($script:quitLabel)
+  $script:quitForm.Show()
+  [System.Windows.Forms.Application]::DoEvents()
   Stop-All
+  $script:quitForm.Close()
+  $script:quitForm.Dispose()
   $notify.Visible = $false
   [System.Windows.Forms.Application]::Exit()
 })
@@ -1353,7 +1387,7 @@ $notify.ContextMenuStrip = $menu
 # 2026-10 改：以前双击是打开微信读书。改成自己的阅读器，是为了让"双击图标"这个
 # 最顺手的动作落在 CoRead 自己身上；微信读书仍在右键菜单第二项，没被拿走。
 # 拿不到扩展 ID 时 Open-Reader 会弹窗说明怎么让它可用，不会静默失败。
-$notify.add_DoubleClick({ Open-Reader })
+$notify.add_DoubleClick({ if ($script:quitting) { $script:quitForm.Activate() } else { Open-Reader } })
 
 # ── 状态刷新 + 崩溃自愈 ─────────────────────────────────────────────
 $script:lastRestart = @{}
@@ -1363,6 +1397,7 @@ $script:firstTick = $true
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 5000
 $timer.add_Tick({
+  $isFirstStatusCheck = $script:firstTick
   $st = Get-Status
   switch ($st) {
     'running'       { $notify.Text = 'CoRead 运行中';              $itemStatus.Text = '状态：运行中 ✅' }
@@ -1405,6 +1440,25 @@ $timer.add_Tick({
       $notify.BalloonTipText = '引擎没有起来。右键这个图标 →「查看日志（出错时看这里）」，把 agent.err.log 与 receiver.err.log 一起发给我。'
       $notify.ShowBalloonTip(10000)
       Write-Log 'tray' "首次状态检查：$st —— 已用气泡提示用户看日志"
+    }
+  }
+  if (-not $script:quitting -and (Test-ChildAlive 'receiver') -and -not $isFirstStatusCheck) {
+    try {
+      $completed = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:7239/tray/video-completions' `
+        -Headers @{ 'X-CoRead-Client' = 'tray' } -TimeoutSec 1
+      $videos = @($completed.videos | Where-Object { $_ })
+      if ($videos.Count -gt 0) {
+        $notify.BalloonTipTitle = if ($videos.Count -eq 1) { 'CoRead · 视频代读完成' } else { "CoRead · $($videos.Count) 份视频代读完成" }
+        $lines = @($videos | Select-Object -Last 3 | ForEach-Object {
+          $title = ([string]$_.title -replace '\s+', ' ').Trim()
+          if ($title.Length -gt 36) { $title = $title.Substring(0, 35) + '…' }
+          if ($null -ne $_.elapsedSeconds) { "$title · $($_.elapsedSeconds) 秒" } else { $title }
+        })
+        $notify.BalloonTipText = $lines -join [Environment]::NewLine
+        $notify.ShowBalloonTip(6000)
+      }
+    } catch {
+      # 接收端正在启动或退出时，下一次托盘检查再取。
     }
   }
   # 崩溃自愈：不在退出流程里、且某一半掉了，就补起来（最多每 30 秒一次）

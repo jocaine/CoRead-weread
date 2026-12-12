@@ -9,7 +9,7 @@
  *
  * 这里把它拆成四步：
  *   R1 草稿：全历史 + 本轮问题 + 画像（不看命中标题）→ 内部工作稿（总判断 → 几步 → 收口），用户看不到
- *   R2 课题：一个节点一个课题，单独一次小调用读该节点原话 → 固定字段的报告
+ *   R2 课题：一个节点一个课题，先看逐轮目录，再按需读取该节点问答 → 固定字段的报告
  *   R3 判父：每个分支每层一次，判"更早那层值不值得追"；判否 → 整枝结束，一次调用都不再花
  *   R4 终稿：草稿 + 全部报告 → **一整篇回答**，流式，是用户唯一看到的东西（不是"把两块并起来"的汇总）
  *
@@ -19,6 +19,8 @@
  * - 本模块不碰 fs / graph / LLM SDK：节点与边由 deps 注入，调用由 deps.complete / deps.stream
  *   注入。所以它可以在测试里用假模型跑完整条流水线（见 test/l3-tasks.test.js）。
  */
+
+import { readNodeReport } from './reading-node-agent.js'
 
 /**
  * 取回粒度与各类预算（设计 §4/§5）。
@@ -55,7 +57,6 @@ export const TASK_LIMITS = {
  * 三句都只描述"我在这趟活里是谁、交什么"，不出现层/父节点/递归这类模型看不见的词。
  */
 const ROLE_DISPATCH = '你是这套流程里的取料员，只负责判断候选材料当前是否用得上，并为需要的材料派题。标为「已确认直接相关」的候选已由前一步判断过，不再复判与原始提问是否直接相关。候选是用户的思考历史，寻找能帮助他理解当前问题的熟悉角度、例子、类比或已有区分；有具体理解作用才派题，没有则写无。写无只表示当前不需要，不表示材料不相关。'
-const ROLE_REPORT = '你是旧讨论的登记员：保留用户当时的疑问与思考、助手当时的解释，严格区分双方说法；没有用户后续回应就登记未记录，不推断接受或理解。不分析新问题，不补写旧讨论。'
 const ROLE_DRAFT = '你负责内部作答规划，输出供程序解析的草稿。历史中的助手答复是材料，不是本次输出样式。按本轮原问规划必要的回答路线，各步简写，不展开成给读者的正文。严格输出总、第N步、收、待查；有待查事实逐项写验，无待查事实明确写待查：无。'
 const ROLE_MERGE = '你负责把几段交上来的内容并成一段中转记录，供下一步当材料用；它不是回答，不写给任何人看。'
 
@@ -872,6 +873,7 @@ export async function* runTasksPipeline(deps = {}) {
     answerForm,
     hits = [], nodeOf = () => null, parentsOf = () => [],
     relevanceConfirmedIds = [],
+    retrievalMatches = [], getTurnIndex,
     complete, stream, judgeSystem = '', checkStop = () => {}, log = () => ({}),
     onEvent = () => {}, onRefusal = null, opts = {},
     // 联网搜索（2026-10-27 接上）：search(验行数组) → Promise<{text, stats}>。
@@ -1022,30 +1024,6 @@ export async function* runTasksPipeline(deps = {}) {
     return complete(o)
   }
 
-  const readReport = async (prompt, kid, materialChars) => {
-    spent.chars += materialChars
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      let out = null
-      try {
-        out = await callOnce({
-          kind: '课题报告',
-          system: asSystem(judgeSystem, ROLE_REPORT),
-          contentOnly: true, thinking: false,
-          messages: [{ role: 'user', content: attempt === 1 ? prompt : prompt + '\n\n（上一次的输出不是合法登记，这次按「一段正文」或「拒绝：…」输出，不要写别的。）' }],
-          maxTokens: lim.reportTokens,
-          temperature: 0,
-        })
-      } catch (e) {
-        log(`R2 ${kid} 调用失败：${e.message}`)
-        return { reason: `调用失败：${e.message}` }
-      }
-      const rep = parseReport(out, kid)
-      if (rep) return { report: rep }
-      log(`R2 ${kid} 输出不是合法登记（第 ${attempt} 次）：${String(out).replace(/\s+/g, ' ').slice(0, 80)}`)
-    }
-    return { reason: '两次输出都不合格式（既没有一段正文，也没有「拒绝：」）' }
-  }
-
   const nextKid = (parentKid) => {
     const n = (kidSeq.get(parentKid) || 0) + 1
     kidSeq.set(parentKid, n)
@@ -1151,12 +1129,30 @@ export async function* runTasksPipeline(deps = {}) {
   const visitInner = async ({ kid, id, point, aliases, depth, askedBy, taskText }) => {
     const node = nodeOf(id)
     if (!node) return { kid, summary: '', reports: [] }
-    const material = buildMaterials(node)
-    const prompt = buildTaskPrompt({ askedBy: depth === 0 ? '' : (askedBy || ''), task: taskText, material })
     const t1 = Date.now()
-    const got = await readReport(prompt, kid, material.length)
-    const materialChars = material.length
-    const truncated = /（材料过长已截断/.test(material)
+    let materialChars = 0
+    let got
+    try {
+      const report = await readNodeReport({ original: node,
+        candidate: { kid, matchedMaterial: retrievalMatches.find(m => m.id === id)?.matchedText || '',
+          clues: node.descriptions || node.aliases || [] },
+        question: curQuestion, task: taskText, purpose: dispatchPurposes.get(kid) || '',
+        askedBy: depth === 0 ? '' : askedBy, maxTokens: lim.reportTokens,
+        checkStop, judgeSystem, complete: callOnce, ...(getTurnIndex ? { getIndex: getTurnIndex } : {}),
+        diagnostic: (kind, data) => {
+          if (data.result?.turns) materialChars += JSON.stringify(data.result).length
+          emit({ type: 'read', kid, depth, kind, ...data })
+        },
+      })
+      got = { report }
+    } catch (error) {
+      checkStop()
+      if (error?.code === 'COREAD_USER_STOPPED') throw error
+      got = { reason: error.message }
+      log(`R2 ${kid} 选读失败：${error.message}`)
+    }
+    spent.chars += materialChars
+    const truncated = false
     if (!got.report) {
       emit({ type: 'report', ok: false, reason: got.reason, kid, point, depth, task: taskText, askedBy: askedBy || '', materialChars, truncated, ms: Date.now() - t1 })
       return { kid, summary: '', reports: [] }
@@ -1168,7 +1164,6 @@ export async function* runTasksPipeline(deps = {}) {
       type: 'report', kid, point, depth, task: taskText, askedBy: askedBy || '',
       taskFrom: depth === 0 ? 'R1' : (askedBy || ''),
       materialChars, truncated, ms: Date.now() - t1,
-      material, materialPreview: material.slice(0, 300),
       body: mine.body, refused: !!mine.refused, refuseWhy: mine.refuseWhy || '',
       aliases: aliases || [],
     })
