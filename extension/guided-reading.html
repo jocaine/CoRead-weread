@@ -1,8 +1,8 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>代读 · CoRead</title><link rel="stylesheet" href="guided-reading.css"></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>代读 · CoRead</title><link rel="stylesheet" href="guided-reading.css"><script src="reader-appearance.js"></script></head>
 <body>
-  <!-- 顶栏只留四样：品牌、两个视图的切换、目录、一个「⋯」菜单（重新生成/删除都收进去）。
+  <!-- 顶栏只留这几样：品牌、两个视图的切换、目录、外观、一个「⋯」菜单（重新生成/删除都收进去）。
        没有说明文字、没有分割竖线——能看得懂的东西不解释。 -->
   <header class="topbar">
     <a class="brand" href="reader.html" target="_blank">CoRead</a>
@@ -14,6 +14,9 @@
       <!-- 目录：点开一张跳转清单（长文自己滚太费劲）。宽屏与嵌入两种形态共用一个面板。 -->
       <button id="toc-btn" class="icon-btn toc-btn" type="button" aria-expanded="false"
               aria-controls="toc-panel" hidden>目录</button>
+      <!-- 外观：纸面配色，和阅读器共用同一个偏好（见 guided-reading-page.js 的「阅读外观」段）。 -->
+      <button id="appearance-btn" class="icon-btn toc-btn" type="button"
+              popovertarget="appearance-panel" aria-controls="appearance-panel">外观</button>
       <button id="doc-menu-btn" class="icon-btn" type="button" aria-haspopup="menu" aria-expanded="false"
               aria-controls="doc-menu" aria-label="更多操作" hidden>···</button>
       <div id="doc-menu" class="doc-menu" role="menu" hidden>
@@ -31,8 +34,13 @@
     </section>
     <section id="result-sheet" class="page-sheet front-sheet" role="tabpanel" aria-labelledby="result-tab">
       <!-- 目录面板：条目由 guided-reading-page.js 按逐段标题生成，打开时标出"现在读到哪一段"。
-           独立标签页用顶栏的「目录」，嵌入阅读器（没有顶栏）用右上角浮钮；两种形态共用一个面板。 -->
-      <button id="toc-fab" class="toc-fab" type="button" aria-expanded="false" aria-controls="toc-panel" hidden>目录</button>
+           嵌入阅读器（没有顶栏）时，目录与外观换成右上角两颗浮钮，点开的还是同一份面板。
+           目录在右、贴在原来的位置（它的面板按这颗按钮对齐），外观在左。 -->
+      <div id="result-fabs" class="result-fabs">
+        <button id="appearance-fab" type="button" popovertarget="appearance-panel"
+                aria-controls="appearance-panel">外观</button>
+        <button id="toc-fab" type="button" aria-expanded="false" aria-controls="toc-panel" hidden>目录</button>
+      </div>
       <!-- 文内角标跳走之后留一条回来的路：记下跳走时的滚动位置，左下出现这颗按钮。 -->
       <button id="jump-back" class="jump-back" type="button" hidden>← 回到刚才的位置</button>
       <nav id="toc-panel" class="toc-panel" aria-labelledby="toc-head" hidden>
@@ -42,18 +50,47 @@
       <main id="reading-scroll" tabindex="-1"><article id="reading-document"><p id="load-status" role="status">正在打开代读结果…</p></article></main>
     </section>
   </div>
+  <!-- 阅读外观：面板只有一份，两个入口共用（独立页顶栏「外观」、嵌入页右上角浮钮）。
+       与阅读器共用同一个偏好（reader-appearance.js 存在 chrome.storage 里），
+       所以在这里换纸面，PDF 书页也会一起换。 -->
+  <div id="appearance-panel" popover aria-label="阅读外观">
+    <strong>阅读外观</strong>
+    <div id="appearance-options" class="appearance-options"></div>
+    <p class="appearance-note">和阅读器里的外观是同一个设置。</p>
+  </div>
   <button id="selection-note" hidden>添加到对话</button>
   <dialog id="note-dialog" aria-labelledby="note-title"><form id="note-form">
     <h2 id="note-title">添加到对话</h2>
     <blockquote id="note-quote"></blockquote>
-    <textarea id="note-comment" rows="5" maxlength="12000" placeholder="补充想法（可选）" aria-label="补充想法（可选）"></textarea>
+    <div class="note-comment-field">
+      <textarea id="note-comment" rows="5" maxlength="12000" placeholder="补充想法（可选）" aria-label="补充想法（可选）"></textarea>
+      <button id="note-mic" type="button" aria-label="语音输入" title="语音输入">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <rect x="9" y="3" width="6" height="12" rx="3"/>
+          <path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/>
+        </svg>
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden>
+          <rect x="6" y="6" width="12" height="12" rx="2"/>
+        </svg>
+      </button>
+    </div>
+    <span id="speech-mic-status" class="note-voice-status" hidden><span role="status"></span><span aria-hidden="true"></span></span>
     <p id="note-error" role="alert"></p>
     <div class="note-actions">
       <button id="note-delete" type="button" class="plain danger" hidden>移除</button><span></span>
       <button id="note-cancel" type="button" class="plain">取消</button>
       <button id="note-save" class="primary" type="submit">添加</button>
     </div>
-  </form></dialog>
+  </form>
+    <div id="voice-indicator" role="status" aria-live="polite" hidden>
+      <span class="vi-bars" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></span>
+      <span id="voice-indicator-text">正在聆听…</span>
+      <span id="voice-indicator-time" class="vi-time" aria-hidden="true"></span>
+    </div>
+  </dialog>
   <p id="page-notice" role="status" hidden></p>
+  <script src="voice-focus.js"></script>
+  <script src="guided-reading-voice.js"></script>
+  <script src="local-speech.js"></script>
   <script type="module" src="guided-reading-page.js"></script>
 </body></html>

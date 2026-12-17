@@ -57,6 +57,22 @@ test('微信读书、网页阅读源与PDF均先加载共用选段通道，再�
   assert.ok(readerHtml.indexOf('src="guided-reading-entry.js"') < readerHtml.indexOf('src="reader.js"'))
 })
 
+test('B站图文退出网页书籍，但保留选段 AI 代读', () => {
+  const sourceMia = fs.readFileSync(new URL('source-mia.js', extension), 'utf8')
+  const sidebar = fs.readFileSync(new URL('sidebar.js', extension), 'utf8')
+  assert.match(sourceMia, /\{ name: 'bilibili', bookable: false,/, 'B站图文必须标明不可加入书籍')
+  assert.match(sourceMia, /const BOOKABLE = SITE\.bookable !== false/, '站点要能按 bookable 关闭书籍动作')
+  assert.match(sourceMia, /function resolveBinding\(list\) \{\s*\n\s*if \(!BOOKABLE\) return null/,
+    '旧绑定在 B 站也必须失效，不能又从 storage 里认回一本书')
+  assert.match(sourceMia, /function refreshPill\(\) \{[\s\S]{0,180}if \(!BOOKABLE\) \{[\s\S]{0,120}removeChild/,
+    '页面的绑定胶囊不能在 B 站出现')
+  assert.match(sourceMia, /btnGuided = makeEl\('button', 'cm-btn', 'AI 代读'\)/, '选段 AI 代读要保留')
+  assert.match(sourceMia, /CoreadGuidedReading\.openSelection\(ref\)/, '选段入口仍然走共用代读通道')
+  const webPageLine = sidebar.split(/\r?\n/).find(line => line.startsWith('const WEB_PAGE_RE = ')) || ''
+  assert.ok(webPageLine.includes('marxists') && !webPageLine.includes('bilibili'),
+    '侧栏「加入一本书」不能再把 B 站页面当网页阅读源')
+})
+
 test('PDF 阅读器把覆盖锚点交给侧栏，接收端按书列出结果（2026-12 结果入口搬家）', () => {
   const reader = fs.readFileSync(new URL('reader.js', extension), 'utf8')
   assert.match(reader, /anchors: hit\.anchors/, '划选那一刻的页内锚点必须随请求带走，否则重开书标不回范围')

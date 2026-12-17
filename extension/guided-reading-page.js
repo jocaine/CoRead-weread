@@ -8,6 +8,7 @@ const id = Number(new URL(location.href).searchParams.get('id'))
 const embedded = new URL(location.href).searchParams.get('embedded') === '1'
 if (embedded) document.body.classList.add('in-place-result')
 const endpoint = `http://127.0.0.1:7239/guided-reading?id=${id}`
+
 const stateKey = `guided-reading-view:${id}`
 let result, notes = [], pendingNote = null, selection = null, saving = false, view = {}
 try { view = JSON.parse(localStorage.getItem(stateKey) || '{}') } catch {}
@@ -23,6 +24,67 @@ const make = (tag, className = '', text = '') => { const el = document.createEle
 const safeUrl = value => { try { const u = new URL(value); return /^https?:$/.test(u.protocol) ? u.href : '' } catch { return '' } }
 function persistView() { try { localStorage.setItem(stateKey, JSON.stringify(view)) } catch {} }
 function notice(text) { $('page-notice').textContent = text; $('page-notice').hidden = false; setTimeout(() => { $('page-notice').hidden = true }, 4000) }
+
+
+// ── 弹窗里的语音输入（2026-12）──────────────────────────────────────────────
+// 后台的语音快捷键先问本页有没有打开着的弹窗：有就把语音直接交给弹窗里的输入框，
+// 侧栏不再抢；弹窗挡着却没有文本框时只提示，不往后面写。
+let voiceTabId = null
+let voicePort = null
+let voiceSyncScheduled = false
+let voiceHeartbeat = null
+
+function startDialogVoice() {
+  if (saving) return
+  // 代读页只允许「添加到对话」弹窗里的评论文本框接语音。
+  const target = CoreadVoiceFocus.pick(() => null, { allowed: el => el.id === 'note-comment' })
+  if (target.barrier || !target.input) {
+    notice(target.reason === 'not-allowed'
+      ? '这个输入框不支持语音；语音只用于「添加到对话」里的评论文本框。'
+      : '这里没有可输入文字的地方：先关闭这个窗口，或回到侧栏对话再按一次。')
+    return
+  }
+  if (!target.modal) return
+  const button = $('note-mic')
+  if (!button) return
+  void localSpeech.microphone(target.input, button)
+}
+
+function syncVoiceModal() {
+  const target = CoreadVoiceFocus.pick(() => null, { allowed: el => el.id === 'note-comment' })
+  if (!target.modal) {
+    if (voicePort) { try { voicePort.disconnect() } catch {} voicePort = null }
+    if (voiceHeartbeat) { clearInterval(voiceHeartbeat); voiceHeartbeat = null }
+    return
+  }
+  // 心跳跟「弹窗还开着」绑定，不跟连接绑定：后台休眠/重载会掐断长连接，
+  // 只有连着的时候才发消息，弹窗开久后快捷键就再也不会落到这里（退回侧栏输入框）。
+  if (!voiceHeartbeat) voiceHeartbeat = setInterval(syncVoiceModal, 20000)
+  if (!voicePort) {
+    try {
+      voicePort = chrome.runtime.connect({ name: 'coread-voice-modal' })
+      voicePort.onMessage.addListener(msg => {
+        if (msg?.action === 'start') startDialogVoice()
+        else if (msg?.action === 'blocked') notice('这里没有可输入文字的地方：先关闭这个窗口，或回到侧栏对话再按一次。')
+      })
+      voicePort.onDisconnect.addListener(() => { voicePort = null })
+    } catch { voicePort = null }
+  }
+  // tabId 只是备用线索：内嵌 iframe 里 chrome.tabs.getCurrent() 可能拿不到编号，
+  // 后台优先用端口自带的 sender.tab，所以这里拿不到也照样登记。
+  try { voicePort?.postMessage({ tabId: voiceTabId, hasField: !target.barrier }) } catch {}
+}
+try { chrome.tabs.getCurrent()?.then?.(tab => { voiceTabId = tab?.id ?? null; syncVoiceModal() })?.catch?.(() => {}) } catch {}
+new MutationObserver(() => {
+  if (voiceSyncScheduled) return
+  voiceSyncScheduled = true
+  requestAnimationFrame(() => { voiceSyncScheduled = false; syncVoiceModal() })
+}).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['open', 'aria-modal', 'hidden'] })
+
+$('note-mic').addEventListener('click', startDialogVoice)
+$('note-dialog').addEventListener('close', () => {
+  if ($('note-mic')?.dataset.state === 'recording') localSpeech.cancel()
+})
 
 let pinnedPage = !embedded && view.page === 'reader' ? 'reader' : 'result', hoverTimer, leaveTimer, tabRestoreTimer, readerUrl = ''
 /** 阅读进度条：只在这份长文的结果视图里显示（阅读器 iframe 里没意义） */
@@ -112,7 +174,7 @@ let videoResultRevoked = false
 
 function showVideoRegenerating() {
   videoResultRevoked = true
-  $('reading-document').replaceChildren(loadCard('这份结果已删除', '重新代读完成后，可在侧栏的视频列表打开新结果。'))
+  $('reading-document').replaceChildren(loadCard('这份结果已删除', '重新代读完成后，可在侧栏的代读列表打开新结果。'))
   if (docMenuBtn) docMenuBtn.hidden = true
   buildToc([])
   hideJumpBack()
@@ -198,6 +260,43 @@ window.addEventListener('message', event => {
   if (!['regenerate', 'delete-result'].includes(event.data.action)) return
   runDocAction(event.data.action)
 })
+
+/* ── 阅读外观：纸面配色，和阅读器共用 ──────────────────────────────────────
+ * 结果页的颜色一直跟着阅读器走（reader-appearance.js 把 --rd-* 写到根元素上），
+ * 但此前只有阅读器里能改：读者在这页看得难受时，得先回去找阅读器（2026-12 用户报）。
+ * 现在两个入口、一份面板：独立页用顶栏「外观」，嵌入页（没有顶栏）用右上角浮钮。
+ * 选中的是**同一个全局偏好**（chrome.storage.local 的 readerAppearance），
+ * 所以在这里换纸面，PDF 书页也会一起换。
+ */
+const appearance = window.CoReadReaderAppearance
+const appearancePanel = $('appearance-panel')
+function syncAppearanceInputs() {
+  if (!appearance || !appearancePanel) return
+  const current = appearance.get().id
+  for (const input of appearancePanel.querySelectorAll('input[name="gd-appearance"]')) input.checked = input.value === current
+}
+if (appearance && appearancePanel) {
+  const options = $('appearance-options')
+  for (const preset of appearance.presets) {
+    const label = make('label')
+    const input = document.createElement('input')
+    input.type = 'radio'
+    input.name = 'gd-appearance'
+    input.value = preset.id
+    const preview = make('span', 'appearance-preview', 'Aa')
+    preview.style.backgroundColor = preset.background
+    preview.style.color = preset.foreground
+    preview.setAttribute('aria-hidden', 'true')
+    label.append(input, preview, make('span', 'appearance-name', preset.name))
+    options.append(label)
+  }
+  appearancePanel.addEventListener('change', event => {
+    const input = event.target.closest?.('input[name="gd-appearance"]')
+    if (input) appearance.set(input.value, true)
+  })
+  window.addEventListener('coread-appearance-change', syncAppearanceInputs)
+  syncAppearanceInputs()
+}
 
 function openNote(note) {
   pendingNote = { ...note }
@@ -519,14 +618,17 @@ function render() {
   const readingPages = Array.isArray(result.reading.anchors) ? result.reading.anchors.map(a => Number(a.page)).filter(Number.isInteger) : []
   const pageRange = readingPages.length ? (Math.min(...readingPages) === Math.max(...readingPages)
     ? `第 ${Math.min(...readingPages)} 页` : `第 ${Math.min(...readingPages)}–${Math.max(...readingPages)} 页`) : ''
-  // 视频代读的来源是站点字幕（B 站 / 小红书）：页面上所有"原文 / 网页原出处"的说法对它都不对
+  // 视频代读的来源是站点字幕或语音转写（B 站 / 小红书 / 抖音）：页面上所有"原文 / 网页原出处"的说法对它都不对
   //（2026-12 文案体检）。这里按 scope 切两套名词，别在下面逐句写 if。
   const isVideo = String(result.reading.scope || '') === '整个视频'
+  const isNote = result.reading.scope === '整条笔记'
   const SRC = isVideo ? '字幕' : '原文'
   // 结果页要从"原文/字幕"跳回原视频：站名跟着来源走，不能写死 B 站（2026-12 接小红书时补）
   const videoLinkText = (url) => {
     try {
-      if (/(^|\.)xiaohongshu\.com$/i.test(new URL(String(url)).hostname)) return '去小红书看这条笔记'
+      const host = new URL(String(url)).hostname
+      if (/(^|\.)xiaohongshu\.com$/i.test(host)) return '去小红书看这条笔记'
+      if (/(^|\.)douyin\.com$/i.test(host)) return isNote ? '去抖音看这篇图文' : '去抖音看这个视频'
     } catch {}
     return '去 B 站看这个视频'
   }
@@ -595,7 +697,7 @@ function render() {
     const original = make('div', 'source-content')
     original.append(make('p', 'range-boundary', `指定${SRC}范围 · 开始`), contentBlock(source), make('p', 'range-boundary end', `指定${SRC}范围 · 结束`))
     if (safeUrl(result.reading.url)) {
-      const link = make('a', 'source-link', isVideo ? videoLinkText(result.reading.url) : '打开原出处，查看上下文'); link.href = safeUrl(result.reading.url); link.target = '_blank'; link.rel = 'noopener noreferrer'; original.append(link)
+      const link = make('a', 'source-link', isVideo || isNote ? videoLinkText(result.reading.url) : '打开原出处，查看上下文'); link.href = safeUrl(result.reading.url); link.target = '_blank'; link.rel = 'noopener noreferrer'; original.append(link)
     }
     details.append(original)
     details.addEventListener('toggle', () => {
@@ -641,7 +743,7 @@ function render() {
     head.append(make('h1', '', result.title))
     // 出处链接放到标题下（长稿的底部太远，读者想看原视频时找不到）
     if (safeUrl(result.reading.url)) {
-      const link = make('a', 'source-link', isVideo ? videoLinkText(result.reading.url) : '打开网页原出处'); link.href = safeUrl(result.reading.url); link.target = '_blank'; link.rel = 'noopener noreferrer'
+      const link = make('a', 'source-link', isVideo || isNote ? videoLinkText(result.reading.url) : '打开网页原出处'); link.href = safeUrl(result.reading.url); link.target = '_blank'; link.rel = 'noopener noreferrer'
       head.append(link)
     }
     $('source-reader-content').append(head, contentBlock(source))
@@ -733,10 +835,10 @@ function returnFromJumpBack() {
   }
 }
 $('jump-back')?.addEventListener('click', returnFromJumpBack)
-// 键盘用户跳过去之后按 Esc 也能回来；弹窗/目录/「⋯」开着时 Esc 优先归它们。
+// 键盘用户跳过去之后按 Esc 也能回来；弹窗/目录/外观/「⋯」开着时 Esc 优先归它们。
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || !jumpBack || event.defaultPrevented) return
-  if ($('note-dialog')?.open || toc.open || ($('doc-menu') && !$('doc-menu').hidden)) return
+  if ($('note-dialog')?.open || toc.open || appearancePanel?.matches(':popover-open') || ($('doc-menu') && !$('doc-menu').hidden)) return
   event.preventDefault()
   returnFromJumpBack()
 })
@@ -964,7 +1066,7 @@ document.addEventListener('scroll', hideCiteTip, true)
 try {
   result = await request(); notes = []
   if (!videoResultRevoked) render()
-  if (!videoResultRevoked && result.reading?.scope === '整个视频') {
+  if (!videoResultRevoked && String(result.conversation || '').startsWith('video_')) {
     const markViewed = () => {
       if (document.visibilityState !== 'visible') return
       try { localStorage.setItem('coread-video-viewed:' + result.id, '1') } catch {}

@@ -1,0 +1,7 @@
+{
+  "name": "coread-speech-runtime",
+  "private": true,
+  "dependencies": {
+    "sherpa-onnx-node": "2.0.4"
+  }
+}

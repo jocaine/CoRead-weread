@@ -13,7 +13,7 @@ function ensureStyle() {
   const style = document.createElement('style')
   style.id = STYLE_ID
   style.textContent = `dialog[data-rd-delete]::backdrop{background:rgba(15,23,32,.28)}
-dialog[data-rd-delete] button:focus-visible{outline:2px solid #0a7d43;outline-offset:2px}`
+dialog[data-rd-delete] button:focus-visible{outline:2px solid var(--rd-accent,#0a7d43);outline-offset:2px}`
   document.head.appendChild(style)
 }
 
@@ -24,9 +24,9 @@ export function confirmReadingDelete() {
     dialog.setAttribute('data-rd-delete', '')
     dialog.setAttribute('aria-labelledby', 'rd-delete-title')
     Object.assign(dialog.style, {
-      border: '1px solid #dbe2ea', borderRadius: '12px', padding: '24px',
+      border: '1px solid var(--rd-line,#dbe2ea)', borderRadius: '12px', padding: '24px',
       width: 'min(340px, calc(100vw - 48px))', boxSizing: 'border-box',
-      background: '#ffffff', color: '#23262b', font: '13px/1.7 sans-serif',
+      background: 'var(--rd-card,#ffffff)', color: 'var(--rd-fg,#23262b)', font: '13px/1.7 sans-serif',
       boxShadow: '0 6px 24px rgba(0,0,0,.16)',
     })
     const title = document.createElement('strong')
@@ -34,7 +34,7 @@ export function confirmReadingDelete() {
     Object.assign(title.style, { display: 'block', fontSize: '15px', fontWeight: '600' })
     title.textContent = '删除代读结果？'
     const message = document.createElement('p')
-    Object.assign(message.style, { margin: '8px 0 0', fontSize: '12px', lineHeight: '1.7', color: '#6b7280' })
+    Object.assign(message.style, { margin: '8px 0 0', fontSize: '12px', lineHeight: '1.7', color: 'var(--rd-muted,#6b7280)' })
     // 中性说法：这个确认框同时服务书页代读、PDF 代读和视频代读（2026-12 文案体检：
     // 原先写"原书正文不受影响"，视频代读时"原书"没有所指）。
     message.textContent = '删除后无法恢复，原文本身不受影响。'
@@ -46,18 +46,26 @@ export function confirmReadingDelete() {
     remove.textContent = '删除'
     Object.assign(cancel.style, {
       font: 'inherit', fontSize: '12px', padding: '6px 16px', borderRadius: '8px', cursor: 'pointer',
-      border: '1px solid #d0d0d0', background: '#ffffff', color: '#23262b',
+      border: '1px solid var(--rd-line,#d0d0d0)', background: 'var(--rd-card,#ffffff)', color: 'var(--rd-fg,#23262b)',
     })
     Object.assign(remove.style, {
       font: 'inherit', fontSize: '12px', fontWeight: '600', padding: '6px 16px', borderRadius: '8px', cursor: 'pointer',
-      border: '1px solid #e8cdc7', background: '#ffffff', color: '#a33d32',
+      border: '1px solid var(--rd-line,#e8cdc7)', background: 'var(--rd-card,#ffffff)', color: 'var(--rd-danger,#a33d32)',
     })
-    const finish = value => { dialog.close(); dialog.remove(); resolve(value) }
+    const syncAppearance = () => window.CoReadReaderAppearance?.applyTo(dialog)
+    const finish = value => {
+      window.removeEventListener('coread-appearance-change', syncAppearance)
+      dialog.close()
+      dialog.remove()
+      resolve(value)
+    }
     cancel.onclick = () => finish(false)
     remove.onclick = () => finish(true)
     dialog.addEventListener('cancel', event => { event.preventDefault(); finish(false) })
     actions.append(cancel, remove)
     dialog.append(title, message, actions)
+    syncAppearance()
+    window.addEventListener('coread-appearance-change', syncAppearance)
     document.body.appendChild(dialog)
     dialog.showModal()
     cancel.focus()

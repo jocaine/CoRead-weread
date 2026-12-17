@@ -16,6 +16,7 @@ import path from 'node:path'
 import {
   MAX_RULES,
   parseRules,
+  isLegacyProse,
   renderRules,
   addRule,
   readRules,
@@ -56,6 +57,13 @@ test('parseRules：空文本 / 纯散文 → 空数组', () => {
   assert.deepEqual(parseRules('这是一段散文，没有任何列表标记。'), [])
 })
 
+test('isLegacyProse：空清单的文件头不算旧版散文，有正文才算', () => {
+  assert.equal(isLegacyProse(''), false)
+  assert.equal(isLegacyProse(renderRules([])), false, '只有标题/说明的空清单要能正常读写')
+  assert.equal(isLegacyProse(renderRules(['甲'])), false)
+  assert.equal(isLegacyProse('这是一段旧版散文，没有列表格式。'), true)
+})
+
 test('buildOrganizePrompt：任务在前、数据标只读、输出骨架在最后（prompt-craft 八问）', () => {
   const p = buildOrganizePrompt(['甲', '乙'], '别老夸我')
   assert.match(p.split('\n')[0], /^把用户刚说的一句相处要求并进/, '第一行是这件事本身')
@@ -80,6 +88,14 @@ test('buildOrganizePrompt：每条要能被判定，并给了换话题的形状�
   assert.match(p, /一眼看出这一轮做没做到/)
   assert.match(p, /--- 例子（内容和这次无关，只看形状）---/)
   assert.match(p, /（例子结束）/)
+})
+
+test('buildOrganizePrompt：规则整理成统一句式（每次回答／当…时），指代写清', () => {
+  const p = buildOrganizePrompt([], 'x')
+  assert.match(p, /每次回答：<必须做的>；不要<禁止的>。/)
+  assert.match(p, /当<用户能说出的触发条件>时：<必须做的>；不要<禁止的>。/)
+  assert.match(p, /用户统一写“用户”/)
+  assert.match(p, /用户能在侧栏看到并手动改它/)
 })
 
 test('buildOrganizePrompt：程度词要换成能数的界，并让用户看得见替他定成了什么', () => {

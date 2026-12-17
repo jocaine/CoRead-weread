@@ -41,7 +41,9 @@ test('微读的其它页（书架 / 详情 / 搜索）不是书页 —— 侧栏
 test('文库类网页阅读源是 page，别的网页是 other —— 两者都算"不在读书"', () => {
   assert.equal(activeTabKind('https://www.marxists.org/chinese/marx/01.htm'), 'page')
   assert.equal(activeTabKind('https://www.bilibili.com/video/BV1xx'), 'page')
+  assert.equal(activeTabKind('https://www.douyin.com/video/7697619165984855396'), 'page')
   for (const u of [
+    'https://www.douyin.com/jingxuan',
     'https://news.qq.com/a/20261101',
     'chrome://extensions/',
     'about:blank',

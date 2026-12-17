@@ -1,16 +1,16 @@
 {
   "manifest_version": 3,
   "name": "CoRead — AI 共读",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "微信读书划线共读、框选与划词翻译、PDF 阅读器；需配合 CoRead 本机服务使用",
-  "minimum_chrome_version": "102",
+  "minimum_chrome_version": "116",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
-  "permissions": ["storage", "sidePanel", "tabs", "unlimitedStorage", "activeTab", "scripting", "alarms"],
+  "permissions": ["storage", "sidePanel", "tabs", "unlimitedStorage", "activeTab", "scripting", "alarms", "offscreen", "declarativeNetRequestWithHostAccess", "downloads"],
   "side_panel": {
     "default_path": "sidebar.html"
   },
@@ -19,9 +19,17 @@
     "https://*.weread.qq.com/*",
     "https://www.marxists.org/*",
     "https://www.bilibili.com/*",
+    "https://*.bilivideo.com/*",
+    "https://*.bilivideo.cn/*",
+    "https://*.akamaized.net/*",
     "https://www.xiaohongshu.com/*",
+    "https://www.douyin.com/*",
+    "https://*.douyinvod.com/*",
+    "https://*.douyinstatic.com/*",
+    "https://*.douyinpic.com/*",
     "https://*.xhscdn.com/*",
-    "http://127.0.0.1:7239/*"
+    "http://127.0.0.1:7239/*",
+    "https://coread.oss-cn-beijing.aliyuncs.com/*"
   ],
   "optional_host_permissions": ["https://*/*", "http://*/*"],
   "background": {
@@ -38,13 +46,13 @@
     },
     {
       "matches": ["https://weread.qq.com/*"],
-      "js": ["reading-deck-host.js", "guided-reading-entry.js", "content.js"],
+      "js": ["reader-appearance.js", "reading-deck-host.js", "guided-reading-entry.js", "content.js"],
       "run_at": "document_end",
       "all_frames": true
     },
     {
       "matches": ["https://www.marxists.org/chinese/*", "https://www.bilibili.com/*"],
-      "js": ["video-url.js", "reading-deck-host.js", "guided-reading-entry.js", "source-mia.js"],
+      "js": ["video-url.js", "reader-appearance.js", "reading-deck-host.js", "guided-reading-entry.js", "source-mia.js"],
       "run_at": "document_end",
       "all_frames": true
     },
@@ -61,7 +69,23 @@
     },
     {
       "matches": ["https://www.xiaohongshu.com/*"],
-      "js": ["video-source-xhs.js"],
+      "js": ["video-url.js", "reader-appearance.js", "social-video-entry.js", "video-source-xhs.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://www.douyin.com/*"],
+      "js": ["douyin-media-page.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.douyin.com/*"],
+      "js": ["video-url.js", "douyin-media.js", "reader-appearance.js", "social-video-entry.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://www.xiaohongshu.com/board/*"],
+      "js": ["video-url.js", "favorite-xhs-page.js"],
       "run_at": "document_idle"
     }
   ],
@@ -87,11 +111,16 @@
     "translate-selection": {
       "suggested_key": { "default": "Alt+T" },
       "description": "划词翻译（翻译选中的文字）"
+    },
+    "voice-input": {
+      "suggested_key": { "default": "Ctrl+Shift+8" },
+      "description": "语音输入（全局快捷键；开启懒人模式后自动发送并朗读）",
+      "global": true
     }
   },
   "web_accessible_resources": [
     {
-      "resources": ["guided-reading.html", "guided-reading.css", "guided-reading-page.js", "guided-reading-model.js", "reading-delete.js", "reading-source-units.js", "reading-source-preview.js", "onward-handoff-model.js", "onward-handoff-view.js", "source-popover-position.js"],
+      "resources": ["reader-appearance.js", "guided-reading.html", "guided-reading.css", "guided-reading-page.js", "guided-reading-model.js", "reading-delete.js", "reading-source-units.js", "reading-source-preview.js", "onward-handoff-model.js", "onward-handoff-view.js", "source-popover-position.js"],
       "matches": ["https://weread.qq.com/*", "https://www.marxists.org/*", "https://www.bilibili.com/*"]
     },
     {

@@ -2,22 +2,14 @@
 
 ## 版本号在哪
 
-**唯一真源：`extension/manifest.json` 里的 `version`。**
+这里有两个版本号，各管各的，**不要求相同**：
 
-改这一个数字就够了，其它地方都会跟着走：
+| 文件 | 管什么 | 谁读它 |
+|---|---|---|
+| `receiver/package.json` 的 `version` | Windows 后台程序版本 | 便携包 zip 名字（`pack-portable-zip.ps1`）、发版 tag 校验（GitHub Actions）、扩展 `/ping` 读到的 `desktopVersion`、自动更新清单 `latest.json` |
+| `extension/manifest.json` 的 `version` | 浏览器扩展版本 | Chrome 判断插件要不要更新、扩展的更新说明 |
 
-| 谁读它 | 用途 |
-|---|---|
-| Chrome | 判断插件要不要更新（**数字不变，用户浏览器就不会更新**） |
-| `pack-portable-zip.ps1` | 生成的 zip 名字，如 `CoRead-0.3.1-portable.zip` |
-| GitHub Actions | 校验 tag 与它是否一致，不一致直接报错 |
-
-> **仓库里另外三个 `package.json` 都故意不写 `version`**（2026-10 去掉的）。
-> 它们原来各写着一个 `0.1.0`，从来没跟 manifest 走过 —— 于是"版本号"在仓库里
-> 有三处、其中两处是错的。既然没有任何代码读它们（`agent/package.json` 与
-> `receiver/package.json` 进包只是为了 `"type": "module"`），就删掉，让
-> "唯一真源"这句话**字面上成立**，而不是靠人记得同步。
-> 别再加回来：多一个数字，就多一次对不上的机会。
+**推 tag 时，tag 必须等于 `v` + `receiver/package.json` 的 version。** 后台版本最后一段还必须是偶数（`pack-portable-zip.ps1` 的校验）。
 
 ### 怎么进位
 
@@ -54,7 +46,22 @@ git push origin main --tags
 ```
 
 推上去之后 `.github/workflows/release.yml` 会自动：
-打包便携包 → 校验 tag 与 manifest 版本一致 → 建 Release → 上传 zip。
+打包便携包 → 校验 tag 与后台版本一致 → 上传国内下载源（先 ZIP，最后覆盖 `latest.json`）→ 建 Release → 上传 zip。
+
+### 国内下载源（阿里云 OSS）
+
+用户侧的版本检查和安装包下载都走这里，不再访问 GitHub：
+
+```
+https://coread.oss-cn-beijing.aliyuncs.com/releases/latest.json
+https://coread.oss-cn-beijing.aliyuncs.com/releases/CoRead-<后台版本>-portable.zip
+```
+
+- 上传脚本：`installer/publish/index.mjs`（CI 里先 `npm ci --prefix installer/publish`）。它只在发版时用，不进用户包。
+- 本地验证清单生成（不上传）：`node installer/publish/index.mjs --dry-run`。
+- 需要的 GitHub Repository Secrets：`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_BUCKET`（`coread`）、`OSS_REGION`（`cn-beijing` 或 `oss-cn-beijing`）。
+- Bucket 必须是**公共读**，否则扩展读到 403。`latest.json` 以 `Cache-Control: no-store` 上传；ZIP 按版本命名、长缓存，从不覆盖。
+- 换域名/换存储时，要同步改 `extension/desktop-update.js` 里的下载源和 `extension/manifest.json` 的 `host_permissions`。
 
 ---
 
@@ -130,6 +137,19 @@ powershell -ExecutionPolicy Bypass -File installer\pack-portable-zip.ps1
 
 然后去 https://github.com/jocaine/CoRead-weread/releases/new
 建 Release：填 tag（`v0.3.1`）、标题、说明，把 zip 拖进附件区，发布。
+
+**还必须把同一个 zip 传到国内源**，否则扩展检查不到这个版本（GitHub 只是留档，用户不走这里）：
+
+```powershell
+npm ci --prefix installer\publish
+$env:OSS_ACCESS_KEY_ID = '<你的 AccessKey ID>'
+$env:OSS_ACCESS_KEY_SECRET = '<你的 AccessKey Secret>'
+$env:OSS_BUCKET = 'coread'
+$env:OSS_REGION = 'cn-beijing'
+node installer\publish\index.mjs
+```
+
+密钥不要写进仓库、不要贴进聊天；跑完把环境变量清掉。
 
 ### 打包脚本的可选参数
 

@@ -1,0 +1,15 @@
+:root { color-scheme: light dark; font: 16px/1.6 system-ui, "Microsoft YaHei UI", sans-serif; }
+body { margin: 0; }
+main { box-sizing: border-box; max-width: 38rem; margin: clamp(1.5rem, 12vh, 8rem) auto; padding: 0 1.5rem 2rem; }
+header { display: flex; align-items: center; gap: .65rem; font-weight: 650; }
+h1 { font-size: clamp(1.55rem, 5vw, 2.25rem); line-height: 1.2; margin: 1.6rem 0 .75rem; }
+p { margin: 0 0 1.25rem; }
+.steps { margin: 1rem 0 .75rem; }
+.primary, button { display: inline-block; font: inherit; font-weight: 600; padding: .55rem 1rem; border-radius: .65rem; }
+.primary { background: #126342; color: white; text-decoration: none; }
+button { background: Canvas; color: CanvasText; border: 1px solid currentColor; cursor: pointer; }
+:focus-visible { outline: 2px solid currentColor; outline-offset: 4px; }
+.primary:focus-visible { outline-color: #54866c; }
+#release-notes { margin-top: 2rem; }
+#release-versions { display: flex; flex-wrap: wrap; gap: .5rem; }
+#release-versions button[aria-pressed="true"] { background: #126342; color: white; }

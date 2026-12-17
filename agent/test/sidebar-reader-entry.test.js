@@ -9,6 +9,9 @@
  *   ① 「⋯」菜单顶层新增 `#mm-reader`（点一下**直接弹出选文件**）；
  *   ② 工具箱里那个「阅读器」tab 连按钮一起删掉（留着就是两套入口，又回到"到底该点哪个"）。
  *
+ * 2026-12 用户要求把「⋯」菜单里的 3 个入口去掉（PDF 阅读器 / 从已读书籍中选择 / 自检），
+ * 所以 ① 反过来锁：菜单里不再有 `#mm-reader`，入口只剩无书界面底部那条与托盘双击。
+ *
  * 这个文件锁住的正是这两条 —— 用真 sidebar.js 跑在 DOM 替身上，点给用户看的那两个
  * 控件，断言真的开了阅读器标签页、且 URL 带 `?pick=1`（不带的话用户落地还得自己再点一次）。
  *
@@ -155,16 +158,11 @@ function loadSidebar({ booksFail = false } = {}) {
   return { X: ctx.__X, getById, ids, tabsCreated }
 }
 
-// ── ① 菜单里那一项：点一下 = 开阅读器 + 直接弹选文件 ──────────────────────────
-test('点「⋯ → 📕 PDF 阅读器」→ 开阅读器标签页，且带上 ?pick=1', () => {
+// ── ① 「⋯」菜单里的入口已移除（2026-12 用户要求）；无书界面那条照旧 ──────────
+test('「⋯」菜单不再有 PDF 阅读器入口，装载时也不自己开标签页', () => {
   const { getById, tabsCreated } = loadSidebar()
-  const item = getById('mm-reader')
-  assert.ok(item, '菜单里必须有 #mm-reader（没有它这个入口就是空的）')
-  item.click()
-  assert.equal(tabsCreated.length, 1, '应该恰好开一个标签页')
-  assert.equal(tabsCreated[0].url, 'chrome-extension://test/reader.html?pick=1',
-    'URL 必须带 ?pick=1 —— 不带的话用户落地后还得自己再点一次「打开 PDF」')
-  assert.equal(tabsCreated[0].active, true, '新标签页要切过去（否则用户以为没反应）')
+  assert.ok(!getById('mm-reader'), '「⋯」菜单里不该再有 #mm-reader（2026-12 已移除）')
+  assert.equal(tabsCreated.length, 0, '装载侧栏时不点按钮就不许开阅读器标签页')
 })
 
 // ── ② 无书界面那个按钮：同一条路 ──────────────────────────────────────────────

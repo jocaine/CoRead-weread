@@ -94,18 +94,13 @@ if ($nonAscii.Count) {
 }
 Write-Host '✅ 仓库内 .bat / .cmd / .vbs 均为纯 ASCII'
 
-# ── 版本号：从插件 manifest 读，保证一致 ────────────────────────────
-$manifest = Join-Path $repo 'extension\manifest.json'
-if (-not (Test-Path $manifest)) { Fail "找不到 extension\manifest.json" }
-# ⚠️ 必须显式按 UTF-8 读，不能用 Get-Content -Raw（2026-10-07 实测踩坑）：Windows PowerShell
-# 5.1 对**无 BOM** 的文件按系统 ANSI（中文 Windows = GBK）解码，而 manifest.json 是入库的
-# 无 BOM UTF-8，于是 "name": "CoRead — AI 共读" 被读成乱码，ConvertFrom-Json 直接抛
-# ArgumentException —— 打包在"读版本号"这一步就中止，根本走不到后面。中文 Windows 上必现，
-# 英文 Windows（ANSI=CP1252）恰好不炸，所以 CI 看不出来（与 test\ 那类"本地/CI 行为不一致"同型）。
-# 别指望给 manifest.json 补 BOM 绕过：它是浏览器插件清单，入库形态就该是无 BOM。
-$ver = ([System.IO.File]::ReadAllText($manifest, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json).version
-if (-not $ver) { Fail '没能从 manifest 读出 version' }
-Write-Host "插件版本: $ver`n"
+# ── Windows 后台版本 ───────────────────────────────────────────────
+$desktopPackage = Join-Path $repo 'receiver\package.json'
+if (-not (Test-Path $desktopPackage)) { Fail '找不到 receiver\package.json' }
+# Windows PowerShell 5.1 会按系统 ANSI 读取无 BOM 的 UTF-8 文件，必须显式按 UTF-8 读。
+$ver = ([System.IO.File]::ReadAllText($desktopPackage, [System.Text.Encoding]::UTF8) | ConvertFrom-Json).version
+if ($ver -notmatch '^\d+\.\d+\.\d*[02468]$') { Fail 'Windows 后台版本必须是三段数字，最后一段为偶数' }
+Write-Host "Windows 后台版本: $ver`n"
 
 # ── 1. 干净暂存目录 ─────────────────────────────────────────────────
 # 先检查有没有正在运行的 CoRead 占着这些目录。
@@ -199,13 +194,26 @@ Copy-Item (Join-Path $PSScriptRoot 'portable\DATA-README.txt') (Join-Path $dataR
 
 # ── 3. Node 运行时（只带 node.exe）──────────────────────────────────
 Write-Host '--- Node 运行时 ---'
-# 三种取 Node 的方式，优先级从高到低：
+# 取 Node 的方式，优先级从高到低：
 #   1) -NodeDir       指定一个已含 node.exe 的目录（CI 里指向 runner 自带的 Node，最快且不联网）
-#   2) 本地缓存         %TEMP%\node-official\node-<版本>-win-x64（上次下载解压留下的）
-#   3) 下载官方 zip    可用环境变量 COREAD_NODE_MIRROR 换镜像前缀
+#   2) 本机已安装     仅复用版本和 x64 架构都匹配的 node.exe，避免重复联网下载
+#   3) 本地缓存         %TEMP%\node-official\node-<版本>-win-x64（上次下载解压留下的）
+#   4) 下载官方 zip    可用环境变量 COREAD_NODE_MIRROR 换镜像前缀
 #                      （官方站在 GitHub 上，国内偶尔慢；换镜像时设成如
 #                       https://registry.npmmirror.com/-/binary/node 即可）
 $nodeSrc = $NodeDir
+if (-not $nodeSrc) {
+  $localNode = Get-Command -Name 'node.exe' -CommandType Application -EA SilentlyContinue | Select-Object -First 1
+  if ($localNode) {
+    try {
+      $localIdentity = & $localNode.Source -p "process.version + ' ' + process.arch"
+      if ($LASTEXITCODE -eq 0 -and $localIdentity -eq "$NodeVersion x64") {
+        $nodeSrc = Split-Path -Path $localNode.Source -Parent
+        Write-Step "使用本机 Node：$($localNode.Source)（$localIdentity，无需下载）"
+      }
+    } catch { Write-Step '本机 Node 无法读取，继续检查缓存。' }
+  }
+}
 if (-not $nodeSrc) {
   $nodeSrc = Join-Path $env:TEMP ("node-official\node-{0}-win-x64" -f $NodeVersion)
   if (-not (Test-Path (Join-Path $nodeSrc 'node.exe'))) {
@@ -256,6 +264,14 @@ $embeddingSetup = Join-Path $repo 'agent\scripts\prepare-local-embedding.mjs'
 $embeddingOut = Join-Path $agentOut 'models\local-embedding'
 & (Join-Path $internal 'node.exe') $embeddingSetup --stage $embeddingOut
 if ($LASTEXITCODE -ne 0) { Fail '本地会意检索模型准备失败' }
+
+$speechOut = Join-Path $agentOut 'speech-runtime'
+New-Item -ItemType Directory -Path $speechOut -Force | Out-Null
+Copy-Item (Join-Path $repo 'agent\speech-runtime\package.json') $speechOut
+Copy-Item (Join-Path $repo 'agent\speech-runtime\package-lock.json') $speechOut
+& npm.cmd ci --prefix $speechOut --ignore-scripts --no-audit --no-fund
+if ($LASTEXITCODE -ne 0) { Fail '本地语音运行组件准备失败' }
+if (-not (Test-Path (Join-Path $speechOut 'node_modules\sherpa-onnx-win-x64\sherpa-onnx.node'))) { Fail '语音运行组件缺少 Windows x64 版本' }
 
 $trainingSetup = Join-Path $repo 'agent\scripts\prepare-local-training.mjs'
 $trainingOut = Join-Path $agentOut 'models\local-training'
@@ -379,6 +395,12 @@ if ($recvStray.Count) {
 # 藏进"不要动"的文件夹里说不通。它本身也是纯前端资源，没有可动的风险。
 Copy-Item (Join-Path $repo 'extension') $StageDir -Recurse
 Remove-Item (Join-Path $StageDir 'extension\test') -Recurse -Force -EA SilentlyContinue
+# 后台也读取这些共用模块；包内后台在 internal 下，相对引用需要同层 extension。
+$sharedExt = Join-Path $internal 'extension'
+New-Item -ItemType Directory -Path $sharedExt -Force | Out-Null
+foreach ($name in @('onward-handoff-model.js', 'guided-reading-model.js', 'reading-source-units.js', 'reader-format.js')) {
+  Copy-Item (Join-Path $repo ('extension\' + $name)) $sharedExt
+}
 # 教程（2026-10-20 起）不再是一套内置的虚拟书，改成一本真 PDF 由用户放进书库，
 # 所以 extension\tutorial\ 那一整套已经删除——这里不再有关于它的任何校验。
 
@@ -679,6 +701,17 @@ $need = @(
   'internal\agent\index.js',
   'internal\agent\AGENT.md',
   'internal\agent\lib\paths.js',
+  'internal\extension\onward-handoff-model.js',
+  'internal\extension\guided-reading-model.js',
+  'internal\extension\reading-source-units.js',
+  'internal\extension\reader-format.js',
+  'extension\reader-appearance.js',
+  'extension\reader-ebook.js',
+  'extension\reader-format.js',
+  'extension\vendor\foliate\epub.js',
+  'extension\vendor\foliate\epubcfi.js',
+  'extension\vendor\foliate\mobi.js',
+  'extension\vendor\foliate\LICENSE',
   'internal\agent\models\local-embedding\bge-small-zh-v1.5\onnx\model_quantized.onnx',
   'internal\agent\models\local-training\python\python.exe',
   'internal\agent\models\local-training\model\model.safetensors',

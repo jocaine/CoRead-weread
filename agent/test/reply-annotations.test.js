@@ -223,3 +223,82 @@ test('自主代读备注只带选中交代对应的原文与相邻片段，不�
     assert.doesNotMatch(preview, /材料20。/)
   } finally { store.close() }
 })
+
+test('同一份普通带读结果的多处划线都能带入对应原文，同一片区只附一次', () => {
+  const store = openChatStore(':memory:')
+  try {
+    const sourceText = '第一段原文。第二段原文。'
+    const reading = {
+      scope: 'selection', title: '书', sourceText,
+      units: ['第一段原文。', '第二段原文。'],
+      introduction: '导语',
+      sections: [
+        { kind: 'pass', from: 1, to: 1, title: '一段', body: '讲解一' },
+        { kind: 'pass', from: 2, to: 2, title: '二段', body: '讲解二' },
+      ],
+    }
+    const id = store.insertMessage({ conv: 'bookA', role: 'assistant', content: '讲解一\n讲解二',
+      payload: { guidedReading: reading } })
+    const blockText = { 'section-0': '讲解一', 'section-1': '讲解二', 'source-1': '第二段原文。' }
+    const make = (annotationId, selected, blockId, start = 0) => ({ id: annotationId, text: selected, comment: '为什么？',
+      source: { messageId: id, startOffset: start, endOffset: start + selected.length, text: blockText[blockId],
+        format: 'guided-reading-text-v1', blockId } })
+    const annotations = normalizeReplyAnnotations([
+      make('a', '讲解一', 'section-0'),
+      make('b', '讲解二', 'section-1'),
+      make('c', '第二段', 'source-1'),
+      make('d', '讲解', 'section-0'),
+    ], { store, conv: 'bookA' })
+    assert.equal(annotations.length, 4)
+    const prompt = withReplyAnnotations('问', annotations, { store })
+    const block = prompt.match(/\[带读对应原文\]\n[^\n]*\n([\s\S]*?)\n\[\/带读对应原文\]/)
+    assert.ok(block, '应当附上带读对应原文')
+    const sources = JSON.parse(block[1])
+    assert.deepEqual(sources.map(s => s.originalText).sort(), ['第一段原文。', '第二段原文。'].sort())
+    const first = sources.find(s => s.originalText === '第一段原文。')
+    assert.equal(first.annotations.length, 2, '同一片区的两处划线合并到一份原文下')
+    assert.deepEqual(first.annotations.map(a => a.blockId), ['section-0', 'section-0'])
+    const second = sources.find(s => s.originalText === '第二段原文。')
+    assert.match(second.coverage, /直接选择/)
+    assert.deepEqual(second.annotations, [
+      { blockId: 'section-1', text: '讲解二' },
+      { blockId: 'source-1', text: '第二段' },
+    ])
+  } finally { store.close() }
+})
+
+test('往后读原文浮层里直接选中的书中原文：核验编号并作为已选片段带入', () => {
+  const store = openChatStore(':memory:')
+  try {
+    const content = '第一句。第二句。'
+    const sourceUnits = [
+      { id: 1, text: '材料一。', kind: 'covered' },
+      { id: 2, text: '材料二。', kind: 'covered' },
+      { id: 3, text: '材料三。', kind: 'preview' },
+    ]
+    const handoff = { version: 1, units: sourceUnits, parts: [
+      { start: 0, end: 4, kind: 'covered', sourceIds: [1] },
+      { start: 4, end: content.length, kind: 'covered', sourceIds: [2] },
+    ] }
+    const id = store.insertMessage({ conv: 'bookA', role: 'assistant', content, payload: { guidedReading: {
+      scope: 'onward', finished: true, handoff, sourceUnits,
+    } } })
+    const annotation = { id: 'a', text: '材料', comment: '指什么', source: {
+      messageId: id, startOffset: 0, endOffset: 2, text: '材料二。', sourceUnitId: 2, format: 'onward-source-v1',
+    } }
+    const normalized = normalizeReplyAnnotations([annotation], { store, conv: 'bookA' })
+    assert.equal(normalized[0].source.format, 'onward-source-v1')
+    assert.equal(normalized[0].source.sourceUnitId, 2)
+    const prompt = withReplyAnnotations('问', normalized, { store })
+    const block = prompt.match(/\[代读覆盖的书中原文\]\n[^\n]*\n([\s\S]*?)\n\[\/代读覆盖的书中原文\]/)
+    assert.ok(block, '应当附上代读覆盖的书中原文')
+    const sources = JSON.parse(block[1])
+    assert.deepEqual(sources[0].mappings, [{ text: '材料', kind: 'covered', sourceIds: [2], directlySelected: true }])
+    assert.equal(sources[0].excerpts.find(e => e.id === 2).directlySelected, true)
+    assert.equal(sources[0].excerpts.some(e => e.id === 3), false, '不把后文预览混进来')
+    assert.throws(() => normalizeReplyAnnotations([{ ...annotation,
+      source: { ...annotation.source, sourceUnitId: 9 } }], { store, conv: 'bookA' }), /不符/)
+    assert.throws(() => normalizeReplyAnnotations([{ ...annotation,
+      source: { ...annotation.source, text: '别的' } }], { store, conv: 'bookA' }), /位置无效/)
+  } finally { store.close() }
+})

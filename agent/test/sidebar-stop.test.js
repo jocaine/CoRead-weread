@@ -52,7 +52,7 @@ function makeEl(id = '') {
   return el
 }
 
-function loadSidebar({ graphViewStub = null, stackHits = [], stackUsed = null, replyComments = null, annotationVersion = 1 } = {}) {
+function loadSidebar({ graphViewStub = null, stackHits = [], stackUsed = null, replyComments = null, annotationVersion = 2 } = {}) {
   const html = fs.readFileSync(HTML, 'utf8')
   const ids = new Set([...html.matchAll(/id="([A-Za-z0-9_-]+)"/g)].map((m) => m[1]))
   const cache = new Map()
@@ -88,7 +88,10 @@ function loadSidebar({ graphViewStub = null, stackHits = [], stackUsed = null, r
     return json({})
   }
   const ctx = {
-    document: doc, window: { CoreadReplyComments: replyComments, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
+    document: doc,
+    window: { CoreadReplyComments: replyComments, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }),
+      // sidebar.js 顶层会从页面脚本读视频地址规则（video-url.js）；测试里给一条空规则即可
+      CoReadVideoUrl: { xhsId: () => '', isVideoUrl: () => false } },
     chrome: { storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
       tabs: { query: async () => [], sendMessage: async () => null, onActivated: { addListener() {} }, onUpdated: { addListener() {} } },
       runtime: { sendMessage() {}, onMessage: { addListener() {} } } },
@@ -256,6 +259,23 @@ test('回归：流吐完但答案没落库时仍是「停止」，落库后回�
   X.emit({ type: 'message', role: 'assistant', content: '答（完整）', timestamp: ts + 5000, bookKey: '' })
   console.log('  [btn-end] 落库后按钮="%s"', btn.textContent)
   assert.equal(btn.textContent, '发送', '答案落库后才回「发送」')
+})
+
+test('回归：视频代读的孤儿结束标记不许把发送按钮卡在「停止」（2026-12 实报）', async () => {
+  const { X, getById } = loadSidebar()
+  await flush()
+  const btn = getById('send-btn')
+  assert.equal(btn.textContent, '发送', '前置：侧栏没有在等任何回答')
+  // 视频代读从视频页的卡片提交：不经过 startWaiting（没有提问气泡、也没有流式气泡）。
+  // 主程序曾经仍写一条只有 _stream=-1、没有流式开头的结束标记；侧栏照单全收就把
+  // _streamDone 置真，按钮从此停在「停止」，直到关掉侧栏。
+  X.emit({ role: 'assistant', content: '', _stream: -1, bookKey: 'video_BVtest', replyToTs: 1797310716955 })
+  assert.equal(X.getState().streamDone, false, '没有开头的结束标记不能算「字吐完了、等落库」')
+  assert.equal(btn.textContent, '发送', '按钮留在「发送」')
+  // 结果本身走 guidedReading 分支（视频结果只更新列表，不画侧栏气泡），同样不许复位/污染按钮
+  X.emit({ type: 'message', role: 'assistant', id: 4242, content: '代读结果', timestamp: 1797310731939,
+    bookKey: 'video_BVtest', guidedReading: { title: '视频', scope: '整个视频', chars: 100 } })
+  assert.equal(btn.textContent, '发送', '结果到达后按钮仍是「发送」')
 })
 
 

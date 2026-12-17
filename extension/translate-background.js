@@ -18,6 +18,8 @@
  *   { action: 'testConnection' }              → { ok, text }
  */
 
+import './video-url.js'
+
 import {
   API_CONFIG_PATH,
   IMAGE_PROMPT,
@@ -310,35 +312,20 @@ async function captureScreen() {
 }
 
 // ── 配置 ──────────────────────────────────────────────────────────────────────
-/**
- * 读取工具箱里的开关与可选覆盖项。
- * enabled 缺省为 true（没写过这个键 = 没关过）。
- */
-async function readOverrides() {
-  const store = await chrome.storage.local.get([
-    STORE_KEYS.enabled,
-    STORE_KEYS.apiBaseOverride,
-    STORE_KEYS.apiKeyOverride,
-    STORE_KEYS.modelOverride,
-    STORE_KEYS.legacyVisionModel,
-  ])
-  const model = String(store[STORE_KEYS.modelOverride] ?? '').trim()
-    || String(store[STORE_KEYS.legacyVisionModel] ?? '').trim()
-  return {
-    enabled: store[STORE_KEYS.enabled] !== false,
-    apiBase: String(store[STORE_KEYS.apiBaseOverride] ?? '').trim().replace(/\/+$/, ''),
-    apiKey: String(store[STORE_KEYS.apiKeyOverride] ?? '').trim(),
-    model,
-  }
+/** 工具箱里的翻译开关。enabled 缺省为 true（没写过这个键 = 没关过）。 */
+async function readEnabled() {
+  const store = await chrome.storage.local.get([STORE_KEYS.enabled])
+  return store[STORE_KEYS.enabled] !== false
 }
 
 /**
  * 配置以 CoRead 的 agent/api-config.json 为唯一真源（经 receiver 读取），每次调用先读真源
  * 并刷新本地缓存；receiver 没起来时退回缓存。
- * 工具箱里配置了覆盖项时按字段覆盖：已填写的项覆盖 CoRead 的同名项，未填写的项沿用其值。
+ * 翻译与识图用「模型 API 配置 → 翻译与识图」这一组（visionBase/visionKey/visionModel）：
+ * 已填写的项覆盖对话模型同名项，未填写的项沿用对话模型的值。
  */
 async function readConfig() {
-  const ov = await readOverrides()
+  const enabled = await readEnabled()
   const store = await chrome.storage.local.get([STORE_KEYS.config])
   const cached = store[STORE_KEYS.config] || {}
 
@@ -348,11 +335,23 @@ async function readConfig() {
     const resp = await fetch(RECEIVER_URL + API_CONFIG_PATH)
     if (!resp.ok) throw new Error('HTTP ' + resp.status)
     const data = await resp.json()
-    if (data && data.apiBase && data.apiKey) {
+    const vision = data?.vision?.custom && typeof data.vision.custom === 'object'
+      ? {
+          apiBase: String(data.vision.custom.apiBase ?? '').trim().replace(/\/+$/, ''),
+          apiKey: String(data.vision.custom.apiKey ?? '').trim(),
+          model: String(data.vision.custom.model ?? '').trim(),
+        }
+      : null
+    // 对话模型没配、但「翻译与识图」自己配齐了地址与 Key，也算有可用配置：
+    // 以前覆盖项存在扩展本地能单独用，搬进服务端配置后这条不能被「对话模型未配置」挡死。
+    const chatReady = !!(data && data.apiBase && data.apiKey)
+    const visionReady = !!(data?.vision?.effective?.apiBase && data?.vision?.effective?.apiKey)
+    if (chatReady || visionReady) {
       live = {
-        apiBase: String(data.apiBase).trim(),
-        apiKey: String(data.apiKey).trim(),
+        apiBase: String(data.apiBase ?? '').trim(),
+        apiKey: String(data.apiKey ?? '').trim(),
         model: String(data.model ?? '').trim(),
+        vision,
         syncedAt: Date.now(),
       }
       await chrome.storage.local.set({ [STORE_KEYS.config]: live })
@@ -367,17 +366,22 @@ async function readConfig() {
     apiBase: String(cached.apiBase ?? '').trim(),
     apiKey: String(cached.apiKey ?? '').trim(),
     model: String(cached.model ?? '').trim(),
+    vision: cached.vision && typeof cached.vision === 'object' ? cached.vision : null,
   }
   const baseModel = String(base.model ?? '').trim()
   const baseApiBase = String(base.apiBase ?? '').trim()
+  const vision = base.vision && typeof base.vision === 'object' ? base.vision : {}
+  const visionApiBase = String(vision.apiBase ?? '').trim().replace(/\/+$/, '')
+  const visionApiKey = String(vision.apiKey ?? '').trim()
+  const visionModel = String(vision.model ?? '').trim()
   return {
-    enabled: ov.enabled,
-    apiBase: ov.apiBase || baseApiBase,
-    apiKey: ov.apiKey || String(base.apiKey ?? '').trim(),
-    model: ov.model || baseModel,
+    enabled,
+    apiBase: visionApiBase || baseApiBase,
+    apiKey: visionApiKey || String(base.apiKey ?? '').trim(),
+    model: visionModel || baseModel,
     baseApiBase,
     baseModel,
-    override: { apiBase: !!ov.apiBase, apiKey: !!ov.apiKey, model: !!ov.model },
+    override: { apiBase: !!visionApiBase, apiKey: !!visionApiKey, model: !!visionModel },
     fromCache: !live,
     syncError,
   }
@@ -511,10 +515,10 @@ async function postChat(target, apiKey, opts) {
 async function chat({ content, system = '', maxTokens = 8192, jsonMode = true, noThinking = true }) {
   const cfg = await readConfig()
   if (!cfg.apiBase || !cfg.apiKey) {
-    return fail('NOT_CONFIGURED', '尚未配置模型 API。请在侧栏「⋯ → 🔑 模型 API 配置」中填写地址与 Key')
+    return fail('NOT_CONFIGURED', '尚未配置模型 API。请在侧栏「⋯ → 模型 API 配置」的「翻译与识图」页填写地址与 Key')
   }
   if (!cfg.model) {
-    return fail('NOT_CONFIGURED', '未指定模型。请在工具箱翻译页的「自定义模型配置」或「模型 API 配置」中填写模型名')
+    return fail('NOT_CONFIGURED', '未指定模型。请在侧栏「⋯ → 模型 API 配置 → 翻译与识图」中填写模型名')
   }
 
   // 模型域名需在可选权限中授权，否则 fetch 会被浏览器拦截（表现为 Failed to fetch）
@@ -522,7 +526,7 @@ async function chat({ content, system = '', maxTokens = 8192, jsonMode = true, n
     const pattern = originPattern(cfg.apiBase)
     const granted = await chrome.permissions.contains({ origins: [pattern] })
     if (!granted) {
-      return fail('NEED_GRANT', '尚未授权访问模型域名 ' + pattern + '。请在工具箱翻译页点击「授权访问模型域名」', pattern)
+      return fail('NEED_GRANT', '尚未授权访问模型域名 ' + pattern + '。请在侧栏「⋯ → 工具箱 → 翻译」点击「授权访问模型域名」', pattern)
     }
   } catch {}
 
@@ -579,6 +583,17 @@ async function chat({ content, system = '', maxTokens = 8192, jsonMode = true, n
     return { ok: false, error: { code: 'UPSTREAM', message: '模型未返回内容' } }
   }
   return { ok: true, text }
+}
+
+/**
+ * 给「图文笔记图片文字识别」这类内部功能用：把一张图 + 一段提示词交给同一个模型通道。
+ *
+ * 为什么不直接 export chat：图片必须放在 user 消息的内容数组里（见 buildImageContent），
+ * 而且这条路只认纯文本输出（jsonMode: false，模型直接回正文、不要求 JSON）。
+ * 配置、域名授权、上游错误分类全部沿用翻译那套，不新开一条配置来源。
+ */
+export async function visionChat({ prompt, dataUrl, maxTokens = 4096 }) {
+  return chat({ content: buildImageContent(prompt, dataUrl), maxTokens, jsonMode: false })
 }
 
 async function translateImage(msg) {
@@ -921,7 +936,11 @@ async function readerBookInfo() {
    * ⚠️ 2026-10-27：`other`（跟阅读无关的页面）多带一格 `lastReader`，让侧栏能继续
    * 显示"最后那个阅读器标签页"的对话（见上面改版说明与 lastReaderTab）。
    */
-  const kind = activeTabKind(url)
+  let kind = activeTabKind(url)
+  if (kind === 'other' && url.startsWith('https://www.douyin.com/')) {
+    const feed = await chrome.tabs.sendMessage(tab.id, { action: 'coreadFeedCurrent' }).catch(() => null)
+    if (feed?.id || feed?.key) kind = 'page'
+  }
   const lastReader = kind === 'other' ? await lastReaderTab(tab) : null
   return {
     ok: true,
@@ -1105,7 +1124,7 @@ export function activeTabKind(url) {
       return 'weread'
     }
   }
-  if (isPageSourceUrl(s)) return 'page'
+  if (isPageSourceUrl(s) || globalThis.CoReadVideoUrl?.xhsId(s) || globalThis.CoReadVideoUrl?.douyinId(s)) return 'page'
   return 'other'
 }
 
@@ -1155,7 +1174,7 @@ async function openGuidedReadingInPlace(msg) {
   }
   try {
     if (!/^https?:\/\//i.test(tab.url || '')) throw Error('当前页不是可用的原文页')
-    await chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] }, files: ['reading-deck-host.js'] })
+    await chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] }, files: ['reader-appearance.js', 'reading-deck-host.js'] })
     const result = await chrome.tabs.sendMessage(tab.id, payload, { frameId: 0 })
     if (result) return result
   } catch {}
@@ -1175,6 +1194,10 @@ async function readerCommand(msg) {
     // 只有 reference 用得上；漏掉它的话阅读器只能退回"整卡"，表现是"划了半句、
     // 进引用的却是整页译文"——而且不报错。转发是白名单式的，所以新增字段必须加成这里。
     quote: msg && msg.quote,
+    // 语音找原文（懒人模式）：整段语音转写。只给 voiceQuote 用；同样必须白名单转发。
+    transcript: msg && msg.transcript,
+    // 同一条命令从"侧栏直发"和"后台广播"各到阅读器一次，用请求号去重（见 reader.js voiceQuote）
+    requestId: msg && msg.requestId,
     /**
      * bookId：**删除引用时**要带上它（forgetRef）。
      *
@@ -1793,6 +1816,15 @@ async function openReaderBook(msg) {
         const cur = new URL(tab.url || '')
         sameBook = (cur.searchParams.get('open') || '').toLowerCase() === hash
       } catch (e) {}
+      // 阅读器打开书后会清掉 ?open，或从书库换书；网址不能代表实际正在读的书。
+      let infoTimer
+      try {
+        const info = await Promise.race([
+          chrome.tabs.sendMessage(tab.id, { action: 'readerBookInfo' }),
+          new Promise(resolve => { infoTimer = setTimeout(() => resolve(null), 500) }),
+        ])
+        if (info?.ok && !info.loading) sameBook = String(info.book?.bookId || '').toLowerCase() === base.toLowerCase()
+      } catch {} finally { clearTimeout(infoTimer) }
       if (sameBook && wantChapter === 0) {
         await chrome.tabs.update(tab.id, { active: true })
         action = `focus tab ${tab.id}（已在读这一本，不重新加载）`
@@ -1831,9 +1863,8 @@ async function openReaderBook(msg) {
 
 /** 工具箱里关掉翻译时，四个入口统一挡在这里（「测试连接」不受影响，方便关着也能验证配置）。 */
 async function requireEnabled() {
-  const ov = await readOverrides()
-  if (ov.enabled) return null
+  if (await readEnabled()) return null
   // 快捷键路径没有面板可点，用角标给个反馈，否则按键像没反应
   flashBadge('关', '翻译已在工具箱中关闭')
-  return fail('DISABLED', '翻译已在工具箱中禁用。请在侧栏「⋯ → 🧰 工具箱 → 翻译」中启用')
+  return fail('DISABLED', '翻译已在工具箱中禁用。请在侧栏「⋯ → 工具箱 → 翻译」中启用')
 }

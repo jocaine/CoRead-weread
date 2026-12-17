@@ -46,16 +46,15 @@ export async function reportExtensionToHost() {
 /**
  * chrome.storage.local 的键。侧栏工具箱写入，translate-background 读取。
  *
- * 配置策略：默认全部沿用 CoRead 的 agent/api-config.json（经 receiver 读取）。
- * 下面三个 *Override 是可选的按字段覆盖：已填写的项覆盖同名项，未填写的项沿用其值。
+ * 配置策略（2026-12 整理后）：模型配置只有一个入口 = 侧栏「模型 API 配置」，
+ * 翻译与识图是其中一个页签（visionBase / visionKey / visionModel，存在 agent/api-config.json）。
+ * 这里只留扩展本地的偏好（翻译开关）与诊断信息。
+ * 旧版存在本地的 stApiBaseOverride / stApiKeyOverride / stModelOverride / stVisionModel
+ * 只由侧栏迁移一次，后台不再读取。
  */
 export const STORE_KEYS = {
   config: 'stConfig',                    // CoRead 配置的本地缓存（每次读真源后刷新）
   enabled: 'stEnabled',                  // 翻译总开关，缺省视为启用
-  apiBaseOverride: 'stApiBaseOverride',
-  apiKeyOverride: 'stApiKeyOverride',
-  modelOverride: 'stModelOverride',
-  legacyVisionModel: 'stVisionModel',    // 旧键：早期只能覆盖模型，读取时兼容
   // 最近一次翻译的诊断（锚点拿到了没有、文字落在哪个 frame）。
   // 特意存在扩展本地而不是只写进 receiver：诊断信息要能在不重启任何进程的情况下看到。
   lastDiag: 'stLastDiag',
@@ -449,7 +448,7 @@ export function classifyHttpError(status, bodyText) {
   if (isVisionUnsupported(status, bodyText)) {
     return {
       code: 'MODEL_NO_VISION',
-      message: '当前模型不支持图片输入。请在工具箱翻译页的「自定义模型配置 → 模型」中填写支持图片输入的模型',
+      message: '当前模型不支持图片输入。请在「模型 API 配置 → 翻译与识图」中换一个支持图片输入的模型',
       detail,
     }
   }
@@ -496,7 +495,7 @@ export function classifyFetchError(err, target = '', probeNote = '') {
     return {
       code: 'NETWORK',
       message: '无法连接模型服务' + where + note
-        + '。请检查「自定义模型配置 → API 地址」；如果浏览器开着系统代理/VPN，'
+        + '。请检查「模型 API 配置 → 翻译与识图」里的 API 地址；如果浏览器开着系统代理/VPN，'
         + '试试先关掉它，或把这个域名设为直连（浏览器走系统代理，很多「地址没错但连不上」都是代理造成的）',
       detail: name + ': ' + msg + (target ? ' | target=' + target : '') + (probeNote ? ' | probe=' + probeNote : ''),
     }

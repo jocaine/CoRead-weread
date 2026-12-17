@@ -1,0 +1,37 @@
+apiVersion: langbot/v1
+kind: Runner
+metadata:
+  name: coread
+  label:
+    en_US: CoRead Free Chat
+    zh_Hans: CoRead 自由对话
+  description:
+    en_US: Send each incoming message to the local CoRead agent and return its answer.
+    zh_Hans: 将收到的消息送入本机 CoRead 自由对话，并把对应回答发回原会话。
+spec:
+  usages: [event]
+  events:
+    - message.received
+  capabilities:
+    tool_calling: true
+  permissions:
+    tools: [detail, call]
+  config:
+    - name: coread_url
+      type: string
+      label:
+        en_US: CoRead receiver URL
+        zh_Hans: CoRead 本机服务地址
+      required: true
+      default: http://127.0.0.1:7239
+    - name: wait_seconds
+      type: integer
+      label:
+        en_US: Maximum wait for an answer
+        zh_Hans: 等待 CoRead 回答的最长秒数
+      required: true
+      default: 300
+execution:
+  python:
+    path: ./coread.py
+    attr: CoRead

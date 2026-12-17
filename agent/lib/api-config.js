@@ -37,6 +37,19 @@ export const CONFIG_KEYS = ['apiBase', 'apiKey', 'model']
 export const EMBED_KEYS = ['embedBase', 'embedKey', 'embedModel']
 
 /**
+ * 翻译 / 识图模型（2026-12）：框选翻译、划词翻译与图片文字识别共用这一组。
+ *
+ * 语义与旧的「工具箱里三个覆盖项」一致：自己填的项优先，空着的项沿用对话模型。
+ * 搬进模型 API 配置后仍然是同一份文件、同一套优先级，只是不再让用户去工具箱里找。
+ *
+ * 这里**故意允许空值**：空 = 沿用对话模型，不是「没配置」。真正的「能不能用」
+ * 由 resolveVisionConfig().configured 按合并后的值判断。
+ */
+export const VISION_KEYS = ['visionBase', 'visionKey', 'visionModel']
+// 语音合成模型覆盖项。空值表示沿用对话模型。
+export const TTS_KEYS = ['ttsBase', 'ttsKey', 'ttsModel']
+
+/**
  * 读插件写入的配置文件；不存在/坏 JSON 都当空对象（调用方回退 .env）。
  */
 export function readApiConfigFile(file = API_CONFIG_FILE) {
@@ -88,6 +101,26 @@ export function validateApiConfigInput(data) {
 }
 
 /**
+ * 校验「翻译与识图」配置。三项都可以留空（留空 = 沿用对话模型），
+ * 只要填了 API 地址就要求是 http(s) 的合法 URL。
+ * @returns {{ok: true, value: {visionBase: string, visionKey: string, visionModel: string}} | {ok: false, error: string}}
+ */
+export function validateVisionConfigInput(data) {
+  const visionBase = String(data?.visionBase ?? data?.apiBase ?? '').trim().replace(/\/+$/, '')
+  const visionKey = String(data?.visionKey ?? data?.apiKey ?? '').trim()
+  const visionModel = String(data?.visionModel ?? data?.model ?? '').trim()
+
+  if (visionBase) {
+    let url = null
+    try { url = new URL(visionBase) } catch { return { ok: false, error: '翻译与识图的 API 地址不是合法的 URL' } }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return { ok: false, error: '翻译与识图的 API 地址只支持 http / https' }
+    }
+  }
+  return { ok: true, value: { visionBase, visionKey, visionModel } }
+}
+
+/**
  * 落盘插件配置（apiBase/apiKey/model 三个字段整体覆盖）。
  * POSIX 下按 0600 写（只有本用户可读）；Windows 上 mode 基本被忽略。
  *
@@ -105,6 +138,49 @@ export function writeApiConfig(value, file = API_CONFIG_FILE) {
   for (const [k, v] of Object.entries(readApiConfigFile(file))) {
     if (!Object.prototype.hasOwnProperty.call(payload, k)) payload[k] = v
   }
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 })
+  try { fs.chmodSync(file, 0o600) } catch {}
+  return payload
+}
+
+/**
+ * 落盘「翻译与识图」配置：只覆盖 visionBase/visionKey/visionModel 三个字段，
+ * 同一份文件里的聊天、向量等字段原样保留。
+ * 空值也写进去——否则用户清空覆盖项后，旧值或环境变量会「复活」。
+ */
+export function writeVisionConfig(value, file = API_CONFIG_FILE) {
+  const patch = {
+    visionBase: String(value?.visionBase ?? '').trim().replace(/\/+$/, ''),
+    visionKey: String(value?.visionKey ?? '').trim(),
+    visionModel: String(value?.visionModel ?? '').trim(),
+  }
+  const payload = { ...readApiConfigFile(file), ...patch }
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 })
+  try { fs.chmodSync(file, 0o600) } catch {}
+  return payload
+}
+
+export function validateTtsConfigInput(data) {
+  const ttsBase = String(data?.ttsBase ?? '').trim().replace(/\/+$/, '')
+  const ttsKey = String(data?.ttsKey ?? '').trim()
+  const ttsModel = String(data?.ttsModel ?? '').trim()
+  if (ttsBase) {
+    let url = null
+    try { url = new URL(ttsBase) } catch { return { ok: false, error: '语音合成的 API 地址不是合法的 URL' } }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return { ok: false, error: '语音合成的 API 地址只支持 http / https' }
+  }
+  return { ok: true, value: { ttsBase, ttsKey, ttsModel } }
+}
+
+export function writeTtsConfig(value, file = API_CONFIG_FILE) {
+  const patch = {
+    ttsBase: String(value?.ttsBase ?? '').trim().replace(/\/+$/, ''),
+    ttsKey: String(value?.ttsKey ?? '').trim(),
+    ttsModel: String(value?.ttsModel ?? '').trim(),
+  }
+  const payload = { ...readApiConfigFile(file), ...patch }
   fs.mkdirSync(path.dirname(file), { recursive: true })
   fs.writeFileSync(file, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 })
   try { fs.chmodSync(file, 0o600) } catch {}
@@ -159,6 +235,55 @@ export function resolveEmbedConfig(env = process.env, configFile = API_CONFIG_FI
   const embedKey = from('embedKey', 'COREAD_EMBED_API_KEY')
   const embedModel = from('embedModel', 'COREAD_EMBED_MODEL')
   return { embedBase, embedKey, embedModel, configured: !!(embedBase && embedKey && embedModel) }
+}
+
+/**
+ * 翻译 / 识图的生效配置：自己填的字段 > 对话模型同名字段。
+ * 与 resolveApiConfig 同一条文件优先级链（配置文件 > 进程环境变量 > .env 文件），
+ * 最后才是对话模型兜底。判断「能不能用」看 effective 里地址与 key 是否齐。
+ *
+ * @returns {{
+ *   visionBase: string, visionKey: string, visionModel: string,
+ *   effective: {apiBase: string, apiKey: string, model: string}, configured: boolean
+ * }}
+ */
+export function resolveVisionConfig(env = process.env, configFile = API_CONFIG_FILE, envFile = ENV_FILE) {
+  const file = readApiConfigFile(configFile)
+  const fileEnv = readEnvFile(envFile)
+  const from = (key, envKey) => {
+    if (Object.prototype.hasOwnProperty.call(file, key)) return String(file[key] ?? '').trim()
+    const fromProcess = env && env[envKey] != null ? String(env[envKey]).trim() : ''
+    if (fromProcess) return fromProcess
+    return String(fileEnv[envKey] ?? '').trim()
+  }
+
+  const chat = resolveApiConfig(env, configFile, envFile)
+  const visionBase = from('visionBase', 'COREAD_VISION_API_BASE').replace(/\/+$/, '')
+  const visionKey = from('visionKey', 'COREAD_VISION_API_KEY')
+  const visionModel = from('visionModel', 'COREAD_VISION_MODEL')
+  const effective = {
+    apiBase: visionBase || chat.apiBase,
+    apiKey: visionKey || chat.apiKey,
+    model: visionModel || chat.model,
+  }
+  return { visionBase, visionKey, visionModel, effective, configured: !!(effective.apiBase && effective.apiKey) }
+}
+
+export function resolveTtsConfig(env = process.env, configFile = API_CONFIG_FILE, envFile = ENV_FILE) {
+  const file = readApiConfigFile(configFile)
+  const fileEnv = readEnvFile(envFile)
+  const from = (key, envKey) => {
+    if (Object.prototype.hasOwnProperty.call(file, key)) return String(file[key] ?? '').trim()
+    const fromProcess = env && env[envKey] != null ? String(env[envKey]).trim() : ''
+    if (fromProcess) return fromProcess
+    return String(fileEnv[envKey] ?? '').trim()
+  }
+  const chat = resolveApiConfig(env, configFile, envFile)
+  const ttsBase = from('ttsBase', 'COREAD_TTS_API_BASE').replace(/\/+$/, '')
+  const ttsKey = from('ttsKey', 'COREAD_TTS_API_KEY')
+  const ttsModel = from('ttsModel', 'COREAD_TTS_MODEL')
+  const effective = { apiBase: ttsBase || chat.apiBase, apiKey: ttsKey || chat.apiKey, model: ttsModel || chat.model }
+  return { ttsBase, ttsKey, ttsModel, effective, configured: !!(effective.apiBase && effective.apiKey) }
 }
 
 /**

@@ -29,10 +29,28 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$script:replacementStarted = $false
+$startedAt = Get-Date
+
+function Set-UpdateTitle([string]$status) {
+  try { $Host.UI.RawUI.WindowTitle = "$status - CoRead 更新" } catch {}
+}
 
 function Say($m) { Write-Host $m }
 function Step($m) { Write-Host "  $m" }
-function Fail($m) { Write-Host "`n[错误] $m" -ForegroundColor Red; exit 1 }
+function Fail($m) {
+  Set-UpdateTitle '更新未完成'
+  Write-Host "`n=== 更新未完成 ===" -ForegroundColor Red
+  Say $m
+  if ($script:replacementStarted) {
+    Say '程序文件可能只替换了一部分。请重新运行更新，或解压一份完整的新包。'
+  } else { Say '尚未替换程序文件。' }
+  Say '个人阅读数据不会被更新脚本删除。'
+  exit 1
+}
+
+trap { Fail ("发生错误：" + $_.Exception.Message) }
+Set-UpdateTitle '正在更新'
 
 # 程序自己占的格与文件（更新时整体替换）。判断依据 = 打包白名单，不是猜：
 #   <包根>\internal\   node.exe / tray.ps1 / stop.bat / instructions-zh.txt / agent\ / receiver\
@@ -59,14 +77,16 @@ if ($root -like 'C:\Program Files*' -or $root -like 'C:\Program Files (x86)*') {
 Say "程序目录：$root"
 
 function Get-PkgVersion([string]$dir) {
-  # ⚠️ 必须显式按 UTF-8 读。PowerShell 5.1 的 Get-Content 不带 -Encoding 时按**系统 ANSI**
-  # （中文 Windows 是 GBK）解码，而 manifest.json 里有中文（name / description）→ 读出来是
-  # 乱码 → ConvertFrom-Json 直接抛错 → 这里返回空 → 用户看到"新包里读不到版本号"。
-  # 实测踩过：单元测试里的假 manifest 只有 ASCII，所以全绿；一跑真包就挂。
+  # 旧便携包从扩展清单取版本；两种文件都显式按 UTF-8 读。
+  $versionFile = Join-Path $dir 'internal\receiver\package.json'
+  $legacyFile = Join-Path $dir 'extension\manifest.json'
   try {
-    $raw = [System.IO.File]::ReadAllText((Join-Path $dir 'extension\manifest.json'), [System.Text.Encoding]::UTF8)
-    $j = $raw | ConvertFrom-Json
-    return [string]$j.version
+    if (Test-Path -LiteralPath $versionFile) {
+      $desktop = [IO.File]::ReadAllText($versionFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
+      if ($desktop.version) { return [string]$desktop.version }
+    }
+    $legacy = [IO.File]::ReadAllText($legacyFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    return [string]$legacy.version
   } catch { return '' }
 }
 $curVer = Get-PkgVersion $root
@@ -78,7 +98,7 @@ if (-not $Zip) {
   $dlg.Title = '选择新版本的 CoRead 便携包（zip）'
   $dlg.Filter = 'CoRead 便携包 (*.zip)|*.zip|所有文件 (*.*)|*.*'
   $dlg.CheckFileExists = $true
-  if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { Say '已取消，什么都没改。'; exit 0 }
+  if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { Set-UpdateTitle '已取消更新'; Say '更新已取消，未替换程序文件。'; exit 0 }
   $Zip = $dlg.FileName
 }
 if (-not (Test-Path -LiteralPath $Zip)) { Fail "找不到这个文件：$Zip" }
@@ -88,6 +108,7 @@ if ($curVer) { Say "当前版本：$curVer" }
 
 # ── 3. 解压到临时目录（先解压、先校验，之后才动老文件）────────────────
 # 顺序很重要：半个下坏的 zip 不该把用户唯一的程序目录清掉。
+Say "`n[1/6] 正在解压并检查更新包，请稍候…"
 $tmp = Join-Path $env:TEMP ('coread-update-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
 try {
@@ -112,7 +133,7 @@ foreach ($need in @('internal\tray.ps1', 'extension\manifest.json', 'Start-CoRea
   }
 }
 $newVer = Get-PkgVersion $tmp
-if (-not $newVer) { Fail "新包里读不到版本号（extension\manifest.json），中止。" }
+if (-not $newVer) { Fail "新包里读不到版本号，中止。" }
 Say "新版本：$newVer"
 if ($curVer -and $newVer -eq $curVer) { Say "  （和当前版本号一样：这会是一次同版本覆盖）" }
 if ($curVer -and ([version]($newVer + '.0') -lt [version]($curVer + '.0'))) {
@@ -138,6 +159,7 @@ function Test-CoReadRunning([string]$r) {
   return ($hits -gt 0)
 }
 
+Say "`n[2/6] 检查 CoRead 是否需要关闭…"
 $wasRunning = Test-CoReadRunning $root
 if ($wasRunning) {
   Say 'CoRead 正在运行，先让它停下来（会先把记忆存好）…'
@@ -159,6 +181,7 @@ if ($wasRunning) {
 # ── 6. 占用预检：任何一个要删的文件被占用，就在**动手之前**中止 ────────
 # 不这么做的话，可能出现"internal 删了一半、extension 删不掉"的半残状态。
 # 最常见的占用者：浏览器还开着（它会盯着 unpacked 插件的目录）。
+Say "`n[3/6] 检查程序文件是否被占用…"
 $toRemove = New-Object System.Collections.Generic.List[string]
 foreach ($d in $PROG_DIRS) {
   $full = Join-Path $root $d
@@ -182,12 +205,13 @@ if ($locked.Count) {
   $locked | Select-Object -First 6 | ForEach-Object { Write-Host "   $_" }
   if ($locked.Count -gt 6) { Write-Host "   …另有 $($locked.Count - 6) 个" }
   Write-Host "`n  最常见的原因：浏览器还开着（它盯着 extension\ 这个目录）。关掉浏览器再跑一遍。"
-  exit 1
+  Fail '文件占用检查未通过，请关闭浏览器后重试。'
 }
 Step "待替换 $($toRemove.Count) 个文件，没有占用"
 
 # ── 7. 替换：程序那几格整体换掉，data\ 与 logs\ 只补不覆盖 ────────────
-Write-Host '--- 替换程序文件 ---'
+Say "`n[4/6] 正在替换程序文件…"
+$script:replacementStarted = $true
 foreach ($d in $PROG_DIRS) {
   $full = Join-Path $root $d
   if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Recurse -Force }
@@ -223,31 +247,55 @@ if (-not (Test-Path -LiteralPath (Join-Path $root 'logs'))) {
 }
 Step '程序文件已替换'
 
+function Get-ContentHash([string]$file) {
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $stream = $null
+  try {
+    $stream = [System.IO.File]::OpenRead($file)
+    return [BitConverter]::ToString($sha.ComputeHash($stream))
+  } finally {
+    if ($stream) { $stream.Dispose() }
+    $sha.Dispose()
+  }
+}
+
 # ── 8. 复核：新包里的文件是不是都落地了，版本号对不对 ──────────────────
-$missing = @()
+Say "`n[5/6] 核对安装文件是否与更新包一致…"
+$packageFiles = New-Object System.Collections.Generic.List[string]
 foreach ($d in $PROG_DIRS) {
   $src = Join-Path $tmp $d
   if (-not (Test-Path -LiteralPath $src)) { continue }
-  foreach ($f in @(Get-ChildItem -LiteralPath $src -Recurse -File -Force -EA SilentlyContinue)) {
-    $rel = $f.FullName.Substring($tmp.Length + 1)
-    if (-not (Test-Path -LiteralPath (Join-Path $root $rel))) { $missing += $rel }
+  foreach ($f in @(Get-ChildItem -LiteralPath $src -Recurse -File -Force)) {
+    $packageFiles.Add($f.FullName.Substring($tmp.Length + 1))
   }
 }
-if ($missing.Count) {
-  Write-Host "`n[错误] 有 $($missing.Count) 个文件没落地，这次升级不算成功：" -ForegroundColor Red
-  $missing | Select-Object -First 8 | ForEach-Object { Write-Host "   $_" }
-  Write-Host "  程序目录：$root`n  建议：重新解压一份完整的新包到这个目录。"
-  exit 1
+foreach ($f in $PROG_ROOT_FILES) {
+  if (Test-Path -LiteralPath (Join-Path $tmp $f)) { $packageFiles.Add($f) }
 }
+$badFiles = @()
+$verifiedCount = 0
+foreach ($rel in $packageFiles) {
+  $src = Join-Path $tmp $rel
+  $dst = Join-Path $root $rel
+  if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) { $badFiles += $rel; continue }
+  # 比较文件内容，不能只看文件存在或版本号；同版本覆盖也能明确确认安装结果。
+  if ((Get-ContentHash $src) -ne (Get-ContentHash $dst)) {
+    $badFiles += $rel
+  } else { $verifiedCount++ }
+  if (($verifiedCount % 100) -eq 0) { Step "已核对 $verifiedCount / $($packageFiles.Count) 个程序文件…" }
+}
+if ($badFiles.Count) {
+  $badFiles | Select-Object -First 8 | ForEach-Object { Say "  文件不一致或缺失：$_" }
+  Fail "有 $($badFiles.Count) 个程序文件未通过核对，这次更新不算成功。"
+}
+Step "核对通过：$verifiedCount 个程序文件与更新包内容一致"
 $afterVer = Get-PkgVersion $root
 if ($afterVer -ne $newVer) {
   Fail "更新后版本号对不上（期望 $newVer，实际 '$afterVer'）。请重新解压一份完整的新包。"
 }
 
 # ── 9. 报告 ───────────────────────────────────────────────────────────
-Write-Host "`n=== 完成 ===" -ForegroundColor Green
-Say "已更新：$($curVer) → $afterVer"
-Say "你的数据一个字节都没动（data\ 与 logs\ 不参与更新）。"
+Say "`n[6/6] 文件核对通过，正在记录结果并处理重新启动…"
 
 # 根目录里"不是程序的文件"只报告不动：可能是用户自己的笔记、快捷方式、下载的 zip
 $known = @($PROG_DIRS + $PROG_ROOT_FILES + $OBSOLETE_ROOT_FILES + @('data', 'logs'))
@@ -260,25 +308,51 @@ if ($others.Count) {
 }
 
 Write-Host ''
-Write-Host '⚠️ 还有一步要你手动做：到浏览器的「扩展程序」页，点一次 CoRead 的「重新加载」。' -ForegroundColor Yellow
-Write-Host '   （插件是按解压目录加载的，覆盖文件之后浏览器不会自己读新代码 —— 不点这一下，界面还是旧的。）'
 
 # 日志（logs\ 是我们的目录，但只追加、不覆盖别的东西）
 try {
-  $line = "{0}  update {1} -> {2}  zip={3}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $curVer, $afterVer, (Split-Path $Zip -Leaf)
+  $completedAt = Get-Date
+  $line = "{0}  update {1} -> {2}  zip={3}  verified={4}" -f ($completedAt.ToString('yyyy-MM-dd HH:mm:ss')), $curVer, $afterVer, (Split-Path $Zip -Leaf), $verifiedCount
   Add-Content -LiteralPath (Join-Path $root 'logs\update.log') -Value $line -Encoding UTF8
 } catch {}
 
 # 之前开着的话，把它拉起来（之前没开就不擅自启动）
+$restartStatus = '更新前未运行；需要使用时双击 Start-CoRead.vbs。'
 if ($wasRunning) {
   $vbs = Join-Path $root 'Start-CoRead.vbs'
   if (Test-Path -LiteralPath $vbs) {
     Say ''
     Say 'CoRead 刚才是开着的，正在重新启动…'
-    Start-Process -FilePath 'wscript.exe' -ArgumentList "`"$vbs`"" | Out-Null
+    try {
+      Start-Process -FilePath 'wscript.exe' -ArgumentList "`"$vbs`"" -WindowStyle Hidden | Out-Null
+      $restartStatus = '已发出重新启动请求，请查看托盘图标；未出现时双击 Start-CoRead.vbs。'
+    } catch { $restartStatus = '文件已更新，但自动启动失败。请双击 Start-CoRead.vbs 启动。' }
   }
 }
 
 # 清理临时目录（失败时上面的分支已经 exit，会留着现场便于排查）
 try { Remove-Item -LiteralPath $tmp -Recurse -Force -EA SilentlyContinue } catch {}
+$completedAt = Get-Date
+$elapsedSeconds = [Math]::Round(($completedAt - $startedAt).TotalSeconds)
+Set-UpdateTitle "更新完成 $afterVer"
+Write-Host "`n========================================" -ForegroundColor Green
+if ($curVer -eq $afterVer) {
+  Write-Host '  同版本重新安装完成' -ForegroundColor Green
+  Say "版本号仍为 $afterVer；程序文件已重新替换并核对，不是跳过了更新。"
+} else {
+  Write-Host '  更新完成' -ForegroundColor Green
+  Say "已更新：$($curVer) → $afterVer"
+}
+Say "当前已安装版本：$afterVer"
+Say "完成时间：$($completedAt.ToString('yyyy-MM-dd HH:mm:ss'))（用时 $elapsedSeconds 秒）"
+Say "校验结果：$verifiedCount 个程序文件与所选更新包一致"
+Say "安装目录：$root"
+Say '个人数据：已保留（阅读记录、聊天、画像与个人模型不参与替换）'
+Say "CoRead 启动：$restartStatus"
+Write-Host '========================================' -ForegroundColor Green
+Write-Host "`n浏览器扩展还需手动生效：" -ForegroundColor Yellow
+Say '  1. 到浏览器的「扩展程序」页，点 CoRead 的「重新加载」。'
+Say '  2. 重新打开阅读器，并刷新原先开着的微信读书等页面。'
+Say '程序文件已经更新完成；上面这两步是让浏览器读入新代码。'
+Say "`n核对完结果后，可按任意键关闭窗口。"
 exit 0

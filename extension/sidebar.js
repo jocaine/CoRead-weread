@@ -59,7 +59,7 @@ function isFreeConvKey(key) {
 }
 
 /**
- * 视频代读对话的 key（video_<bvid>[_pN] / video_xhs_<noteId>，见 videoConversationKey）。
+ * 视频代读对话的 key（video_<bvid>[_pN] / video_xhs_<noteId> / video_dy_<…>，见 videoConversationKey）。
  *
  * 为什么侧栏要认识它：在代读结果页时，refreshCurrentBook 会把侧栏上下文切到
  * 「这场对话所属的那个对象」。视频的那场对话不是一本书——所有"这本书/读书"的文案
@@ -120,10 +120,10 @@ function escAttr(t) {
 //      | 表格 |、[文本](链接) 与裸链接。
 // 材料折叠块（2026-10-27 用户定）：终稿正文里只写 `[3]`，点开才看到那一条的原话和链接。
 //
-// 为什么用 label + checkbox 而不是 <details>：标记是**行内**的，而 <details> 是块级元素，
-// 插进 <p> 里浏览器会把段落拆开（正文后半句跑到段外）。label 包着 checkbox 是纯 CSS 开关，
-// 不需要 JS、不需要 id，点一下就地展开，默认收起。里面放链接也不怕：点 <a> 属于交互内容，
-// 浏览器不会顺带触发 label 的开关。
+// 为什么不用 <details>：标记是**行内**的，而 <details> 是块级元素，插进 <p> 里浏览器会把段落拆开
+// （正文后半句跑到段外）。展开/收起用 JS + .open 类（见下方 click 委托），默认收起；
+// 不用 <label> + 隐藏 checkbox：label 的原生激活会去 focus 那个 0×0 的控件，侧栏里曾导致点句子后整页白。
+// 面板里的链接照常能点：点击委托遇到 .cite-box 直接放行，不做 stopPropagation。
 //
 // 材料是从网页来的，一律 esc / escAttr；URL 只认 http(s)，别的一律退成纯文字。
 // 正文用 shown（服务端洗过的那一段，见 web-search.js 的 cleanSnippet）——snippet 原文常是
@@ -150,32 +150,56 @@ function citeItemHtml(it) {
  * （见 verifiedInline），底色和 ✓N 都撤掉。
  */
 function citeHtml(it) {
-  return '<label class="cite">'
-    + '<input type="checkbox" class="cite-t">'
+  return '<span class="cite" role="button" tabindex="0" aria-expanded="false">'
     + '<span class="cite-k">[' + Number(it.n) + ']</span>'
     + '<span class="cite-box">' + citeItemHtml(it) + '</span>'
-    + '</label>'
+    + '</span>'
 }
 
-/** 只画编号、不带面板：用在一整句已经是一个 label 的场合（见 verifiedInline）。 */
+/** 只画编号、不带面板：用在一整句已经是一个可点 .vt 的场合（见 verifiedInline）。 */
 function citeMarkHtml(it) {
   return '<span class="cite-k">[' + Number(it.n) + ']</span>'
 }
 
-// 整句是一个 label（点哪儿都展开），所以有两个"点了不该照字面发生"的地方：
-//   ① 点**展开的面板内部**不该把它关掉——想选一段原文就点没了。面板这一层拦住，
-//      别让点击冒到 label 的默认激活上（捕获阶段拦，赶在 label 处理之前）；链接照旧能点。
+// 展开/收起由 JS 自己管，不再用 <label> + 隐藏 checkbox：
+//   ① 点**展开的面板内部**不该把它关掉——想选一段原文、点来源链接就点没了。命中 .cite-box 直接放行，
+//      不能用捕获阶段的 stopPropagation，否则面板里的 <a> 也收不到点击。
 //   ② 点**别处**要把已经展开的收起来（2026-10-27 用户定）：一次只留一个开着，别让它占着屏。
+// 外层用 role="button" 的 span，避免 label 的原生激活去 focus 一个 0×0 的隐藏控件（曾出现点句子后整页白）。
 try {
+  const openers = '.bubble.md .cite, .bubble.md .vt'
+  const closeOpen = (except) => {
+    for (const el of document.querySelectorAll(openers + '.open')) {
+      if (el === except) continue
+      el.classList.remove('open')
+      el.setAttribute('aria-expanded', 'false')
+    }
+  }
   document.addEventListener('click', (e) => {
     const t = e.target
-    const near = t && typeof t.closest === 'function' ? t : null
-    if (near && near.closest('.cite-box')) { e.stopPropagation(); return }
-    const mine = near && near.closest('label.vt, label.cite')
-    for (const cb of document.querySelectorAll('input.cite-t:checked')) {
-      if (!mine || !mine.contains(cb)) cb.checked = false
+    if (!t || typeof t.closest !== 'function') return
+    if (t.closest('.cite-box')) return
+    const opener = t.closest(openers)
+    if (opener) {
+      if (t.closest('a') && !t.closest('.cite-k')) return
+      e.preventDefault()
+      const open = !opener.classList.contains('open')
+      closeOpen(opener)
+      opener.classList.toggle('open', open)
+      opener.setAttribute('aria-expanded', String(open))
+      return
     }
+    closeOpen(null)
   }, true)
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return
+    const t = e.target
+    if (!t || typeof t.closest !== 'function') return
+    const opener = t.closest(openers)
+    if (!opener || t !== opener) return
+    e.preventDefault()
+    opener.click()
+  })
 } catch {}
 
 /**
@@ -233,7 +257,7 @@ function sentenceCiteItems(piece, cites) {
  * 2026-10-27 晚第四版（用户定稿）：**文字直接换成链接色，点这一句的任何地方都能展开**。
  * 前三版都错在"标记"上：先只给句尾加东西，再给整句刷底色，都是我们自己发明的符号，
  * 读者看不明白；而"蓝绿色的字 = 可以点"是现成的约定，所以干脆让这一段就长成链接的样子，
- * 并且**整段真的可点**（label 包住整句 + checkbox，点哪儿都开，不必对准那个 [n]）。
+ * 并且**整段真的可点**（整句套一层 role="button" 的 .vt，点哪儿都开，不必对准那个 [n]）。
  *
  * 句子边界必须在这一层切：过了 mdInline 就是 HTML 了，`<strong>` 会被切两半。
  * 切完各自渲染（引用只画编号，不各带一个面板），再拼回去；换行仍然只由 `<br>` 负责。
@@ -244,11 +268,10 @@ function verifiedInline(line, mdI, cites) {
     const items = sentenceCiteItems(p, cites)
     const body = mdI(esc(p), items.length ? 'mark' : '')
     if (!items.length) return body
-    return '<label class="vt" title="这一句对照过 ' + items.length + ' 条网上材料，点一下展开">'
-      + '<input type="checkbox" class="cite-t">'
+    return '<span class="vt" role="button" tabindex="0" aria-expanded="false" title="这一句对照过 ' + items.length + ' 条网上材料，点一下展开">'
       + body
       + '<span class="cite-box">' + items.map(citeItemHtml).join('') + '</span>'
-      + '</label>'
+      + '</span>'
   }
   if (pieces.length < 2) return one(line)
   let html = ''
@@ -440,6 +463,488 @@ function mdBubble(content, sources) {
   return '<div class="bubble md">' + mdToHtml(content, sources) + '</div>'
 }
 
+// ── 助手回复朗读（TTS）─────────────────────────────────────────────────────
+// 每条完成的助手气泡底部有一个「朗读」按钮。正文从渲染后的 DOM 提取：跳过引用编号、
+// 引用预览和按钮文字；再切成约 30 秒一段（默认 300 计费字符）。每段单独走流式 PCM，
+// 收到第一块音频就排进 Web Audio；下一段要等已排队的音频降到 15 秒以内才请求，
+// 这样点停止时最多只浪费一两小段，而不是整条回答。非 1× 语速由同目录 speech-stretch.js
+// 在本机做时间伸缩（只改快慢、不改音高），不是把播放器的 playbackRate 直接调高。
+const REPLY_SPEAK_ICON = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4z"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>'
+let replySpeech = null
+// 懒人模式：这一轮由语音自动发送，回答完成后自动朗读（见 maybeAutoSpeakReply）。
+// 只认「语音自动发出的那一条」，正常打字发送会把它清掉，避免误读历史/别的回复。
+let lazySpeakPending = false
+// 语速只是本机播放设置，存在扩展存储里；DeepSeek 接口本身没有语速参数。
+const TTS_SPEED_KEY = 'ttsSpeed'
+const TTS_SPEED_OPTIONS = [0.75, 1, 1.25, 1.5]
+let ttsSpeed = 1
+
+function normalizeTtsSpeed(value) {
+  const speed = Number(value)
+  return TTS_SPEED_OPTIONS.includes(speed) ? speed : 1
+}
+
+function speechBilledChars(text) {
+  let count = 0
+  for (const char of String(text)) count += /\p{Script=Han}/u.test(char) ? 2 : 1
+  return count
+}
+
+function splitSpeechSentences(text) {
+  const source = String(text)
+  const out = []
+  let start = 0
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i]
+    const hard = '。！？；\n'.includes(char)
+    const soft = '.!?;'.includes(char) && (i + 1 === source.length || /\s/.test(source[i + 1]))
+    if (hard || soft) {
+      out.push(source.slice(start, i + 1))
+      start = i + 1
+    }
+  }
+  if (start < source.length) out.push(source.slice(start))
+  return out
+}
+
+// 超过一段上限的长句先在逗号、顿号、冒号处分小句，避免把词从中间硬切开。
+function splitSpeechClauses(sentence) {
+  const source = String(sentence)
+  const out = []
+  let start = 0
+  for (let i = 0; i < source.length; i++) {
+    if ('，,、：:'.includes(source[i])) {
+      out.push(source.slice(start, i + 1))
+      start = i + 1
+    }
+  }
+  if (start < source.length) out.push(source.slice(start))
+  return out
+}
+
+function splitSpeechChunks(text, maxBilled = 300) {
+  const chunks = []
+  let current = ''
+  let currentBilled = 0
+  const push = () => {
+    const value = current.trim()
+    if (value) chunks.push(value)
+    current = ''
+    currentBilled = 0
+  }
+  const addPiece = (sentence, billed) => {
+    if (current && currentBilled + 1 + billed > maxBilled) push()
+    if (current) {
+      current += ' '
+      currentBilled += 1
+    }
+    current += sentence
+    currentBilled += billed
+  }
+  const addOverlong = (sentence) => {
+    push()
+    let piece = ''
+    let pieceBilled = 0
+    for (const clause of splitSpeechClauses(sentence)) {
+      const clauseBilled = speechBilledChars(clause)
+      if (piece && pieceBilled + clauseBilled > maxBilled) {
+        chunks.push(piece)
+        piece = ''
+        pieceBilled = 0
+      }
+      if (clauseBilled <= maxBilled) {
+        piece += clause
+        pieceBilled += clauseBilled
+        continue
+      }
+      // 单个小句也超上限（通常整句没有标点）：退回到逐字切，尽量填满每段。
+      for (const char of clause) {
+        const weight = /\p{Script=Han}/u.test(char) ? 2 : 1
+        if (piece && pieceBilled + weight > maxBilled) {
+          chunks.push(piece)
+          piece = ''
+          pieceBilled = 0
+        }
+        piece += char
+        pieceBilled += weight
+      }
+    }
+    if (piece) {
+      current = piece
+      currentBilled = pieceBilled
+    }
+  }
+  for (const part of splitSpeechSentences(text)) {
+    const sentence = part.trim()
+    if (!sentence) continue
+    const billed = speechBilledChars(sentence)
+    if (billed <= maxBilled) {
+      addPiece(sentence, billed)
+      continue
+    }
+    addOverlong(sentence)
+  }
+  push()
+  return chunks
+}
+
+function replySpeechText(bubble) {
+  if (!bubble) return ''
+  const skip = '.cite-box, .cite-k, .ref-quote-preview, .reply-actions, .retry-answer, .rc-question-annotations, .reply-comment-badge'
+  const blocks = new Set(['P', 'LI', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TR', 'TABLE', 'UL', 'OL'])
+  const walk = (node) => {
+    if (node.nodeType === 3) return node.nodeValue || ''
+    if (node.nodeType !== 1) return ''
+    if (node.matches(skip) || node.hidden || /^(SCRIPT|STYLE|SVG|PRE)$/.test(node.tagName)) return ''
+    if (node.tagName === 'BR') return '\n'
+    let text = ''
+    for (const child of node.childNodes) text += walk(child)
+    if (blocks.has(node.tagName)) text += '\n'
+    else if (node.tagName === 'TD' || node.tagName === 'TH') text += ' '
+    return text
+  }
+  return walk(bubble)
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/^〔B · 新路径〕\s*/, '')
+    .trim()
+}
+
+function setReplySpeakButton(button, mode) {
+  if (!button) return
+  const label = button.querySelector('.reply-speak-label')
+  if (label) label.textContent = mode === 'loading' ? '准备中…' : mode === 'playing' ? '停止' : '朗读'
+  const active = mode !== 'idle'
+  button.setAttribute('aria-pressed', String(active))
+  button.setAttribute('aria-label', active ? '停止朗读' : '朗读这条回答')
+  button.title = active ? '点击停止朗读' : '朗读这条回答'
+  if (mode !== 'idle') setReplySpeechControl(mode)
+  else if (!replySpeech || replySpeech.button === button) setReplySpeechControl('idle')
+}
+
+function setReplySpeechControl(mode) {
+  const indicator = document.getElementById('reply-speak-indicator')
+  const control = document.getElementById('reply-speak-stop')
+  if (!indicator || !control) return
+  const active = mode !== 'idle'
+  indicator.hidden = !active
+  if (active) restoreReplySpeakIndicator()
+  const label = document.getElementById('reply-speak-indicator-label')
+  if (label) label.textContent = mode === 'loading' ? '正在准备朗读…' : '正在朗读'
+  const controlLabel = mode === 'loading' ? '取消朗读' : '停止朗读'
+  control.textContent = mode === 'loading' ? '取消' : '停止'
+  control.setAttribute('aria-label', controlLabel)
+  control.title = controlLabel
+}
+
+document.getElementById('reply-speak-stop')?.addEventListener('click', stopReplySpeech)
+
+// 朗读浮层可以拖：松手吸附到左右一侧，并记住位置（下次打开还在原处）。
+const REPLY_SPEAK_POS_KEY = 'replySpeakIndicatorPos'
+function clampReplySpeakIndicator(el, x, y) {
+  const margin = 8
+  return {
+    x: Math.min(Math.max(x, margin), Math.max(margin, window.innerWidth - el.offsetWidth - margin)),
+    y: Math.min(Math.max(y, margin), Math.max(margin, window.innerHeight - el.offsetHeight - margin)),
+  }
+}
+function restoreReplySpeakIndicator() {
+  const el = document.getElementById('reply-speak-indicator')
+  if (!el) return
+  let saved = null
+  try { saved = JSON.parse(localStorage.getItem(REPLY_SPEAK_POS_KEY) || 'null') } catch {}
+  if (!saved || !Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return
+  const position = clampReplySpeakIndicator(el, saved.x, saved.y)
+  el.style.left = position.x + 'px'
+  el.style.top = position.y + 'px'
+  el.style.right = 'auto'
+}
+;(() => {
+  const el = document.getElementById('reply-speak-indicator')
+  if (!el) return
+  let drag = null
+  el.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || event.target.closest('button')) return
+    const rect = el.getBoundingClientRect()
+    drag = { pointerId: event.pointerId, dx: event.clientX - rect.left, dy: event.clientY - rect.top }
+    el.classList.add('dragging')
+    try { el.setPointerCapture(event.pointerId) } catch {}
+    event.preventDefault()
+  })
+  el.addEventListener('pointermove', event => {
+    if (!drag || event.pointerId !== drag.pointerId) return
+    const position = clampReplySpeakIndicator(el, event.clientX - drag.dx, event.clientY - drag.dy)
+    el.style.left = position.x + 'px'
+    el.style.top = position.y + 'px'
+    el.style.right = 'auto'
+  })
+  const finish = event => {
+    if (!drag || (event && event.pointerId !== drag.pointerId)) return
+    drag = null
+    el.classList.remove('dragging')
+    const rect = el.getBoundingClientRect()
+    const snapX = rect.left + rect.width / 2 < window.innerWidth / 2 ? 8 : window.innerWidth - rect.width - 8
+    const position = clampReplySpeakIndicator(el, snapX, rect.top)
+    el.style.left = position.x + 'px'
+    el.style.top = position.y + 'px'
+    el.style.right = 'auto'
+    try { localStorage.setItem(REPLY_SPEAK_POS_KEY, JSON.stringify(position)) } catch {}
+  }
+  el.addEventListener('pointerup', finish)
+  el.addEventListener('pointercancel', finish)
+  window.addEventListener('resize', () => {
+    if (el.hidden || !el.style.left) return
+    const position = clampReplySpeakIndicator(el, parseFloat(el.style.left), parseFloat(el.style.top))
+    el.style.left = position.x + 'px'
+    el.style.top = position.y + 'px'
+  })
+})()
+
+const REPLY_PCM_SAMPLE_RATE = 24000
+// 一段约 30 秒朗读：300 计费字符（中文约 150 字）。不能再按 8000 一整段提交，
+// 那样点停止时第一段已经整段计费。
+const REPLY_SPEECH_SEGMENT_BILLED = 300
+// 已排队的音频只剩这么多秒时才请求下一段。30 秒一段留 15 秒缓冲，
+// 够服务商返回第一块音频，也不会把后面很多段提前合成出来。
+const REPLY_SPEECH_DISPATCH_BELOW_SECONDS = 15
+
+function stopReplySpeechAudio(state) {
+  for (const source of state.sources) {
+    try { source.onended = null } catch {}
+    try { source.stop() } catch {}
+    try { source.disconnect() } catch {}
+  }
+  state.sources.clear()
+  if (state.audioCtx) {
+    const ctx = state.audioCtx
+    state.audioCtx = null
+    try { ctx.close().catch(() => {}) } catch {}
+  }
+}
+
+// 停止、切走或读完时，统一清掉正在等待的定时器并唤醒等待者。
+function clearReplySpeechWait(state) {
+  if (state.playbackTimer) {
+    clearTimeout(state.playbackTimer)
+    state.playbackTimer = 0
+  }
+  const resolve = state.resolvePlayback
+  state.resolvePlayback = null
+  if (resolve) resolve()
+}
+
+function finishReplySpeech(state) {
+  if (replySpeech === state) replySpeech = null
+  state.stopped = true
+  try { state.controller?.abort() } catch {}
+  clearReplySpeechWait(state)
+  stopReplySpeechAudio(state)
+  setReplySpeakButton(state.button, 'idle')
+}
+
+function stopReplySpeech() {
+  const state = replySpeech
+  if (!state) return
+  finishReplySpeech(state)
+}
+
+function ensureReplySpeakButton(el) {
+  if (!el || el.querySelector('.retry-answer')) return
+  const bubble = el.querySelector('.bubble')
+  if (!bubble || bubble.querySelector('.reply-actions')) return
+  const actions = document.createElement('div')
+  actions.className = 'reply-actions'
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.className = 'reply-speak'
+  button.innerHTML = REPLY_SPEAK_ICON + '<span class="reply-speak-label">朗读</span>'
+  setReplySpeakButton(button, 'idle')
+  button.addEventListener('click', () => toggleReplySpeech(button))
+  actions.appendChild(button)
+  bubble.appendChild(actions)
+}
+
+function replySpeechPcmToSamples(bytes) {
+  const samples = Math.floor(bytes.length / 2)
+  const data = new Float32Array(samples)
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  for (let i = 0; i < samples; i++) data[i] = view.getInt16(i * 2, true) / 32768
+  return data
+}
+
+function scheduleReplySpeechSamples(state, samples) {
+  if (!samples || !samples.length || !state.audioCtx) return
+  const buffer = state.audioCtx.createBuffer(1, samples.length, REPLY_PCM_SAMPLE_RATE)
+  buffer.getChannelData(0).set(samples)
+  const source = state.audioCtx.createBufferSource()
+  source.buffer = buffer
+  source.connect(state.audioCtx.destination)
+  const startAt = Math.max(state.nextStart, state.audioCtx.currentTime + 0.02)
+  source.start(startAt)
+  state.nextStart = startAt + buffer.duration
+  state.sources.add(source)
+  source.onended = () => state.sources.delete(source)
+  state.scheduledSamples += samples.length
+  if (!state.started) {
+    state.started = true
+    setReplySpeakButton(state.button, 'playing')
+  }
+}
+
+function scheduleReplySpeechPcm(state, bytes) {
+  if (!bytes || !bytes.length || !state.audioCtx) return
+  scheduleReplySpeechSamples(state, replySpeechPcmToSamples(bytes))
+}
+
+async function streamReplySpeechChunk(state, text) {
+  const response = await fetch(`${RECEIVER}/speech/tts-stream`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }), signal: state.controller.signal,
+  })
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    throw Error(data?.error || (response.status === 404 ? '请重启 CoRead 主程序以启用流式朗读。' : '语音合成失败，请重试。'))
+  }
+  if (!response.body) throw Error('语音合成没有返回音频。')
+  const stretch = state.ttsSpeed === 1 ? null
+    : globalThis.CoreadSpeechStretch?.createSpeechStretcher?.(1 / state.ttsSpeed, REPLY_PCM_SAMPLE_RATE)
+  if (state.ttsSpeed !== 1 && !stretch) throw Error('语速调节组件未加载，请重新加载 CoRead 扩展。')
+  const reader = response.body.getReader()
+  let carry = null
+  try {
+    while (true) {
+      if (replySpeech !== state || state.stopped) return
+      const { value, done } = await reader.read()
+      if (done) break
+      if (!value || !value.length) continue
+      if (replySpeech !== state || state.stopped) return
+      let bytes = value
+      if (carry !== null) {
+        const merged = new Uint8Array(value.length + 1)
+        merged[0] = carry
+        merged.set(value, 1)
+        bytes = merged
+        carry = null
+      }
+      if (bytes.length % 2) {
+        carry = bytes[bytes.length - 1]
+        bytes = bytes.subarray(0, bytes.length - 1)
+      }
+      if (stretch) scheduleReplySpeechSamples(state, stretch.push(replySpeechPcmToSamples(bytes)))
+      else scheduleReplySpeechPcm(state, bytes)
+    }
+    if (replySpeech === state && !state.stopped && stretch) {
+      scheduleReplySpeechSamples(state, stretch.flush())
+    }
+  } finally {
+    try { reader.releaseLock() } catch {}
+  }
+}
+
+// 等已排队、还没播的音频降到 maxRemaining 秒以内。
+// 等待期间不会再排入新音频，所以按当前剩余时长挂一次定时器即可；
+// 停止时由 finishReplySpeech 清掉定时器并唤醒这里，不会卡在等待上。
+function waitReplySpeechQueueAtMost(state, maxRemaining) {
+  return new Promise(resolve => {
+    if (state.stopped || replySpeech !== state || !state.audioCtx) { resolve(); return }
+    const remaining = Math.max(0, state.nextStart - state.audioCtx.currentTime)
+    if (remaining <= maxRemaining) { resolve(); return }
+    state.resolvePlayback = resolve
+    state.playbackTimer = setTimeout(() => {
+      state.playbackTimer = 0
+      state.resolvePlayback = null
+      resolve()
+    }, (remaining - maxRemaining) * 1000 + 60)
+  })
+}
+
+async function startReplySpeech(button, text) {
+  stopReplySpeech()
+  stopTtsPreview()
+  const chunks = splitSpeechChunks(text, REPLY_SPEECH_SEGMENT_BILLED)
+  if (!chunks.length) {
+    showToast('这条回答没有可朗读的文字。', true)
+    return
+  }
+  const AudioCtor = window.AudioContext || window.webkitAudioContext
+  if (!AudioCtor) {
+    showToast('这个浏览器不支持流式朗读。', true)
+    return
+  }
+  const state = {
+    button, controller: new AbortController(), audioCtx: null, sources: new Set(),
+    nextStart: 0, started: false, stopped: false, scheduledSamples: 0,
+    playbackTimer: 0, resolvePlayback: null, ttsSpeed: 1,
+  }
+  replySpeech = state
+  setReplySpeakButton(button, 'loading')
+  try {
+    const ctx = new AudioCtor()
+    state.audioCtx = ctx
+    await ctx.resume()
+    if (replySpeech !== state || state.stopped) return
+    state.ttsSpeed = await loadTtsSpeed()
+    if (replySpeech !== state || state.stopped) return
+    for (const chunk of chunks) {
+      if (replySpeech !== state || state.stopped) return
+      if (!button.isConnected) { finishReplySpeech(state); return }
+      if (state.scheduledSamples) {
+        // 上一段已经开始播放：等排队音频降到阈值，再请求下一段。
+        await waitReplySpeechQueueAtMost(state, REPLY_SPEECH_DISPATCH_BELOW_SECONDS)
+        if (replySpeech !== state || state.stopped) return
+      }
+      await streamReplySpeechChunk(state, chunk)
+    }
+    if (replySpeech !== state || state.stopped) return
+    if (!state.scheduledSamples) throw Error('语音合成没有返回音频。')
+    await waitReplySpeechQueueAtMost(state, 0)
+    if (replySpeech === state) finishReplySpeech(state)
+  } catch (error) {
+    if (replySpeech !== state) return
+    finishReplySpeech(state)
+    if (error?.name !== 'AbortError') {
+      const message = error?.message === 'Failed to fetch' || error?.message === 'network error' || error?.name === 'TypeError'
+        ? '朗读连接中断，请重试。'
+        : (error?.message || '朗读失败，请重试。')
+      showToast(message, true)
+    }
+  }
+}
+
+function toggleReplySpeech(button) {
+  if (!button) return
+  if (replySpeech?.button === button) { stopReplySpeech(); return }
+  const bubble = button.closest('.msg-assistant')?.querySelector('.bubble')
+  const text = replySpeechText(bubble)
+  if (!text) {
+    showToast('这条回答没有可朗读的文字。', true)
+    return
+  }
+  void startReplySpeech(button, text)
+}
+
+/**
+ * 懒人模式的自动朗读：只在标记为「语音自动发送」的那一轮结束后调用一次。
+ * 由各条「回复已经完整渲染」的出口调用；历史回放不调用（否则开面板就会读旧消息）。
+ */
+function maybeAutoSpeakReply(el) {
+  if (!lazySpeakPending) return
+  lazySpeakPending = false
+  if (!voiceLazyMode) return
+  if (!el) {
+    const list = document.querySelectorAll('#msgs .msg-assistant')
+    el = list[list.length - 1] || null
+  }
+  const button = el?.querySelector('.reply-speak')
+  if (!button) return
+  const bubble = el.querySelector('.bubble')
+  const text = replySpeechText(bubble)
+  if (!text) return
+  void startReplySpeech(button, text)
+}
+
 // 可靠的删除图标（SVG 描边垃圾桶，避免 🗑 emoji 在 Windows 下渲染异常/模糊）
 const ICON_TRASH = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>'
 // 表头「删除当前引用」按钮统一填充 SVG 图标（HTML 里的 🗑 仅作兜底）
@@ -455,11 +960,14 @@ try { document.getElementById('rc-del-btn').innerHTML = ICON_TRASH } catch {}
 let _replyAnnotationsSupported = false
 let _onwardSupported = false
 let _guidedReadingSupported = false
+let _noteReadingSupported = false
 let _backendAlive = false   // 轮询结果：接收端答不答得上来（决定能不能发送）
 let _sseOpen = false        // SSE 连接：回复能不能实时推过来（决定灯够不够绿）
 let _pingTimer = null
 
 function refreshDot() {
+  const setup = document.getElementById('desktop-setup')
+  if (setup) setup.hidden = _backendAlive
   const dot = document.getElementById('dot')
   if (!dot) return
   dot.style.background = (_backendAlive && _sseOpen) ? '#07c160' : '#ddd'
@@ -501,9 +1009,10 @@ async function pingOnce() {
     const r = await fetch(RECEIVER + '/ping', { signal: ctl.signal, cache: 'no-store' })
     let info
     try { info = await r.json() } catch {}
-    _replyAnnotationsSupported = r.ok && info?.replyAnnotationsVersion === 1
+    _replyAnnotationsSupported = r.ok && info?.replyAnnotationsVersion === 2
     _onwardSupported = r.ok && info?.onwardReadingVersion === 1
     _guidedReadingSupported = r.ok && info?.guidedReadingVersion === 1
+    _noteReadingSupported = r.ok && info?.noteReadingVersion === 1
     setBackendAlive(r.ok)
   } catch {
     setBackendAlive(false)
@@ -543,6 +1052,8 @@ let _pendingRefSearch = null  // AI-011：划线内容"引用栏搜索"的待搜
 // 当前阅读的书籍（AI-001 隔离）：由 content.js 广播 / 侧栏主动查询获得。
 // 切书后只显示当前书的引用与对话，其他书的上下文隐藏不删除。
 let _currentBook = null  // { base, bookTitle }
+// 手动返回只在这次标签页停留期间生效；重新激活标签页才恢复跟随。
+let _conversationExited = false
 /**
  * 阅读器此刻**明确**报着一本真书吗（2026-11）。
  *
@@ -791,6 +1302,10 @@ function applySetRef(ann) {
 // ⚠️ 参数列表必须带 `sendResponse`：里面有分支要**同步回答**（侧栏探针），
 // 漏了就报 `sendResponse is not defined`——自检报告里当场现形（2026-11）。
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.action === 'readerDeleteReference' && !_readingEmbedContext) {
+    deleteRefFromNotes(msg.ref).then(ok => sendResponse({ ok }), () => sendResponse({ ok: false }))
+    return true
+  }
   if (_readingEmbedContext && msg?.action !== 'coreadSidebarProbe') return
   if (msg?.action === 'coreadSidebarProbe') {
     // 自检问侧栏的真实状态（2026-11）。为什么要这个口子：
@@ -912,6 +1427,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // 视频页右下角那颗胶囊被点（2026-12）：把面板摆到「视频」页签并去取字幕。
   // 胶囊只管"叫醒侧栏"（开面板由 service worker 做，那条必须带用户手势），
   // 摆位置/取字幕是侧栏自己的活。
+  if (msg?.action === 'coreadFeedChanged' && sender?.tab?.active) {
+    refreshCurrentBook()
+    refreshVideoEntry()
+  }
   if (msg?.action === 'coreadVideoEntry') {
     _nbTabPinned = false      // 用户主动来要视频入口，之前手动点过页签也不再挡
     if (_nbTab !== 'video') setNbTab('video', { auto: true })
@@ -1128,13 +1647,32 @@ function titleMatches(a, b) {
   return x.indexOf(y) === 0 || y.indexOf(x) === 0
 }
 
-// 根据引用文本查找序号
-function findRefNum(bookTitle, chapter, selectedText) {
-  for (const a of RECENT_ANNS) {
-    if (titleMatches(a.bookTitle, bookTitle) && a.selectedText === selectedText) return a.refNum
+// 根据引用文本查找序号。
+// ① 优先按 bookId + 原文：同一本书的显示书名可能换过来源（文件名 / PDF 元数据 / 老文件名），
+//    只靠书名会把明明在列表里的引用认不出来，答案气泡就只能显示 #?。
+// ② 没有 bookId 的老记录再退回书名比对。
+function findRefNum(bookTitle, chapter, selectedText, bookId) {
+  const want = String(selectedText || '')
+  const base = baseBookId(bookId || '')
+  const sameBook = (a) => !base || baseBookId(a.bookId || '') === base
+  const bookMatches = (a) => {
+    if (base) {
+      const ab = baseBookId(a.bookId || '')
+      if (ab) return ab === base
+    }
+    return titleMatches(a.bookTitle, bookTitle)
+  }
+  if (base) {
+    for (const a of RECENT_ANNS) {
+      if (sameBook(a) && a.selectedText === want) return a.refNum
+    }
   }
   for (const a of RECENT_ANNS) {
-    if (titleMatches(a.bookTitle, bookTitle) && selectedText && (a.selectedText || '').includes(selectedText.slice(0, 30))) return a.refNum
+    if (bookMatches(a) && a.selectedText === want) return a.refNum
+  }
+  for (const a of RECENT_ANNS) {
+    if (!want) continue
+    if (bookMatches(a) && (a.selectedText || '').includes(want.slice(0, 30))) return a.refNum
   }
   return ''
 }
@@ -1598,6 +2136,7 @@ function setFontSize(n) {
 // 每个对话一个 key，消息区/讨论栈/命中按 key 隔离，切换对话 = 切上下文。
 function effectiveBook() {
   if (_readingEmbedContext) return _readingEmbedContext
+  if (_conversationExited) return null
   if (_freeMode) return { base: _freeKey || FREE_KEY, bookTitle: freeConvTitle(_freeKey) }
   if (_manualBook) return _manualBook
   return _currentBook
@@ -1609,6 +2148,8 @@ function effectiveBookBase() {
 
 // 头部队列显示有效上下文，无书时回落到格言；自由模式显示「自由模式 · 对话标题」
 function renderCurrentBook() {
+  const exit = document.getElementById('exit-conversation')
+  if (exit) exit.hidden = !effectiveBookBase() || _freeMode || !!_readingEmbedContext
   const el = document.getElementById('current-book')
   if (!el) return
   const book = effectiveBook()
@@ -1618,7 +2159,7 @@ function renderCurrentBook() {
     el.innerHTML = isFreeConvKey(book.base)
       ? '<span style="font-weight:600">自由模式</span>'
       : isVideoConvKey(book.base)
-        ? `<span style="font-weight:600">视频</span> · ${esc(book.bookTitle)}`
+        ? `<span style="font-weight:600">${videoKindWords(book.base).noun}</span> · ${esc(book.bookTitle)}`
         : `《${esc(book.bookTitle)}》`
     el.title = book.bookTitle
   } else {
@@ -1704,6 +2245,7 @@ function scrollMsgsToBottom() {
 // 恢复/清除"当前讨论命中"。切书 / 手动选书 / 退出手动选书 / 进出自由模式共用。
 // 滚动到底部由各调用方在 renderNoBookView 恢复消息区可见之后调用 scrollMsgsToBottom。
 function onEffectiveContextChange() {
+  stopReplySpeech()
   const effBase = effectiveBookBase()
   // 命中脉络按书隔离（2026-09）：每本书的实时栈独立，命中显示只在它所属的上下文
   // 存在。上下文切换（切书 / 手动选书 / 进出自由模式）后，旧书或旧模式的命中高亮
@@ -1758,6 +2300,7 @@ function leaveManualBookIfRealRead(next) {
 //   用户切到毫不相干的网页时，侧栏就该回到无书界面（与微信读书标签页一致），
 //   此时防线必须让路，否则又变回"只要那个标签页还在，侧栏就一直挂着它的会话"。
 function applyBookContext(ctx, why, opts) {
+  if (_conversationExited) return
   const rawBase = baseBookId(ctx && ctx.bookId)
   // 防御：只认形如真实书 ID 的 bookId。书架/首页等非阅读页的历史广播可能带
   // "shelf"、空串等垃圾值，若写入 _currentBook 会让引用隔离失效（AI-001）。
@@ -1877,6 +2420,7 @@ function applyBookContext(ctx, why, opts) {
  *     问不到就退回 URL 里那个书 ID —— 绝不因为"问不到"而清空。
  */
 async function refreshCurrentBook() {
+  if (_conversationExited) return
   if (_readingEmbedContext) { renderCurrentBook(); renderNoBookView(); return }
   // 叠页只有阅读内容，对话仍在浏览器的插件侧栏。切到任何代读结果都认它自己的对话。
   try {
@@ -1887,6 +2431,7 @@ async function refreshCurrentBook() {
       const response = await fetch(`${RECEIVER}/guided-reading?id=${readingId}`, { signal: AbortSignal.timeout(4000) })
       if (!response.ok) return
       const document = await response.json()
+      if (_conversationExited) return
       if (!/^[A-Za-z0-9_]{12,}$/.test(document.conversation || '')) return
       if (isFreeConvKey(document.conversation)) {
         if (!_freeMode) await toggleFreeMode({ autoCreate: false })
@@ -1965,13 +2510,10 @@ async function refreshCurrentBook() {
       // 记进 _lastWereadContext？不：那个变量是"最近的微信读书上下文"，退出自由模式
       // 时恢复用；把 PDF 塞进去会让退出自由模式后显示一本没在微读里打开的书。
       //
-      // ⚠️ 书名取 `b.name`，不是 `b.bookTitle`（2026-11 修"灰节点"根因）：
-      // 阅读器回的 bookInfo 是 { bookId, hash, name, page, total }（见 reader.js 的
-      // readerBookInfo），**根本没有 bookTitle 这个字段**。原先读 b.bookTitle 恒为
-      // undefined → 当前书变成"书 ID 对、书名空"：头部退回格言，且此后**纯打字提问**
-      // 落库只有 bookId、没有书名（带划线的消息不受影响：它的书名来自标注记录）。
-      // 收口那边又只从划线取书名 → 节点没有书 → 图上涂成默认灰（未归属书籍）。
-      const bTitle = String(b.name || b.bookTitle || '').trim()
+      // 书名优先取 b.bookTitle（2026-12 起阅读器报 PDF 元数据里的完整书名），
+      // 老版本阅读器 / 没有元数据时回落 b.name（文件名）。别把这两个顺序倒过来：
+      // 此前只有 name，若先读不存在的 bookTitle，会变成"书 ID 对、书名空"。
+      const bTitle = String(b.bookTitle || b.name || '').trim()
       leaveManualBookIfRealRead({ base: baseBookId(b.bookId), bookTitle: bTitle })
       applyBookContext({ bookId: b.bookId, bookTitle: bTitle },
         'reader-branch:活动标签页是阅读器，它报着这本书', { authoritative: true })
@@ -2034,7 +2576,7 @@ async function refreshCurrentBook() {
     if (lb && lb.bookId && wasReaderBook && !_manualBook) {
       // 阅读器回的 bookInfo 是 { bookId, hash, name, page, total }，书名取 `name`
       //（没有 bookTitle 字段，踩过：读错字段会变成"书 ID 对、书名空"）。
-      const bTitle = String(lb.name || lb.bookTitle || '').trim()
+      const bTitle = String(lb.bookTitle || lb.name || '').trim()
       postSidebarDebug({
         stage: 'active-tab-last-reader',
         kind,
@@ -2189,13 +2731,14 @@ function applyReaderBookFromSnapshot(snapshot) {
     }
     return
   }
-  const next = { base, bookTitle: String(b.name || '').trim() }
+  const title = String(b.bookTitle || b.name || '').trim()
+  const next = { base, bookTitle: title }
   if (_manualBook) {
     // 用户手动翻着另一本书时，不硬拽：只把实时上下文记下来（与微信读书那条路的规矩一致）
     if (_manualBook.base !== base) { _currentBook = next; return }
     leaveManualBookIfRealRead(next)
   }
-  applyBookContext({ bookId: b.bookId, bookTitle: b.name }, 'reader-push:阅读器推上来的这本书')
+  applyBookContext({ bookId: b.bookId, bookTitle: title }, 'reader-push:阅读器推上来的这本书')
   // 兜底：侧栏刚打开时可能还没跑完历史回放（那之前消息区是空的），而 applyBookFilter
   // 只对**已在 DOM 里**的气泡生效。loadHistory 幂等（_histKeys 去重），重跑只补增量。
   loadHistory().catch(() => {})
@@ -2287,7 +2830,7 @@ const NB_SEARCH_MIN = 6    // 书多于这个数才显示搜索框（书少时�
  * ⚠️ 但**本机服务没起来时不让位**（`_booksFailed`）：那时书单区显示的是
  * "读不到已读书籍 + 重试"，PDF 入口这时候点下去只会拿到"打不开"——
  * 该看见的是故障本身，不是一枚点了会报错的按钮。
- * 判据是两件事同时成立才换：`noBook && !_booksFailed`。
+ * 书籍页签的无书状态才显示 PDF 入口，且需要本机服务可用。代读页使用自己的底部入口。
  *
  * ⚠️ 调用点有两处，别只留一处：本函数由 renderNoBookView 调（它每次切上下文都跑），
  * 而 `_booksFailed` 是**拉书单之后**才知道的——`refreshNoBookBooks` 拿到结果还要再调一次，
@@ -2296,9 +2839,10 @@ const NB_SEARCH_MIN = 6    // 书多于这个数才显示搜索框（书少时�
 function renderBottomSlot(noBook) {
   const readerBar = document.getElementById('nb-reader-bar')
   const footer = document.getElementById('footer')
-  const showReaderBar = !!noBook && !_booksFailed
+  const showReadingShortcut = !!noBook && _nbTab === 'video'
+  const showReaderBar = !!noBook && !showReadingShortcut && !_booksFailed
   if (readerBar) readerBar.hidden = !showReaderBar
-  if (footer) footer.hidden = showReaderBar
+  if (footer) footer.hidden = showReaderBar || showReadingShortcut
 }
 
 function renderNoBookView() {
@@ -2446,6 +2990,12 @@ function isReaderBook(b) {
  */
 async function openInReader(b) {
   const name = b.bookTitle || b.name || ''
+  // 书单点击本身就是重新进入的明确意图，不能依赖标签页激活事件（它可能已在前台）。
+  _conversationExited = false
+  _manualBook = null
+  closeBookPicker()
+  saveState()
+  applyBookContext({ bookId: b.base, bookTitle: name }, 'book-list:主动打开书籍会话', { authoritative: true })
   try {
     const r = await chrome.runtime.sendMessage({ action: 'openReaderBook', base: b.base, name })
     if (r && r.ok) {
@@ -2504,21 +3054,21 @@ let _nbTab = 'books'
 /**
  * 视频代读支持哪些站点 —— **界面文案里一律不写站名**，能出现站名的地方只有这里。
  *
- * 为什么：以后要接第二个视频站（YouTube / 抖音…）时，只往这张表里加一条，空态、
+ * 为什么：以后新增视频站（如 YouTube）时，只往这张表里加一条，空态、
  * "当前支持"那一行、视频列表右端的来源标签就一起变了；写死在文案里的话得满文件找，
  * 必然漏掉一两处，于是界面上写着"支持 B站"、实际还支持别的，或者反过来。
  *
  * keyTag：对话 key（videoConversationKey）里的站点标记，用来**从历史记录反推站点**。
- * 小红书是 video_xhs_<noteId>，所以 xhs；B 站是历史存量的 video_<bvid>、没有标记，
- * 留空表示"认不出标记时归它"。
+ * 小红书是 video_xhs_<noteId>，所以 xhs；抖音是 video_dy_<id>，所以 dy；B 站是历史存量的
+ * video_<bvid>、没有标记，留空表示"认不出标记时归它"。
+ * articleTag：整篇图文用的站点标记（B 站图文是 video_bili_<opus|cv>_<id>），与视频 key 分开，
+ * 这样同一站点既能认视频也能认图文，列表右端仍只显示一个站名。
  *
- * 加抖音时：这边补一条 { id:'douyin', name:'抖音', keyTag:'dy' }，并在
- * videoConversationKey 里生成 video_dy_<id>；空态、列表标签和站点 chip 都不用再改。
- *
- * 现在两项（B站 / 小红书），所以还没做成下拉 / 站点列表页。
+ * 现在三项（B站 / 小红书 / 抖音），所以还没做成下拉 / 站点列表页。
  */
 const VIDEO_SITES = [
-  { id: 'bilibili', name: 'B站', keyTag: '' },
+  { id: 'douyin', name: '抖音', keyTag: 'dy' },
+  { id: 'bilibili', name: 'B站', keyTag: '', articleTag: 'bili' },
   { id: 'xiaohongshu', name: '小红书', keyTag: 'xhs' },
 ]
 
@@ -2528,7 +3078,7 @@ function renderVideoSites() {
   return '<div class="nb-sites"><span class="nb-sites-k">当前支持</span>' + chips + '</div>'
 }
 
-let _nbTabPinned = false   // 用户亲手点过页签 → 之后不再跟着页面自动切
+let _nbTabPinned = false   // 手动选择只对当前视频生效
 
 function setNbTab(tab, { auto = false } = {}) {
   if (tab !== 'books' && tab !== 'video') return
@@ -2543,10 +3093,9 @@ function setNbTab(tab, { auto = false } = {}) {
     el.setAttribute('aria-selected', on ? 'true' : 'false')
   }
   renderNoBookList()
-  // 网页阅读源卡片与 PDF 入口都只对书有意义，视频页签下藏起来；
-  // 切回书籍要按当前标签页重新判断该不该出现。
+  renderBottomSlot(!_freeMode && !effectiveBookBase())
+  // 切回书籍要按当前标签页重新判断要不要显示网页阅读源卡。
   if (tab === 'books') {
-    renderBottomSlot(true)
     refreshWebBindEntry()
   } else {
     // 切到视频页签：按活动标签页决定视频源卡要不要出现（allowSwitch=false：别反过来再切）
@@ -2555,7 +3104,7 @@ function setNbTab(tab, { auto = false } = {}) {
 }
 
 /**
- * 视频页签的界面状态：藏掉只有书才有的两样东西（网页阅读源卡、PDF 入口条），
+ * 视频页签的界面状态：收起网页阅读源卡，
  * 顶部那张状态卡也整张让位 —— 视频空态由书单区那张居中的卡说完，两张卡说同一件事太啰嗦。
  *
  * ⚠️ 这里藏状态卡是安全的，因为页签行在 DOM 里排在它**之前**（.nb-tabbar 是
@@ -2565,13 +3114,11 @@ function setNbTab(tab, { auto = false } = {}) {
  */
 function applyNbTabState() {
   const video = _nbTab === 'video'
-  const favoriteBinding = document.getElementById('nb-favorite-binding')
-  if (favoriteBinding) favoriteBinding.hidden = !video
+  const favoriteShortcut = document.getElementById('nb-favorite-shortcut')
+  if (favoriteShortcut) favoriteShortcut.hidden = !video
   if (video) {
     const webCard = document.getElementById('nb-web-card')
-    const readerBar = document.getElementById('nb-reader-bar')
     if (webCard) webCard.hidden = true
-    if (readerBar) readerBar.hidden = true
   } else {
     // 视频源卡 + 视频列表 + 视频搜索框只属于视频页签。2026-12 实报：切回书籍页签时
     // 列表没藏，那行视频就留在了书籍列表上方（看着像"视频被归到书籍里"）。
@@ -2700,14 +3247,19 @@ function videoBvidOfKey(key) {
 }
 
 /**
- * 视频元信息缓存的 key：B 站用 bvid（沿用旧缓存，不失效），小红书用 xhs_<noteId>。
- * 历史记录 key 形如 video_BV1xx / video_xhs_<24hex>，两个方向都要能对上：
+ * 视频元信息缓存的 key：B 站用 bvid（沿用旧缓存，不失效），小红书用 xhs_<noteId>，
+ * 抖音用 dy_<作品编号>（没有编号的推荐流用 dy_feed_<媒体摘要>）。
+ * 历史记录 key 形如 video_BV1xx / video_xhs_<24hex> / video_dy_<…>，两个方向都要能对上：
  * 画列表时从 key 反推，刚取完字幕时从结果对象取。
  */
 function videoMetaKeyOfKey(key) {
   const k = String(key || '')
   const bvid = k.match(/^video_(BV[0-9A-Za-z]+)/)?.[1]
   if (bvid) return bvid
+  const dy = k.match(/^video_dy_(\d{15,25})$/)?.[1]
+  if (dy) return 'dy_' + dy
+  const dyFeed = k.match(/^video_dy_(feed_[a-f0-9]{24})$/)?.[1]
+  if (dyFeed) return 'dy_' + dyFeed
   const noteId = k.match(/^video_xhs_([0-9a-f]{24})$/i)?.[1]
   return noteId ? 'xhs_' + noteId.toLowerCase() : ''
 }
@@ -2718,18 +3270,36 @@ function videoMetaKeyOfSource(src) {
   if (/^BV[0-9A-Za-z]+$/.test(bvid)) return bvid
   const noteId = String(src.noteId || '').trim().toLowerCase()
   if (src.site === 'xiaohongshu' && /^[0-9a-f]{24}$/.test(noteId)) return 'xhs_' + noteId
+  const douyinId = String(src.douyinId || src.id || '').trim()
+  if (src.site === 'douyin' && /^\d{15,25}$/.test(douyinId)) return 'dy_' + douyinId
+  const feedKey = String(src.feedKey || '').trim()
+  if (src.site === 'douyin' && /^feed_[a-f0-9]{24}$/.test(feedKey)) return 'dy_' + feedKey
   return ''
+}
+
+async function rememberVideoSourceMeta(src) {
+  if (!src) return
+  const metaKey = videoMetaKeyOfSource(src)
+  if (!metaKey || !(src.cover || src.duration || src.owner)) return
+  await loadVideoMetaCache()
+  rememberVideoMeta(metaKey, { cover: src.cover, duration: src.duration, owner: src.owner })
+  if (_nbTab === 'video') paintVideoHistory()
 }
 
 /**
  * 从对话 key 反推来源站点（列表右端要标"这条来自哪个站"）。key 由 videoConversationKey 生成：
- * video_<bvid>[_pN]（B站，历史存量没有站点标记）/ video_xhs_<noteId>（小红书）。
+ * video_<bvid>[_pN]（B站，历史存量没有站点标记）/ video_bili_<opus|cv>_<id>（B站图文）/
+ * video_xhs_<noteId>（小红书）/ video_dy_<…>（抖音）。
  * 标记来自 VIDEO_SITES.keyTag —— 以后加站只改那张表，这里不用动。
  * 认不出返回 null（不标），**不要默认成 B站**：标错了比不标更误导。
  */
 function videoSiteOfKey(key) {
   const k = String(key || '')
   for (const s of VIDEO_SITES) {
+    if (s.articleTag) {
+      const articlePrefix = 'video_' + s.articleTag + '_'
+      if (k.length > articlePrefix.length && k.startsWith(articlePrefix)) return s
+    }
     if (!s.keyTag) continue
     const prefix = 'video_' + s.keyTag + '_'
     // 前缀后面必须还有 id（video_xhs_ 这种空壳不算，正常流程也产生不出来）
@@ -2738,6 +3308,29 @@ function videoSiteOfKey(key) {
   // 没有站点标记 = B站（videoConversationKey 给 B站用的是 video_<bvid>，历史记录都是这个形状）
   if (/^video_BV[0-9A-Za-z]+(_p\d+)?$/.test(k)) return VIDEO_SITES.find((s) => !s.keyTag) || null
   return null
+}
+
+/** 代读列表里一条记录的来源类型；只按 key 判，不碰页面上下文。 */
+function videoKindOfKey(key) {
+  const k = String(key || '')
+  if (/^video_bili_(?:opus|cv)_\d{1,25}$/.test(k)) return 'article'
+  if (/^video_xhs_[0-9a-f]{24}$/i.test(k)) return 'note'
+  return 'video'
+}
+
+/** 列表和删除确认里的类型词；让图文/笔记不再被说成"视频"。 */
+function videoKindWords(key) {
+  const kind = videoKindOfKey(key)
+  if (kind === 'article') return { noun: '图文', measure: '篇', page: '图文页', action: '代读这篇图文', fallback: '图文代读' }
+  if (kind === 'note') return { noun: '笔记', measure: '条', page: '笔记页', action: '代读整条笔记', fallback: '笔记代读' }
+  return { noun: '视频', measure: '支', page: '视频页', action: '代读整个视频', fallback: '视频代读' }
+}
+
+function videoRetryHint(key) {
+  const kind = videoKindOfKey(key)
+  if (kind === 'article') return '回到图文页重新点「代读这篇图文」可以重试。'
+  if (kind === 'note') return '回到笔记页重新点「代读整条笔记」可以重试。'
+  return '在视频页重新点「代读整个视频」可以重试。'
 }
 
 /** 列表里的字数：过千用"千字"，别让 3609 这种数字占满一行 */
@@ -2769,7 +3362,7 @@ function scheduleVideoHistoryRetry() {
 }
 
 /**
- * 「代读过的视频」列表（2026-12）。视频代读的对话按 video_<bvid> / video_xhs_<noteId> 存，
+ * 「代读过的视频」列表（2026-12）。视频代读的对话按 video_<bvid> / video_xhs_<noteId> / video_dy_<…> 存，
  * **不是书**——混进书籍列表会让用户以为刚读的视频是一本书（用户实报）。它有自己的入口。
  * 空列表时退回原来那张居中空态。
  */
@@ -2814,6 +3407,26 @@ async function ensureVideoCovers(items) {
   const ans = await chrome.tabs.sendMessage(tab.id, { action: 'coreadVideoCovers', bvids: missing }).catch(() => null)
   if (!ans || !ans.ok || !ans.covers) return
   for (const [bvid, meta] of Object.entries(ans.covers)) rememberVideoMeta(bvid, meta)
+}
+
+/** 抖音页面的作品详情里带着封面；分栏或列表里的画面不能保证每次都有，这里向页面要一次。 */
+async function fetchDouyinCover(tabId, url, id, src) {
+  if (!/^\d{15,25}$/.test(String(id || ''))) return
+  let answer
+  try {
+    answer = await chrome.tabs.sendMessage(tabId, { action: 'coreadDouyinCover', id })
+  } catch {
+    if (!await ensureVideoScript(tabId, url)) return
+    answer = await chrome.tabs.sendMessage(tabId, { action: 'coreadDouyinCover', id }).catch(() => null)
+  }
+  const cover = String(answer?.cover || '')
+  const duration = Number(answer?.duration) || 0
+  if (_videoSource !== src) return
+  let changed = false
+  if (/^https:\/\//.test(cover) && !src.cover) { src.cover = cover; changed = true }
+  if (duration > 0 && duration !== Number(src.duration)) { src.duration = duration; changed = true }
+  if (!changed) return
+  await rememberVideoSourceMeta(src)
 }
 
 function videoResultIsUnread(id) {
@@ -2863,11 +3476,10 @@ function paintVideoHistory() {
         // 拉取失败 ≠ 没有记录：重启主程序后第一拉经常赶在接收端起来之前，不能骗用户说"没读过"
         ? '<span class="nb-badge lg"><svg><use href="#nb-video-glyph"></use></svg></span>' +
           '<div class="nb-msg-title">还没连上本机服务</div>' +
-          '<div class="nb-msg-sub">已代读的视频记录都还在，连上就会自动显示；正在重试…</div>'
+          '<div class="nb-msg-sub">已代读的记录会在连接恢复后显示。正在重试…</div>'
         : '<span class="nb-badge lg"><svg><use href="#nb-video-glyph"></use></svg></span>' +
-          '<div class="nb-msg-title">还没有代读过视频</div>' +
-          // 这里**不写站名**：哪些站能用由下面那一行（VIDEO_SITES）回答，正文只说怎么用
-          '<div class="nb-msg-sub">在视频页发起代读<br>它会先替你看完，再告诉你值不值得看</div>' +
+          '<div class="nb-msg-title">还没有代读记录</div>' +
+          '<div class="nb-msg-sub">打开视频、笔记或图文发起代读，也可以绑定收藏夹</div>' +
           renderVideoSites()
       msgEl.hidden = false
       syncVideoEmptyCopy()
@@ -2882,7 +3494,7 @@ function paintVideoHistory() {
       msgEl.className = 'nb-msg'
       msgEl.innerHTML =
         '<span class="nb-badge lg"><svg><use href="#nb-video-glyph"></use></svg></span>' +
-        '<div class="nb-msg-title">没有匹配的视频</div>' +
+        '<div class="nb-msg-title">没有匹配的记录</div>' +
         '<div class="nb-msg-sub">换个词试试</div>'
       msgEl.hidden = false
       syncVideoEmptyCopy()
@@ -2893,6 +3505,7 @@ function paintVideoHistory() {
   listEl.hidden = false
   listEl.innerHTML = ''
   for (const v of items) {
+    const words = videoKindWords(v.key)
     const metaKey = videoMetaKeyOfKey(v.key)
     const cached = (metaKey && _videoMetaCache && _videoMetaCache[metaKey]) || {}
     // 当前正在看的这支视频，content script 刚取回过封面，比缓存还新
@@ -2919,7 +3532,7 @@ function paintVideoHistory() {
       ? '这次还在代读，完成后可在列表查看'
       : failed
         ? '这次代读失败了' + (String(v.lastError || '').trim() ? '：' + String(v.lastError).trim().slice(0, 80) : '')
-          + '（在视频页重新点「代读整个视频」可重试）'
+          + '（打开原页面可重新发起代读）'
         : (unread ? '代读结果尚未浏览' : v.latestId ? '打开最近一次代读结果' : '这份代读还没有结果')
     // 缩略图（4:3）：有封面用封面；没有（或加载失败）**直接写"暂无封面"**——
     // 用户明确否掉了"看起来像正在加载"的两版（色块+首字、渐变+播放键）。
@@ -2942,7 +3555,7 @@ function paintVideoHistory() {
       const img = document.createElement('img')
       img.alt = ''
       img.loading = 'lazy'
-      // 封面来自 B 站 / 小红书的图床。小红书图床对跨站来源更挑剔，统一不带 Referer，
+      // 封面来自 B 站 / 小红书 / 抖音的图床。小红书图床对跨站来源更挑剔，统一不带 Referer，
       // 免得侧栏（chrome-extension://）的 Referer 被 CDN 当成盗链拒掉，白丢一张封面。
       img.referrerPolicy = 'no-referrer'
       img.src = cover
@@ -2959,7 +3572,7 @@ function paintVideoHistory() {
     main.className = 'nv-main'
     const title = document.createElement('div')
     title.className = 'nv-title'
-    title.textContent = String(v.title || '视频代读')
+    title.textContent = String(v.title || words.fallback)
     // 元信息一行：作者·字数·日期（或代读进度）在左，**来源站点在右**，删除按钮钉在最右端。
     //
     // 来源站是"元信息"，不是标题的一部分。第一版把它放在标题那一行右端（2026-12 用户否掉
@@ -3006,7 +3619,7 @@ function paintVideoHistory() {
     const del = document.createElement('button')
     del.type = 'button'
     del.className = 'nv-del'
-    del.title = '删除这支视频的代读记录'
+    del.title = `删除这${words.measure}${words.noun}的代读记录`
     del.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>'
     del.addEventListener('click', (e) => { e.stopPropagation(); deleteVideoConversation(v) })
     meta.append(metaText, siteEl, del)
@@ -3027,13 +3640,14 @@ function paintVideoHistory() {
  * 晚到的结果由接收端的删除墓碑兜住（见 receiver/index.js 的 markDeletedVideo）。
  */
 async function deleteVideoConversation(item) {
-  const title = String(item?.title || '这支视频')
+  const words = videoKindWords(item?.key)
+  const title = String(item?.title || `这${words.measure}${words.noun}`)
   const pending = !!item?.pending
   const ok = await showConfirm(
-    pending ? '停止代读并删除这条记录？' : '删除这支视频的代读记录？',
+    pending ? '停止代读并删除这条记录？' : `删除这${words.measure}${words.noun}的代读记录？`,
     pending
-      ? `视频「${title}」正在代读。删除会先停止这次代读（已经读好的部分不会保留），再把记录一起删掉，不能恢复。`
-      : `视频「${title}」的代读结果会一起删除，不能恢复。`,
+      ? `${words.noun}「${title}」正在代读。删除会先停止这次代读（已经读好的部分不会保留），再把记录一起删掉，不能恢复。`
+      : `${words.noun}「${title}」的代读结果会一起删除，不能恢复。`,
     { okText: pending ? '停止并删除' : '删除' })
   if (!ok) return
   // 先发停止信号：只删库不会打断 agent 正在跑的任务（停止在 agent 的下一个检查点生效）。
@@ -3063,7 +3677,7 @@ async function deleteVideoConversation(item) {
     if (!resp.ok || !data?.ok) throw Error(data?.error || `删除失败（HTTP ${resp.status}）`)
     _videoHistory = (_videoHistory || []).filter((x) => x.key !== item.key)
     paintVideoHistory()
-    showToast(pending ? '已停止代读并删除记录' : '已删除这支视频的代读记录')
+    showToast(pending ? '已停止代读并删除记录' : `已删除这${words.measure}${words.noun}的代读记录`)
   } catch (e) {
     showToast(String((e && e.message) || '删除失败，请重试'), true)
   } finally {
@@ -3095,8 +3709,8 @@ function renderNoVideoList() {
  * 和「网页阅读源」那张卡同一个思路：页面上有什么，才出现对应的入口。
  *
  * 字幕由 content script 去取：B 站是 video-source.js（页面上下文才带得到登录 cookie），
- * 小红书是 video-source-xhs.js（页面数据 + xhscdn 上的字幕文件）。侧栏只负责发一条消息
- * 把结果要过来。
+ * 小红书是 video-source-xhs.js（页面数据 + xhscdn 上的字幕文件）；抖音没有可直接读取的
+ * 逐句字幕，走语音转写。侧栏只负责发一条消息把结果要过来。
  *
  * 支持两种视频页地址：
  *   - B 站：/video/BV…，以及稍后再看/收藏夹这类连播页（/list/…?bvid=…）。地址规则
@@ -3104,14 +3718,23 @@ function renderNoVideoList() {
  *     这张卡都不出现（连播页的 bvid 只在查询串里）。
  *   - 小红书：/explore/<笔记id>、/discovery/item/<笔记id>、/user/profile/<uid>/<笔记id>
  */
-const XHS_VIDEO_PAGE_RE = /^https?:\/\/(?:www\.)?xiaohongshu\.com\/(?:(?:explore|discovery\/item)\/[0-9a-f]{24}|user\/profile\/[0-9a-f]{24}\/[0-9a-f]{24})/i
+const xhsNoteId = window.CoReadVideoUrl.xhsId
+const douyinKindOfUrl = url => window.CoReadVideoUrl?.douyinKind?.(url) || ''
+const isDouyinNoteUrl = url => douyinKindOfUrl(url) === 'note'
+const biliArticle = url => window.CoReadVideoUrl?.biliArticle?.(url) || null
 function isVideoPageUrl(url) {
   const s = String(url || '')
-  return !!(window.CoReadVideoUrl && window.CoReadVideoUrl.isVideoUrl(s)) || XHS_VIDEO_PAGE_RE.test(s)
+  return !!(window.CoReadVideoUrl?.isVideoUrl(s) || window.CoReadVideoUrl?.douyinId(s) || xhsNoteId(s))
+}
+// 「代读」页签认识的上下文入口：视频、小红书笔记、抖音视频，以及 B 站整篇图文。
+function isGuidedEntryUrl(url) {
+  return isVideoPageUrl(url) || !!biliArticle(url)
 }
 let _videoPageUrl = ''    // 卡片对应的页面地址：换了视频就得重取字幕
 let _videoSource = null   // 取回的字幕结果，或 { error, code, transient }
 let _videoLoading = false
+let _videoTabId = null
+let _videoRevision = 0
 const _videoSending = new Set()
 let _videoAt = 0          // 上一次真正去取字幕的时间：瞬态失败要能自动重来，又不能一秒内反复打接口
 let _videoInjectedFor = '' // 已经补注入过内容脚本的页面（tabId|url）：同一页面只补一次
@@ -3120,28 +3743,47 @@ function videoSleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms
 
 /** 视频在界面上的名字：标题 [+ P2]。分 P 必须带上，否则同一支视频的几集看起来一样。 */
 function videoLabel(src) {
-  return [String(src?.title || '').trim(), Number(src?.p) > 1 ? 'P' + src.p : ''].filter(Boolean).join(' · ') || '当前视频'
+  return [String(src?.title || '').trim(), Number(src?.p) > 1 ? 'P' + src.p : ''].filter(Boolean).join(' · ')
+    || (src?.kind === 'article' ? 'B站图文' : src?.kind === 'note' && src?.site === 'douyin' ? '抖音图文'
+      : src?.site === 'xiaohongshu' ? '小红书笔记' : '当前视频')
+}
+
+function cleanBiliArticleTitle(value) {
+  return String(value || '').replace(/\s*[-_]\s*哔哩哔哩(?:_bilibili)?\s*$/i, '').trim()
+}
+
+/** 还没有正文、需要先在本机做语音转写的视频：抖音视频，以及 B 站字幕走不通的视频。 */
+function videoNeedsAsr(src) {
+  if (!src || src.text) return false
+  if (src.site === 'douyin') return src.kind !== 'note'
+  return src.site === 'bilibili' && src.asrFallback === true
 }
 
 /** 卡片按状态换面貌：取字幕中 / 有字幕 / 没取到 / 提交中 */
 function paintVideoCard() {
   const card = document.getElementById('nb-video-card')
   const titleEl = document.getElementById('nb-video-title')
+  const eyebrow = card?.querySelector('.nb-video-eyebrow')
   const metaEl = document.getElementById('nb-video-meta')
   const act = document.getElementById('nb-video-act')
   const hintEl = document.getElementById('nb-video-hint')
   if (!card || !titleEl || !metaEl || !act) return
   // 只有「视频页签 + 无书」这一种场合才该看见它：提交途中用户可能切走页签/进自由模式，
   // 那时 paintVideoCard 还在被 finally 调着，不能把卡画回书单上。
-  if (_nbTab !== 'video' || _freeMode || effectiveBookBase()) {
+  if (!_videoPageUrl || _nbTab !== 'video' || _freeMode || effectiveBookBase()) {
     card.hidden = true
     syncVideoEmptyCopy()
     return
   }
   const src = _videoSource
+  const isArticle = src?.kind === 'article' || !!biliArticle(_videoPageUrl)
+  const douyinNote = isDouyinNoteUrl(_videoPageUrl)
   card.hidden = false
+  if (eyebrow) eyebrow.textContent = isArticle || douyinNote ? '当前图文'
+    : xhsNoteId(_videoPageUrl) && src?.kind !== 'video' ? '当前笔记' : '当前视频'
   syncVideoEmptyCopy()
-  // 提示行只在「取不到字幕」时出现：红色标题只放短句，长句（怎么自查）放这一行
+  // 提示行：取不到字幕时说明下一步（红色标题只放短句，怎么自查放这一行），
+  // B 站转写完成后说明字幕来自语音转写。
   if (hintEl) {
     const hint = String((src && src.hint) || '')
     hintEl.textContent = hint
@@ -3149,7 +3791,8 @@ function paintVideoCard() {
   }
   if (!src) {
     titleEl.className = 'nb-video-title'
-    titleEl.textContent = '正在取字幕…'
+    titleEl.textContent = isArticle || douyinNote ? '正在打开图文…'
+      : xhsNoteId(_videoPageUrl) ? '正在读取笔记…' : '正在取字幕…'
     metaEl.textContent = ''
     act.hidden = true
     return
@@ -3168,14 +3811,20 @@ function paintVideoCard() {
   // 元信息只放"要不要现在读"用得上的两个数：多久、多少字
   const mins = Math.round((Number(src.duration) || 0) / 60)
   const chars = Math.round(Number(src.chars) || 0)
-  metaEl.textContent = [mins ? mins + ' 分钟' : '', chars ? '约 ' + chars + ' 字' : ''].filter(Boolean).join(' · ')
+  metaEl.textContent = src.kind === 'article'
+    ? '整篇图文'
+    : [mins ? mins + ' 分钟' : '', chars ? '约 ' + chars + ' 字' : ''].filter(Boolean).join(' · ')
   // 这支视频正在代读（服务端 pending）→ 按钮变成"正在代读…"且不可点：
   // 用户实报"点完不知道有没有在工作"，所以运行态要一直挂在入口上。
   const key = videoConversationKey(src)
   const running = !!(key && videoPendingInfo(key)?.pending)
   const sending = _videoSending.has(key)
   act.hidden = false
-  act.textContent = sending ? '正在提交…' : running ? '正在代读…' : '代读整个视频'
+  act.textContent = sending
+    ? (src.ocrBusy ? '正在识别图片文字…' : videoNeedsAsr(src) ? '正在准备原文…' : '正在提交…')
+    : running ? '正在代读…'
+      : src.kind === 'article' ? '代读这篇图文'
+        : src.kind === 'note' ? (src.site === 'douyin' ? '代读这篇图文' : '代读整条笔记') : '代读整个视频'
   act.disabled = sending || running
 }
 
@@ -3202,6 +3851,8 @@ function syncVideoEmptyCopy() {
  * 后一种（更新前就开着的旧页面）**不会自己好起来**：Chrome 只在页面加载时注入内容脚本，
  * 不会回头往已加载的页面里补。所以"页面已经加载完却没人应答"时先补注入一次再问
  * （见 ensureVideoScript）；只有"页面还在慢慢加载"这种情况才继续等 document_idle。
+ * 现在取字幕改发带 V2 的消息名：旧内容脚本只认老名字，收到 V2 不会应答，正好走这条
+ * "没人应答 → 补注入当前脚本"的路；否则旧监听器会先回一个过期错误，永远轮不到新脚本。
  */
 async function askTranscript(tab, url) {
   const tabId = Number(tab && tab.id) || 0
@@ -3222,8 +3873,15 @@ async function askTranscript(tab, url) {
 async function askTranscriptUntil(tabId, url, count) {
   for (let i = 0; i < count; i++) {
     if (_videoPageUrl !== url) return null
-    const ans = await chrome.tabs.sendMessage(tabId, { action: 'coreadVideoTranscript' }).catch(() => null)
-    if (ans) return ans
+    // V2 是给「扩展重载后仍开着旧标签页」留的自愈口：旧内容脚本只认老名字，收到 V2 不会应答，
+    // askTranscript 就会走 ensureVideoScript 把当前脚本补注入进来；新脚本同时认老名字和 V2。
+    // 以后改动视频/笔记读取逻辑时如果必须保证页面用新脚本，就继续换成 V3。
+    const action = xhsNoteId(url) ? 'coreadXhsNoteV2' : isDouyinNoteUrl(url) ? 'coreadDouyinNoteV2' : 'coreadVideoTranscriptV2'
+    const message = action === 'coreadDouyinNoteV2'
+      ? { action, id: window.CoReadVideoUrl.douyinId(url) }
+      : { action }
+    const ans = await chrome.tabs.sendMessage(tabId, message).catch(() => null)
+    if (ans && !ans.loading) return ans
     if (i + 1 < count) await videoSleep(700)
   }
   return null
@@ -3233,11 +3891,14 @@ async function askTranscriptUntil(tabId, url, count) {
 function videoInjectionFilesOf(url) {
   const s = String(url || '')
   if (window.CoReadVideoUrl && window.CoReadVideoUrl.isVideoUrl(s)) {
-    return { main: [], isolated: ['video-url.js', 'video-source.js'] }
+    return { main: [], isolated: ['reader-appearance.js', 'video-url.js', 'video-source.js'] }
   }
-  if (XHS_VIDEO_PAGE_RE.test(s)) {
+  if (s.startsWith('https://www.douyin.com/')) {
+    return { main: ['douyin-media-page.js'], isolated: ['video-url.js', 'douyin-media.js', 'reader-appearance.js', 'social-video-entry.js'] }
+  }
+  if (xhsNoteId(s)) {
     // 小红书的字幕轨地址藏在页面自己的 __INITIAL_STATE__ 里，隔离世界看不见，得把 MAIN world 的桥一起注入
-    return { main: ['xiaohongshu-page-state.js'], isolated: ['video-source-xhs.js'] }
+    return { main: ['xiaohongshu-page-state.js'], isolated: ['video-url.js', 'reader-appearance.js', 'social-video-entry.js', 'video-source-xhs.js'] }
   }
   return null
 }
@@ -3285,34 +3946,84 @@ async function ensureVideoScript(tabId, url) {
 
 /** 页面右下角那颗胶囊的文案：刷新后它有没有出现，是"内容脚本有没有进来"的自查信号。 */
 function videoPillLabelOf(url) {
-  return XHS_VIDEO_PAGE_RE.test(String(url || '')) ? '▶ 代读这条笔记' : '▶ 代读当前视频'
+  const s = String(url || '')
+  return xhsNoteId(s) ? '▶ 代读这条笔记' : isDouyinNoteUrl(s) ? '▶ 代读这篇图文' : '▶ 代读当前视频'
 }
 
 /**
  * 看活动标签页是不是视频页；是就让卡片跟着出来。
  * allowSwitch：允许"发现视频页就把页签切到视频"（只在用户没亲手点过页签时）。
  */
+function resetVideoEntry(url = '', tabId = null) {
+  _videoRevision++
+  _videoPageUrl = url
+  _videoTabId = tabId
+  _videoSource = null
+  _videoLoading = false
+}
+
 async function refreshVideoEntry({ allowSwitch = true } = {}) {
   const card = document.getElementById('nb-video-card')
   if (!card) return
-  if (_freeMode || effectiveBookBase()) { card.hidden = true; syncVideoEmptyCopy(); _videoSource = null; _videoPageUrl = ''; return }
+  if (_freeMode || effectiveBookBase()) { card.hidden = true; syncVideoEmptyCopy(); resetVideoEntry(); return }
   let tab = null
   try {
     const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
     tab = (tabs && tabs[0]) || null
   } catch { return }
   const url = String(tab?.url || '')
-  if (!tab?.id || !isVideoPageUrl(url)) {
+  let feed = null
+  if (tab?.id && url.startsWith('https://www.douyin.com/')) {
+    const query = () => chrome.tabs.sendMessage(tab.id, { action: 'coreadFeedCurrent' })
+    try { feed = await query() } catch {
+      if (await ensureVideoScript(tab.id, url)) feed = await query().catch(() => null)
+    }
+    if (window.CoReadVideoUrl.douyinId(url)) feed = null
+    const live = await chrome.tabs.get(tab.id).catch(() => null)
+    if (!live?.active || live.url !== url) return
+  }
+  if (!tab?.id || (!isGuidedEntryUrl(url) && !feed?.id && !feed?.key)) {
     card.hidden = true
     syncVideoEmptyCopy()
-    _videoSource = null
-    _videoPageUrl = ''
+    resetVideoEntry()
     return
   }
   // 换了视频（或换了分 P）：上一支的字幕作废，重新取
-  if (_videoPageUrl !== url) { _videoPageUrl = url; _videoSource = null }
+  if (_videoPageUrl !== url || _videoTabId !== tab.id || _videoSource?.feedKey !== (feed?.id || feed?.key)) {
+    resetVideoEntry(url, tab.id)
+    _nbTabPinned = false
+  }
+  const revision = _videoRevision
   if (allowSwitch && !_nbTabPinned && _nbTab !== 'video') setNbTab('video', { auto: true })
   if (_nbTab !== 'video') return   // 用户正看着书单：卡片不出现，也不去取字幕
+  const article = biliArticle(url)
+  if (article) {
+    if (!_videoSource) {
+      _videoSource = { site: 'bilibili', kind: 'article', articleId: article.articleId,
+        tabId: tab.id, url: article.url, title: cleanBiliArticleTitle(tab.title) || 'B站图文' }
+    } else if (_videoSource.kind === 'article') {
+      const title = cleanBiliArticleTitle(tab.title)
+      if (title && _videoSource.title !== title) _videoSource.title = title
+    }
+    paintVideoCard()
+    return
+  }
+  const douyinId = window.CoReadVideoUrl?.douyinId(url) || feed?.id
+  // 抖音图文没有音轨：走下面"向页面要正文"的同一条路，卡片拿到描述/图片地址后再交给代读。
+  if ((douyinId || feed?.key) && !isDouyinNoteUrl(url)) {
+    if (!_videoSource) {
+      _videoSource = { site: 'douyin', douyinId, tabId: tab.id, url, feedKey: feed?.id || feed?.key, duration: feed?.duration,
+        title: String(feed?.title || tab.title || '').replace(/\s*-\s*抖音\s*$/, '') }
+      await rememberVideoSourceMeta(_videoSource)
+    }
+    // 页面还在加载时先不给封面发请求；等加载完成后由 onUpdated 再触发一次。
+    if (douyinId && !_videoSource.cover && !_videoSource.coverAttempted && tab.status === 'complete') {
+      _videoSource.coverAttempted = true
+      void fetchDouyinCover(tab.id, url, douyinId, _videoSource)
+    }
+    paintVideoCard()
+    return
+  }
   // 上一次是「页面还没接上 / 网络 / 风控」这类瞬态失败：这次事件（页面加载完成、切回标签页）
   // 到了就重试；4 秒内不重复打，免得 onUpdated 连发几次把接口打成筛子。
   if (_videoSource && _videoSource.transient && Date.now() - _videoAt > 4000) _videoSource = null
@@ -3324,10 +4035,10 @@ async function refreshVideoEntry({ allowSwitch = true } = {}) {
   try {
     const ans = await askTranscript(tab, url)
     // 期间可能换了视频：结果要认地址，不能把上一支的字幕贴到这一支上
-    if (_videoPageUrl !== url) return
+    if (_videoRevision !== revision) return
     if (!ans) {
       _videoSource = {
-        error: '视频页还没接上 CoRead',
+        error: '页面还没接上 CoRead',
         // 别把"一种原因"写成结论：背后有三种真实来源——更新前就开着的旧页面（上面已自动补注入）、
         // 页面还没加载完（继续等）、扩展没有本站访问权限（只有用户能改）。所以提示里给一个
         // 一眼能自查的信号：刷新后右下角有没有那颗胶囊。
@@ -3335,12 +4046,23 @@ async function refreshVideoEntry({ allowSwitch = true } = {}) {
         code: 'not-ready',
         transient: true,
       }
-    } else if (ans.ok && ans.text) {
+    } else if (ans.ok && (ans.text || (ans.kind === 'note' && Array.isArray(ans.images) && ans.images.length))) {
+      // 图文笔记：正文可能在图片里（ans.text 为空但给了图片地址），入口保留，点「代读整条笔记」时再做图片文字识别
       _videoSource = { ...ans, url }
+    } else if (ans.fallback && ans.bvid) {
+      // B 站字幕走不通（没登录 / UP 主没传 / AI 字幕还在生成 / 字幕文件为空或取不到）：
+      // 卡片照常显示标题和时长，点「代读整个视频」时改用语音转写，不把这一页当成失败。
+      _videoSource = {
+        site: 'bilibili', bvid: ans.bvid, p: ans.p, cid: ans.cid,
+        title: ans.title || '', owner: ans.owner || '', cover: ans.cover || '', desc: ans.desc || '',
+        pages: Array.isArray(ans.pages) ? ans.pages : [], part: ans.part || '', duration: Number(ans.duration) || 0,
+        tabId: tab.id, url, asrFallback: true, text: '', hint: '没有可用字幕，将用语音转写',
+      }
+      await rememberVideoSourceMeta(_videoSource)
     } else {
       const code = String(ans.code || 'error')
       _videoSource = {
-        error: String(ans.error || '没取到字幕：请点「重试」'),
+        error: String(ans.error || '没取到内容：请点「重试」'),
         code,
         // 网络/风控这类过一会儿可能自己好；没字幕、没登录重试也没用，不自动打。
         transient: code === 'network' || code === 'player-http' || code === 'player-json' || code === 'http',
@@ -3354,15 +4076,21 @@ async function refreshVideoEntry({ allowSwitch = true } = {}) {
       if (_nbTab === 'video') paintVideoHistory()
     }
   } catch (e) {
-    _videoSource = { error: '没取到字幕：' + String((e && e.message) || e), code: 'exception', transient: true }
+    if (_videoRevision !== revision) return
+    _videoSource = { error: '没取到内容：' + String((e && e.message) || e), code: 'exception', transient: true }
   } finally {
-    _videoLoading = false
-    paintVideoCard()
+    if (revision === _videoRevision) {
+      _videoLoading = false
+      paintVideoCard()
+    }
   }
 }
 
-/** 视频对话的 key：一支视频一场对话（B 站分 P 内容是两集，各算一场；小红书一条笔记一场）。 */
+/** 代读对话的 key：一支视频/一篇图文/一条笔记一场对话（B 站分 P 各算一场；抖音推荐流没有编号时按媒体摘要一场）。 */
 function videoConversationKey(src) {
+  if (src?.kind === 'article' && /^(?:opus|cv)_\d{1,25}$/.test(String(src.articleId || ''))) return 'video_bili_' + src.articleId
+  if (src?.site === 'douyin' && /^feed_[a-f0-9]{24}$/.test(src.feedKey)) return 'video_dy_' + src.feedKey
+  if (src?.site === 'douyin' && /^\d{15,25}$/.test(src.douyinId)) return 'video_dy_' + src.douyinId
   const bvid = String(src?.bvid || '').trim()
   if (/^BV[0-9A-Za-z]+$/.test(bvid)) {
     const p = Number(src?.p) || 1
@@ -3379,57 +4107,119 @@ function videoConversationKey(src) {
  * 为什么不用自由模式：自由模式是"临时讨论、不留痕"的上下文；视频代读是一次正经的
  * 代读动作，用户看到模式开关跳到"自由"会以为自己在开一场闲聊。也不能每点一次就新建
  * 一场自由对话（用户实测：点几次就多几场空对话）——所以用**按视频固定的 bookKey**
- * （video_<bvid>[_p<n>] / video_xhs_<noteId>），同一支视频反复代读都落在同一场对话里。
+ * （video_<bvid>[_p<n>] / video_xhs_<noteId> / video_dy_<…>），同一支视频反复代读都落在同一场对话里。
  *
  * 完成后由托盘提示，点击视频列表才打开结果页。
  */
 async function startVideoReading() {
   const src = _videoSource
-  // 上次没取到字幕（卡片正显示原因 + 「重试」）：这一下就是重取，别把它当成提交
-  if (!src || src.error || !src.text) { _videoSource = null; refreshVideoEntry({ allowSwitch: false }); return }
+  // 上次没取到字幕（卡片正显示原因 + 「重试」）：这一下就是重取，别把它当成提交。
+  // 例外：图文笔记 desc 为空但有图片地址 → 还能做图片文字识别，别在入口就退回；
+  // 抖音视频和 B 站字幕走不通的视频 → 点这一下先在本机做语音转写。
+  const needsAsr = videoNeedsAsr(src)
+  if (!src || src.error
+    || (!src.text && !needsAsr && src.kind !== 'article'
+      && !(src.kind === 'note' && Array.isArray(src.images) && src.images.length))) {
+    _videoSource = null
+    refreshVideoEntry({ allowSwitch: false })
+    return
+  }
   const key = videoConversationKey(src)
-  if (!key) { showToast('认不出这是哪支视频，请刷新视频页后重试。', true); return }
+  if (!key) { showToast('认不出这是什么内容，请刷新页面后重试。', true); return }
   if (_videoSending.has(key) || videoPendingInfo(key)?.pending) return
   if (!_backendAlive) { showToast('CoRead 本机服务未运行，请双击 Start-CoRead.vbs 启动后重试。', true); pingOnce(); return }
   _videoSending.add(key)
   paintVideoCard()
   try {
-    if (!_guidedReadingSupported) await pingOnce()
-    if (!_guidedReadingSupported) throw Error('请先从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用代读。')
+    const isNote = src.kind === 'note'
+    const isArticle = src.kind === 'article'
+    const isDouyinNote = isNote && src.site === 'douyin'
+    if (!_guidedReadingSupported || (isNote && !_noteReadingSupported)) await pingOnce()
+    if (!_guidedReadingSupported || (isNote && !_noteReadingSupported)) {
+      throw Error('请先从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用代读。')
+    }
+    if (needsAsr) {
+      const result = await localSpeech.videoText(src.tabId, src.url, key)
+      if (!result || _videoSource !== src) return
+      src.text = result.text
+      src.segments = result.segments
+      if (result.title) src.title = result.title
+      if (result.cover) src.cover = result.cover
+      if (Number(result.duration) > 0) src.duration = Number(result.duration)
+      src.chars = result.text.length
+      if (src.asrFallback) src.hint = '字幕来自语音转写，可能有错字'
+      await rememberVideoSourceMeta(src)
+    }
+    // 正文画在图片里的图文笔记：页面只给了图片地址，先让后台把图片文字识别出来再提交。
+    // 描述很短（needsImageText）或为空都要识别；识别可能十几秒到几十秒，按钮上会显示进度。
+    if (isNote && src.needsImageText && Array.isArray(src.images) && src.images.length) {
+      src.ocrBusy = true
+      paintVideoCard()
+      showToast('正文在图片里，正在识别图片文字…')
+      const reply = await chrome.runtime.sendMessage({ action: 'noteOcr', urls: src.images })
+      src.ocrBusy = false
+      paintVideoCard()
+      if (_videoSource !== src) return
+      if (!reply?.ok) throw Error(reply?.error || '图片文字识别失败')
+      const desc = String(src.text || '').trim()
+      const merged = [desc, String(reply.text || '').trim()].filter(Boolean).join('\n\n')
+      if (!merged) throw Error('图片里没有识别出文字（可能不是文字图）')
+      src.text = merged
+      src.chars = merged.length
+      src.ocrImages = reply.images
+      src.textSource = 'image-ocr'
+      const truncated = Number(reply.found) > Number(reply.total)
+      const recognized = Number(reply.recognized) || 0
+      const failed = Array.isArray(reply.images) ? reply.images.filter(image => !image.ok) : []
+      const failureHint = failed.length
+        ? '；' + failed.length + ' 张没处理成功（' + failed.map(image => '第 ' + image.index + ' 张：' + image.error).join('；') + '）'
+        : ''
+      showToast('共 ' + reply.found + ' 张图片，识出文字 ' + recognized + ' 张'
+        + failureHint + (truncated ? '；只处理前 ' + reply.total + ' 张' : '') + '（可能有错字）')
+    }
     const title = videoLabel(src)
     const resp = await fetch(`${RECEIVER}/chat`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        content: '视频代读\n\n' + title,
+        content: (isArticle || isDouyinNote ? '图文代读' : isNote ? '笔记代读' : '视频代读') + '\n\n' + title,
         bookId: key,
         bookTitle: title,
-        guidedReading: {
-          version: 1,
-          input: '',
-          // 正文由扩展侧取好传进来：主程序不抓网页（视频页抓不到字幕）
-          scope: 'video',
-          text: src.text,
-          title,
-          sourceUrl: src.url,
-        },
+        // B 站图文没有现成字幕，整篇正文由主程序按链接取（这份能力本来就在 reading-source 里）。
+        guidedReading: isArticle
+          ? { version: 1, input: src.url, scope: 'article', sourceUrl: src.url }
+          : {
+            version: 1,
+            input: '',
+            // 正文由扩展侧取好传进来：主程序不抓网页（视频页抓不到字幕）
+            scope: isNote ? 'note' : 'video',
+            text: src.text,
+            title,
+            sourceUrl: src.douyinId
+              ? 'https://www.douyin.com/' + (isNote ? 'note/' : 'video/') + src.douyinId
+              : src.url,
+          },
       }),
     })
     const receipt = await resp.json().catch(() => null)
     if (!resp.ok) throw Error(receipt?.error || `请求失败（HTTP ${resp.status}）`)
-    showToast('已开始代读，完成后可在视频列表查看')
+    showToast('已开始代读，完成后可在代读列表查看')
     // 立刻把列表刷成"正在代读…"（服务端 pending 是唯一事实来源，这里只是别等下一轮轮询）
     const old = videoPendingInfo(key)
     if (old) Object.assign(old, { latestId: 0, pending: true, pendingSince: receipt?.timestamp || Date.now(), progress: null })
     paintVideoHistory()
     refreshVideoHistory()
   } catch (e) {
-    showToast(String((e && e.message) || '视频代读未能提交，请重试。'), true)
+    showToast(String((e && e.message) || '代读未能提交，请重试。'), true)
   } finally {
     _videoSending.delete(key)
+    if (src) src.ocrBusy = false
     paintVideoCard()
   }
 }
 document.getElementById('nb-video-act')?.addEventListener('click', () => startVideoReading())
+document.getElementById('speech-mic')?.addEventListener('click', event => {
+  startVoiceInput()
+})
 // 「代读过的视频」搜索框：和书籍页签那个一样，边打边过滤
 document.getElementById('nb-video-search')?.addEventListener('input', () => paintVideoHistory())
 // 「代读过的视频」点一行 → 打开那份结果的独立页（不再塞回侧栏当气泡）
@@ -3441,7 +4231,7 @@ document.getElementById('nb-video-list')?.addEventListener('click', (event) => {
   if (!id) {
     // 一次都没成功（2026-12 用户实报"这一项点不开"）：这里原来是**静默 return** ——
     // 点了什么都不发生，唯一的提示是鼠标悬停才看得到的那行 title。现在把服务端给的失败原因
-    // 说出来，并给出下一步：重试入口只能在视频页那张卡上（字幕要页面上下文才取得到，
+    // 说出来，并给出下一步：重试入口只能在原页面那张卡上（字幕/正文要页面上下文才取得到，
     // 侧栏自己发起不了代读）。
     if (row?.dataset?.failed === '1') {
       // 只取第一句：库里存的 error 是程序话术（"……结果尚未展示。选段已保留……"），
@@ -3449,7 +4239,7 @@ document.getElementById('nb-video-list')?.addEventListener('click', (event) => {
       // 后半句该讲的是下一步（重试入口在哪），不是复述程序内部流程。
       const why = String(row.dataset.error || '').trim().split(/[。；]/)[0]
       showToast((why ? '这次代读失败了：' + why + '。' : '这次代读失败了，没有结果可打开。')
-        + '在视频页重新点「代读整个视频」可以重试。', true)
+        + videoRetryHint(row.dataset.key), true)
     }
     return
   }
@@ -3459,7 +4249,11 @@ document.getElementById('nb-video-list')?.addEventListener('click', (event) => {
 async function openVideoReadingResult(id) {
   try {
     const result = await chrome.runtime.sendMessage({ action: 'openReadingResultPage', messageId: id })
-    if (result?.ok) return true
+    if (result?.ok) {
+      _conversationExited = false
+      await refreshCurrentBook()
+      return true
+    }
   } catch {}
   showToast('打不开代读结果页，请重载扩展后重试。', true)
   return false
@@ -3529,10 +4323,12 @@ function renderNoBookList() {
 // 仅当：处于无书状态（本函数由 renderNoBookView 调用）+ 活动 tab 是文库网页
 // + 该页尚未绑定（向页面适配器查询）。绑定由页面上的对话框完成，绑定后
 // storage 变更（miaBindings）触发本函数刷新，入口消失，页面右下角胶囊常驻。
-const WEB_PAGE_RE = /^https:\/\/(www\.marxists\.org\/chinese|www\.bilibili\.com)\//
+// B 站图文现在整篇进「代读」，不再走加入书籍这条；文库源只剩中文马克思主义文库。
+const WEB_PAGE_RE = /^https:\/\/www\.marxists\.org\/chinese\//
 
 /**
- * 这个 URL 是不是网页阅读源页面（marxists / B 站）。
+ * 这个 URL 是不是网页阅读源页面。保留 B 站只是为了旧引用仍能跳回原网页；
+ * B 站图文已不能再加入书籍，新入口是「代读」。
  *
  * 与 `WEB_PAGE_RE` 分工不同：那条只回答"侧栏要不要给绑定入口"，必须严格对齐
  * manifest 的注入范围；这条回答"一条引用是不是从网页上划出来的"——网页可以绑定到
@@ -3560,7 +4356,7 @@ async function refreshWebBindEntry() {
   // 视频页不是网页阅读源（2026-12 用户明确）：同一个页面上已经有视频代读入口，
   // 再摆一张「加入一本书」会让人不知道该点哪个。页面里的适配器（source-mia.js）
   // 在视频页也整段退出了，这里再挡一次，防止扩展刚更新时页面里还留着旧的内容脚本。
-  if (isVideoPageUrl(String(tab.url || ''))) return
+  if (isGuidedEntryUrl(String(tab.url || ''))) return
   let ans = null
   try { ans = await chrome.tabs.sendMessage(tab.id, { action: 'coreadBindingQuery' }, { frameId: 0 }).catch(() => null) } catch (e) {}
   if (!(ans && ans.ok)) {
@@ -3702,6 +4498,7 @@ function closeBookPicker() {
 //（effectiveBook），实时上下文照常记录在 _currentBook；检测到真实阅读后自动退出。
 function pickBook(book) {
   if (!book || !book.base) return
+  _conversationExited = false
   closeBookPicker()
   const same = _manualBook && _manualBook.base === book.base
   _manualBook = { base: book.base, bookTitle: String(book.bookTitle || '').trim() }
@@ -4180,6 +4977,19 @@ function introPlan(base) {
   // 视频代读的对话（2026-12 用户实报：在视频结果页旁边，侧栏写着"这本书还没有对话"）。
   // 它不是一个"书"：主句换成视频；说明也别说"读到哪"——视频是代读替你看完了。
   if (isVideoConvKey(base)) {
+    const kind = videoKindOfKey(base)
+    if (kind === 'article') {
+      return {
+        title: '这篇图文还没有对话',
+        rules: '图文已经代读过了，结果在独立结果页里；想追问图文内容，直接在这里问',
+      }
+    }
+    if (kind === 'note') {
+      return {
+        title: '这条笔记还没有对话',
+        rules: '笔记已经代读过了，结果在独立结果页里；想追问笔记内容，直接在这里问',
+      }
+    }
     return {
       title: '这个视频还没有对话',
       rules: '视频已经代读过了，结果在独立结果页里；想追问视频内容，直接在这里问',
@@ -4304,12 +5114,17 @@ function addBubble(role, content, extra, note, bookId, sources, messageId) {
     el.innerHTML = mdBubble(content, sources)
   }
 
-  if (role === 'assistant') rememberReplyIdentity(el, messageId)
+  if (role === 'assistant') {
+    rememberReplyIdentity(el, messageId)
+    ensureReplySpeakButton(el)
+  }
   msgs.appendChild(el)
   msgsRecord('bubble:' + role, el)
   dropIntroIfReal(el)   // 会话开张了：这场对话的开场卡（若有）到此为止
   applyBookFilter()
   maybeAutoScroll(msgs)
+  // 懒人模式：语音发出那一轮的完整回复渲染完 → 自动朗读（历史回放不走这条）。
+  if (role === 'assistant') maybeAutoSpeakReply(el)
   return el
 }
 
@@ -4409,6 +5224,12 @@ function _handleStream(d) {
   // 注意 _discardedTurnTs **不随新提问清空**：清空的时机就是旧分片可能到达的时机（见上）。
   if (_discardedTurnTs && Number(d.replyToTs || 0) === _discardedTurnTs) return
   if (d._stream === -1) {
+    // 没有开头的结束标记不认（2026-12 实报：视频代读完打开结果页，发送按钮显示「停止」）。
+    // 固定范围代读没有流式分片，主程序以前却仍写一条只有 -1 的结束标记；照单全收会把
+    // _streamDone 置真，按钮因此停在「停止」（视频代读结果分支又不复位它，见下面的
+    // guidedReading 分支）。合法的结束标记只属于两种情况：本地正在等这一轮（_awaitingStop），
+    // 或屏幕上已经有流式气泡（_streamEl）。主程序也已不再给代读写这个标记。
+    if (!_streamEl && !_awaitingStop) return
     // 流结束标记：置完成标志等最终完整记录。_streamEl 不置空——最终记录要
     // 用它就地升级出引用条（引用回复）或补齐完整文本（普通回复缺尾）。
     _streamDone = true
@@ -4441,21 +5262,35 @@ function _handleStream(d) {
   maybeAutoScroll(_streamEl.parentElement)
 }
 
+/**
+ * 引用气泡里显示的书名：优先用当前这本书的完整书名（阅读器从 PDF 元数据里取的），
+ * 这样旧消息重开面板后也能显示完整书名；当前书对不上时退回消息里存的那个。
+ */
+function refDisplayBookTitle(ref) {
+  const base = baseBookId(ref && ref.bookId)
+  const cur = effectiveBook()
+  if (base && cur && baseBookId(cur.base) === base && cur.bookTitle) return String(cur.bookTitle)
+  return String((ref && ref.bookTitle) || '')
+}
+
 // 引用回复气泡的完整 HTML（引用条 + 引用原文预览 + 回复正文）
 function refReplyHTML(ref, content, sources) {
-  const book = esc(ref.bookTitle || '')
-  // 竖排条 .ref-bar 只有 30–40px 宽：章节名截到 2 字（完整章节名在「当前引用」卡与
-  // 引用抽屉里都是全的，这里只是个定位提示），配「章节」竖排标签 + 值横排，见 sidebar.html
+  const bookFull = refDisplayBookTitle(ref)
+  // 书名不在 JS 里截短：竖排条改成贴着气泡高度（绝对定位），标题能显示多少显示多少，
+  // 放不下时由 CSS 在末尾补省略号。完整书名仍在本条悬停提示里。
+  const book = esc(bookFull)
   const chapter = esc((ref.chapter || '').slice(0, 2))
-  const num = findRefNum(ref.bookTitle, ref.chapter, ref.selectedText)
+  const num = ref.refNum || findRefNum(ref.bookTitle, ref.chapter, ref.selectedText, ref.bookId)
+  // 找不到序号时不再写一个 #? 占位——那看起来像坏掉了
+  const numHtml = num ? '<span class="ref-num">#' + num + '</span>' : ''
   const snippet = esc((ref.selectedText || '').slice(0, 80))
   // 注意：不要用带前导空白的模板字符串——生成 HTML 里的换行/缩进会进气泡排版；
   // 正文走 markdown 渲染，引用预览行保持半角引号包住的纯文本（它整行是一句被引用的原文）。
   return (
     `<div class="ref-bar" data-ref-num="${num}">` +
-      `<span class="ref-book">${book}</span>` +
+      `<span class="ref-book" title="${escAttr(bookFull)}">${book}</span>` +
       (chapter ? `<span class="ref-chapter"><span class="rc-label">章节</span><span class="rc-val">${chapter}</span></span>` : '') +
-      `<span class="ref-num">#${num || '?'}</span>` +
+      numHtml +
     `</div>` +
     `<div class="bubble md">` +
       `<div class="ref-quote-preview" data-ref-num="${num}">"${snippet}${(ref.selectedText || '').length > 80 ? '…' : ''}"</div>` +
@@ -4489,10 +5324,12 @@ function _renderEntry(entry, content, sources, bookId, messageId) {
     el.innerHTML = mdBubble(content, sources)
   }
   rememberReplyIdentity(el, messageId)
+  ensureReplySpeakButton(el)
   msgs.appendChild(el)
   msgsRecord('entry:' + (ref ? 'quoted' : 'plain'), el)
   applyBookFilter()
   maybeAutoScroll(msgs)
+  maybeAutoSpeakReply(el)
 }
 
 function _renderRefReply(content, sources, bookId, messageId) {
@@ -4507,6 +5344,8 @@ function upgradeStreamToRefReply(el, ref, content, sources, messageId) {
   el.innerHTML = refReplyHTML(ref, content, sources)
   bindRefReplyClicks(el, ref)
   rememberReplyIdentity(el, messageId)
+  ensureReplySpeakButton(el)
+  maybeAutoSpeakReply(el)
 }
 
 // 流式路径收尾：普通回复用最终完整记录补齐气泡（修复流式节流可能丢尾）
@@ -4517,6 +5356,8 @@ function patchStreamedComplete(el, content, sources, messageId) {
   b.classList.add('md')  // 上游若建的是纯文本气泡，这里一并升级成 markdown 排版
   b.innerHTML = mdToHtml(content, sources)
   rememberReplyIdentity(el, messageId)
+  ensureReplySpeakButton(el)
+  maybeAutoSpeakReply(el)
 }
 
 // ── SSE ──────────────────────────────────────────────────────────────────────
@@ -4636,6 +5477,7 @@ function connect() {
       }
 
       if (d.role === 'assistant' && d.guidedReading && d.id) {
+        lazySpeakPending = false   // 代读结果有自己的展示页，不走对话气泡朗读
         if (d.guidedReading.scope === '整个视频') {
           if (_seenReplyIds.has(Number(d.id))) return
           renderReadingCard(d.id, d.bookKey, d.guidedReading, d.content, true)
@@ -4652,6 +5494,7 @@ function connect() {
 
       if (d.readingTask) {
         if (d.role === 'assistant') {
+          lazySpeakPending = false
           if (_streamEl) { _streamEl.remove(); _streamEl = null }
           _streamDone = false; hideThinking(); finishWaiting()
           _pendingRefs.shift()
@@ -4661,6 +5504,7 @@ function connect() {
         return
       }
       if (d.role === 'assistant' && d.failed && d.retryReplyId) {
+        lazySpeakPending = false
         const key = msgHistKey('assistant', d.timestamp, d.content, d.id)
         if (_histKeys.has(key)) return
         _histKeys.add(key)
@@ -4686,11 +5530,20 @@ function connect() {
         rememberAssistant(d.content)
         if (dupAlreadyRendered) {
           if (_streamEl) { _streamEl.remove(); _streamEl = null }
+          maybeAutoSpeakReply(null)   // 回复已由恢复轮询渲染：懒人模式仍然补读最后一条
           finishWaiting()   // 答案已由恢复轮询渲染过：这一轮同样结束了
           return
         }
         const queuedEntry = _pendingRefs.shift()
-        const entry = d.replyRef ? { ref: d.replyRef } : queuedEntry
+        // 服务端回推的 replyRef 只有书 ID/书名/原文，没有侧栏分配的引用序号。
+        // 队列里还留着提交那一刻的 refNum：同一条就把序号带过去——即使用户中途删了
+        // 这条引用、或者书名换了来源，答案气泡上的 #序号 也不会变成 #?。
+        let replyRef = d.replyRef ? { ...d.replyRef } : null
+        const queuedRef = queuedEntry && queuedEntry.ref
+        if (replyRef && queuedRef && queuedRef.refNum && sameRef(replyRef, queuedRef)) {
+          replyRef.refNum = queuedRef.refNum
+        }
+        const entry = replyRef ? { ref: replyRef } : queuedEntry
         if (entry && entry.ref) {
           if (_streamEl) upgradeStreamToRefReply(_streamEl, entry.ref, d.content, d.sources, d.id)
           else _renderEntry(entry, d.content, d.sources, d.bookKey, d.id)  // 空回复等无流式气泡时兜底
@@ -4752,6 +5605,7 @@ function connect() {
       // 消费掉对应消息的 pending 配对条目（该条指令消息在发送时入过队），不参与
       // 引用回复配对；历史回放时 _isDuplicate 已去重，不会重复弹 toast。
       if (d.role === 'system') {
+        lazySpeakPending = false   // 斜杠命令的回执是 toast/系统气泡，不是可朗读的回答
         _pendingRefs.shift()
         hideThinking()
         finishWaiting()   // 指令的回执到了 = 这一轮结束
@@ -4968,6 +5822,7 @@ function finishStoppedTurn({ content, bookKey, timestamp, force = false } = {}) 
   }
   _streamDone = false
   finishWaiting()   // 这一轮已被弃掉：清等待标记，按钮回「发送」
+  lazySpeakPending = false   // 被停掉的那一轮不该再自动朗读
   // 提问气泡
   if (_awaitUserEl) {
     try { _awaitUserEl.remove() } catch {}
@@ -5287,7 +6142,11 @@ document.getElementById('reading-overlay').addEventListener('keydown', e => {
   if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus() }
 })
 
-async function submit() {
+async function submit(options) {
+  // 懒人模式：由语音自动发送的那一轮，回答完成后要自动朗读（见 maybeAutoSpeakReply）。
+  // 正常打字 / 点发送发出的消息把标记清掉，避免「上一轮没读」串到这一轮。
+  const autoSpeak = !!(options && typeof options === 'object' && options.autoSpeak)
+  if (!autoSpeak) lazySpeakPending = false
   if (window.CoreadReplyComments?.ready) await window.CoreadReplyComments.ready
   const input = document.getElementById('input')
   const typed = stripInvisibleBidi(input.value).trim()  // 双向控制字符不进正文（见 esc 注释）
@@ -5377,7 +6236,7 @@ async function submit() {
   // 判据与气泡文本共用 isQuoted，避免"气泡有横幅、落库没有前缀"这类不一致。
   if (isQuoted) {
     // AI-001：引用回复气泡按 bookId 打书签隔离；入队等最终记录配对（AI-006）
-    _pendingRefs.push({ ref: { bookId: selectedAnn.bookId, bookTitle: selectedAnn.bookTitle, chapter: selectedAnn.chapter, selectedText: selectedAnn.selectedText } })
+    _pendingRefs.push({ ref: { bookId: selectedAnn.bookId, bookTitle: selectedAnn.bookTitle, chapter: selectedAnn.chapter, selectedText: selectedAnn.selectedText, refNum: selectedAnn.refNum } })
     body.bookId = selectedAnn.bookId
     body.bookTitle = selectedAnn.bookTitle
     body.chapter = selectedAnn.chapter || ''
@@ -5414,6 +6273,8 @@ async function submit() {
     body.content = attachBlock + (body.content ? '\n\n' + body.content : '')
   }
 
+  // 真正要发出去了才立起「这一轮读完自动朗读」的标记（前面任何一个提前 return 都不会留下它）。
+  lazySpeakPending = autoSpeak
   try {
     const resp = await fetch(`${RECEIVER}/chat`, {
       method: 'POST',
@@ -5454,6 +6315,7 @@ async function submit() {
     _awaitUserEl = null   // 这条没发出去，没有"本轮提问气泡"可留
     hideThinking()
     finishWaiting()       // 没发出去 = 没有这一轮，按钮回「发送」
+    lazySpeakPending = false
   }
 }
 
@@ -5552,7 +6414,36 @@ document.getElementById('send-btn').addEventListener('click', () => {
   if (isAnswerInFlight()) { requestStop(); return }
   submit()
 })
+
+// 回车直接发送：默认开（保持原有手感）；关掉后回车只换行，发送按钮仍然可用。
+const ENTER_SEND_KEY = 'enterToSend'
+let enterToSend = true
+function renderEnterToSend(on) {
+  const sw = document.getElementById('enter-send')
+  if (!sw) return
+  sw.classList.toggle('on', on)
+  sw.setAttribute('aria-checked', String(on))
+  document.getElementById('enter-send-on')?.classList.toggle('act', on)
+  document.getElementById('enter-send-off')?.classList.toggle('act', !on)
+}
+async function loadEnterToSend() {
+  let on = true
+  try {
+    const store = await chrome.storage.local.get(ENTER_SEND_KEY)
+    on = store?.[ENTER_SEND_KEY] !== false
+  } catch {}
+  enterToSend = on
+  renderEnterToSend(on)
+}
+async function setEnterToSend(on) {
+  enterToSend = !!on
+  renderEnterToSend(enterToSend)
+  try { await chrome.storage.local.set({ [ENTER_SEND_KEY]: enterToSend }) } catch {}
+}
+document.getElementById('enter-send')?.addEventListener('click', () => { void setEnterToSend(!enterToSend) })
+
 document.getElementById('input').addEventListener('keydown', e => {
+  if (e.isComposing) return  // 输入法组字中：这枚回车属于拼音，不属于发送
   const menu = document.getElementById('cmd-menu')
   const menuOpen = !!menu && !menu.hidden
   // 菜单开着时这四个键归菜单（轮不到"发送"）：↑↓ 移动选中、Enter 确认、Esc 关掉
@@ -5593,6 +6484,7 @@ document.getElementById('input').addEventListener('keydown', e => {
     return
   }
   if (e.key === 'Enter' && !e.shiftKey) {
+    if (!menuOpen && !enterToSend) return  // 关掉“回车发送”后，回车交回文本框换行
     e.preventDefault()
     if (menuOpen) {
       const typed = document.getElementById('input').value.trim()
@@ -5621,6 +6513,63 @@ document.getElementById('input').addEventListener('keydown', e => {
     renderCmdChip()
   }
 })
+
+// 全局回车发送：焦点不在输入框、页面也没有任何弹窗/菜单时，回车照样发送。
+// 但不是无脑抢回车：输入框、按钮、选项等有自己回车语义的元素交还给它；
+// 评论框、确认框、阅读弹层、工具箱等开着时一律不发，避免误发送。
+const ENTER_OWNER_SELECTOR = 'input, textarea, select, button, a[href], summary, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="menuitem"], [role="option"], [role="tab"], [role="checkbox"], [role="switch"], [role="radio"], [role="textbox"], [role="combobox"], [role="slider"], [role="link"]'
+const SIDEBAR_OVERLAY_IDS = ['confirm-overlay', 'prompt-overlay', 'free-conv-overlay', 'free-archive-overlay',
+  'reading-overlay', 'book-picker', 'toolbox', 'api-config', 'agreement-overlay', 'ref-drawer', 'reply-comment-editor',
+  'reply-comment-list', 'reply-comment-popover', 'graph-overlay']
+
+function sidebarLayerVisible(el) {
+  if (!el || el.hidden || el.closest?.('[hidden]')) return false
+  const style = getComputedStyle(el)
+  if (style.display === 'none' || style.visibility === 'hidden') return false
+  return el.getClientRects().length > 0
+}
+
+/** 有没有盖在对话上面的弹窗/菜单。开着时回车归它，不能越过它去发主输入框。 */
+function sidebarPopupOpen() {
+  if (document.querySelector('dialog[open]')) return true
+  for (const el of document.querySelectorAll('[aria-modal="true"], [role="dialog"]')) {
+    if (sidebarLayerVisible(el)) return true
+  }
+  for (const id of SIDEBAR_OVERLAY_IDS) {
+    if (sidebarLayerVisible(document.getElementById(id))) return true
+  }
+  const menu = document.getElementById('cmd-menu')
+  return !!menu && !menu.hidden && sidebarLayerVisible(menu)
+}
+
+function tryGlobalEnterSend(target) {
+  if (!enterToSend) return false
+  const el = target instanceof Element ? target : null
+  if (el && el.closest(ENTER_OWNER_SELECTOR)) return false
+  const input = document.getElementById('input')
+  if (!input || !sidebarLayerVisible(input)) return false
+  if (sidebarPopupOpen()) return false
+  if (input.value.trim() === '/') return false
+  submit()
+  return true
+}
+
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || event.isComposing || event.defaultPrevented) return
+  if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return
+  if (tryGlobalEnterSend(event.target)) event.preventDefault()
+})
+
+// 焦点在阅读器页面里时，回车事件到不了侧栏这份文档：由阅读器发一条消息，
+// 让侧栏按同一套「无弹窗才发送」的规则处理。
+try {
+  const readerPageUrl = chrome.runtime.getURL('reader.html')
+  chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (msg?.action !== 'coreadSidebarSend') return
+    if (!String(sender?.url || '').startsWith(readerPageUrl)) return
+    tryGlobalEnterSend(null)
+  })
+} catch {}
 document.getElementById('input').addEventListener('input', function () {
   // 顺序要紧：先按"原始值"判断打字纠正（它靠 +1 字符定位），再做双向控制字符净化，
   // 最后把净化后的值记成基准，供下一次判断
@@ -6614,6 +7563,7 @@ function renderCompleteAssistant(content, bookId, histRef, sources, retryReplyId
   rememberReplyIdentity(el, messageId)
   msgs.appendChild(el)
   addRetryButton(el, retryReplyId)
+  if (!retryReplyId) ensureReplySpeakButton(el)
   msgsRecord('assistant:complete', el, { via: histRef ? 'hist' : 'direct' })
   dropIntroIfReal(el)   // 历史/轮询补渲染出第一条回复 → 开场卡该摘了（限当前上下文）
   applyBookFilter()
@@ -7787,6 +8737,7 @@ async function submitFreeArchive() {
 }
 
 function toggleFreeMode({ autoCreate = true, refreshReading = true } = {}) {
+  _conversationExited = false
   let loading = Promise.resolve()
   _freeMode = !_freeMode
   // iPhone 风格滑动开关：滑块状态 / 轨道颜色 / 两侧文案高亮随模式切换
@@ -8419,8 +9370,24 @@ if (moreBtn && moreMenu) {
 const apiOverlay = document.getElementById('api-config')
 const apiTabs = document.getElementById('api-tabs')
 const apiTabButtons = [...(apiTabs?.querySelectorAll('[role="tab"]') || [])]
+let voiceStatusTimer = 0
+let voiceStatus = null
+let voiceSpeechPending = false
+let speechDraftProvider = null
+let voiceTtsPending = false
+let voiceTtsAudio = null
+let voiceTtsUrl = ''
 
-function selectApiTab(tab) {
+/** 让当前页签在横向滚动条里露出来（从工具箱直接打开「翻译与识图」时尤其需要）。 */
+function ensureApiTabVisible(button) {
+  if (!apiTabs || !button || !apiTabs.clientWidth) return
+  const bar = apiTabs.getBoundingClientRect()
+  const rect = button.getBoundingClientRect()
+  if (rect.left < bar.left) apiTabs.scrollLeft -= bar.left - rect.left
+  else if (rect.right > bar.right) apiTabs.scrollLeft += rect.right - bar.right
+}
+
+async function selectApiTab(tab) {
   apiPresets?.closeMenus()
   for (const button of apiTabButtons) {
     const selected = button === tab
@@ -8428,7 +9395,21 @@ function selectApiTab(tab) {
     button.tabIndex = selected ? 0 : -1
     document.getElementById(button.getAttribute('aria-controls')).hidden = !selected
   }
+  clearTimeout(voiceStatusTimer)
+  stopTtsPreview()
+  if (tab.id === 'api-speech-tab' && !voiceStatus) {
+    const apiStatus = document.getElementById('speech-api-status')
+    const localStatus = document.getElementById('speech-local-status')
+    if (apiStatus) { apiStatus.dataset.error = 'false'; apiStatus.textContent = '正在读取模型 API 状态…' }
+    if (localStatus) { localStatus.dataset.error = 'false'; localStatus.textContent = '正在检测本地模型…' }
+  }
   if (tab.id === 'api-embedding-tab') refreshEmbeddingStatus()
+  if (tab.id === 'api-speech-tab') refreshVoiceSettings()
+  if (tab.id === 'api-vision-tab') document.getElementById('vision-err').textContent = ''
+  if (tab.id === 'api-tts-tab') document.getElementById('tts-err').textContent = ''
+  const reveal = () => ensureApiTabVisible(tab)
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(reveal)
+  else reveal()
 }
 
 async function refreshEmbeddingStatus() {
@@ -8470,20 +9451,432 @@ async function refreshEmbeddingStatus() {
   }
 }
 
-function openApiConfig() {
+// ── 语音识别设置与朗读偏好 ─────────────────────────────────────────────
+async function voiceRequest(route, body) {
+  let response
+  try {
+    response = await fetch(`${RECEIVER}/speech/${route}`, body === undefined ? {} : {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    })
+  } catch {
+    throw Error('CoRead 本机服务未连接，请先启动 CoRead。')
+  }
+  const data = await response.json().catch(() => null)
+  if (!response.ok) throw Error(data?.error || '语音设置失败，请重试。')
+  return data
+}
+
+function renderTtsSpeedChoice(speed) {
+  const choice = document.getElementById('tts-speed-choice')
+  if (!choice) return
+  const checked = choice.querySelector(`input[value="${speed}"]`)
+  if (checked) checked.checked = true
+}
+
+async function loadTtsSpeed() {
+  let speed = 1
+  try {
+    const stored = await chrome.storage.local.get(TTS_SPEED_KEY)
+    speed = normalizeTtsSpeed(stored?.[TTS_SPEED_KEY])
+  } catch {}
+  ttsSpeed = speed
+  renderTtsSpeedChoice(speed)
+  return speed
+}
+
+async function saveTtsSpeed(value) {
+  const speed = normalizeTtsSpeed(value)
+  const previous = ttsSpeed
+  ttsSpeed = speed
+  renderTtsSpeedChoice(speed)
+  stopTtsPreview()
+  stopReplySpeech()
+  const testStatus = document.getElementById('tts-test-status')
+  if (testStatus) { testStatus.dataset.error = 'false'; testStatus.textContent = '' }
+  try {
+    await chrome.storage.local.set({ [TTS_SPEED_KEY]: speed })
+  } catch {
+    ttsSpeed = previous
+    renderTtsSpeedChoice(previous)
+    showToast('语速保存失败，请重新加载 CoRead 扩展后再试。', true)
+  }
+}
+
+function normalizedVoiceStatus(status) {
+  const legacy = status?.provider === undefined
+  return {
+    ...status,
+    provider: legacy ? 'local' : status.provider === 'local' ? 'local' : 'deepseek',
+    legacy,
+    localReady: legacy ? !!status?.ready : !!status?.localReady,
+    apiConfigured: status?.apiConfigured === true,
+    ttsConfigured: status?.ttsConfigured === true,
+    ttsApiBase: status?.ttsApiBase || '',
+    runtime: status?.runtime !== false,
+    modelPresent: status?.modelPresent === true || (status?.modelPresent === undefined && status?.localReady === true),
+    ttsVoice: status?.ttsVoice === 'tide' ? 'tide' : 'stella',
+    modelSource: status?.modelSource === 'downloaded' || status?.modelSource === 'existing'
+      ? status.modelSource : 'none',
+  }
+}
+
+function voiceHost(apiBase) {
+  try { return new URL(apiBase).host } catch { return String(apiBase || '') }
+}
+
+function setVoiceBusy(busy) {
+  for (const id of ['speech-provider-choice', 'tts-voice-choice']) {
+    const group = document.getElementById(id)
+    if (!group) continue
+    for (const input of group.querySelectorAll('input')) input.disabled = busy
+  }
+  for (const id of ['speech-open-chat', 'speech-download', 'speech-remove', 'speech-local-recheck', 'tts-open-chat', 'tts-test']) {
+    const element = document.getElementById(id)
+    if (element) element.disabled = busy
+  }
+}
+
+function renderSpeechSettings(status) {
+  const choice = document.getElementById('speech-provider-choice')
+  const provider = speechDraftProvider || status.provider
+  if (choice) {
+    const checked = choice.querySelector(`input[value="${provider}"]`)
+    if (checked) checked.checked = true
+    for (const input of choice.querySelectorAll('input')) {
+      input.disabled = voiceSpeechPending
+    }
+  }
+  const apiStatus = document.getElementById('speech-api-status')
+  const apiSummary = document.getElementById('speech-api-summary')
+  const apiHost = voiceHost(status.apiBase)
+  if (apiStatus) {
+    apiStatus.dataset.error = 'false'
+    apiStatus.textContent = status.apiConfigured
+      ? '当前云端识别 · ' + (apiHost || '对话模型 API')
+      : '尚未配置对话模型 API。选择云端识别后，还需要填写对话模型的 API 地址和 Key。'
+  }
+  if (apiSummary) apiSummary.textContent = status.apiConfigured
+    ? `沿用对话模型配置，按时长计费。音频会发送到 ${apiHost || '对话模型 API'}。`
+    : '沿用对话模型的 API 地址和 Key，按时长计费。音频会发送给该服务商。'
+  const apiLink = document.getElementById('speech-open-chat')
+  if (apiLink) {
+    apiLink.hidden = status.apiConfigured
+    apiLink.disabled = voiceSpeechPending
+  }
+  const localStatus = document.getElementById('speech-local-status')
+  if (localStatus) {
+    localStatus.dataset.error = 'false'
+    if (status.downloading) {
+      localStatus.textContent = '正在下载 ' + Math.round((status.progress || 0) / 1e6)
+        + ' / ' + Math.round((status.total || 0) / 1e6) + ' MB'
+    } else if (!status.runtime) {
+      localStatus.textContent = '未检测到语音运行组件，请更新 CoRead'
+      localStatus.dataset.error = 'true'
+    } else if (status.localReady) {
+      localStatus.textContent = status.modelSource === 'existing'
+        ? '已检测到本机已有的模型，可直接使用；它不归 CoRead 下载，不会在这里卸载。'
+        : '模型已就绪。保存后开始离线识别，音频留在本机。'
+    } else if (status.error) {
+      localStatus.textContent = status.error
+      localStatus.dataset.error = 'true'
+    } else {
+      localStatus.textContent = '下载完成后可选用本机离线识别，音频不会上传。'
+    }
+  }
+  const progress = document.getElementById('speech-download-progress')
+  if (progress) {
+    progress.hidden = !status.downloading
+    progress.max = status.total || 1
+    progress.value = status.progress || 0
+  }
+  const download = document.getElementById('speech-download')
+  if (download) {
+    // 模型文件还没到位就必须让用户看到下载入口；运行组件缺失只影响识别，不挡下载。
+    download.hidden = status.downloading || status.localReady || status.modelPresent
+    download.disabled = voiceSpeechPending
+    download.textContent = status.error ? '重试下载' : '下载模型 · 241 MB'
+  }
+  const remove = document.getElementById('speech-remove')
+  if (remove) {
+    remove.hidden = status.downloading || status.modelSource !== 'downloaded'
+    remove.disabled = voiceSpeechPending
+  }
+  const recheck = document.getElementById('speech-local-recheck')
+  if (recheck) recheck.disabled = voiceSpeechPending || status.downloading
+  const save = document.getElementById('speech-save-btn')
+  if (save) save.disabled = voiceSpeechPending || (provider === 'local' && !status.localReady)
+}
+
+function renderTtsSettings(status) {
+  const choice = document.getElementById('tts-voice-choice')
+  if (choice) {
+    const checked = choice.querySelector(`input[value="${status.ttsVoice}"]`)
+    if (checked) checked.checked = true
+    for (const input of choice.querySelectorAll('input')) input.disabled = voiceTtsPending || status.legacy
+  }
+  const apiStatus = document.getElementById('tts-api-status')
+  if (apiStatus) {
+    apiStatus.dataset.error = 'false'
+    apiStatus.textContent = status.apiConfigured
+      ? '使用模型 API · 发送到 ' + (voiceHost(status.apiBase) || '当前地址')
+      : '未配置模型 API'
+  }
+  const apiLink = document.getElementById('tts-open-chat')
+  if (apiLink) {
+    apiLink.hidden = status.apiConfigured
+    apiLink.disabled = voiceTtsPending
+  }
+  const test = document.getElementById('tts-test')
+  if (test) test.disabled = voiceTtsPending || !status.ttsConfigured
+}
+
+function renderVoiceSettings(status) {
+  renderSpeechSettings(status)
+  renderTtsSettings(status)
+}
+
+function setVoiceStatusError(message) {
+  for (const id of ['speech-api-status', 'speech-local-status', 'tts-api-status']) {
+    const element = document.getElementById(id)
+    if (!element) continue
+    element.dataset.error = 'true'
+    element.textContent = message
+  }
+}
+
+function scheduleVoiceStatusRefresh(status) {
+  clearTimeout(voiceStatusTimer)
+  const modalOpen = apiOverlay?.classList.contains('on')
+  const speechVisible = modalOpen && !document.getElementById('api-speech-page')?.hidden
+  if (status.downloading && speechVisible) {
+    voiceStatusTimer = setTimeout(() => { void refreshVoiceSettings() }, 600)
+  }
+}
+
+async function refreshVoiceSettings() {
+  try {
+    const status = normalizedVoiceStatus(await voiceRequest('status'))
+    voiceStatus = status
+    if (speechDraftProvider === null) speechDraftProvider = status.provider
+    renderVoiceSettings(status)
+    scheduleVoiceStatusRefresh(status)
+  } catch (error) {
+    clearTimeout(voiceStatusTimer)
+    setVoiceStatusError(String(error?.message || '无法读取语音设置'))
+  }
+}
+
+async function changeSpeechProvider(provider) {
+  if (voiceSpeechPending) return
+  voiceSpeechPending = true
+  setVoiceBusy(true)
+  try {
+    const status = normalizedVoiceStatus(await voiceRequest('provider', { provider }))
+    voiceStatus = status
+    renderVoiceSettings(status)
+    scheduleVoiceStatusRefresh(status)
+  } catch (error) {
+    showToast(String(error?.message || '切换语音识别方式失败'), true)
+  } finally {
+    voiceSpeechPending = false
+    if (voiceStatus) renderVoiceSettings(voiceStatus)
+    else setVoiceBusy(false)
+  }
+}
+
+async function downloadSpeechModel() {
+  if (voiceSpeechPending) return
+  voiceSpeechPending = true
+  setVoiceBusy(true)
+  try {
+    const status = normalizedVoiceStatus(await voiceRequest('download', {}))
+    voiceStatus = status
+    renderVoiceSettings(status)
+    scheduleVoiceStatusRefresh(status)
+  } catch (error) {
+    showToast(String(error?.message || '模型下载失败，请重试。'), true)
+  } finally {
+    voiceSpeechPending = false
+    if (voiceStatus) renderVoiceSettings(voiceStatus)
+    else setVoiceBusy(false)
+  }
+}
+
+async function removeSpeechModel() {
+  if (voiceSpeechPending) return
+  voiceSpeechPending = true
+  setVoiceBusy(true)
+  try {
+    const status = normalizedVoiceStatus(await voiceRequest('remove', {}))
+    voiceStatus = status
+    if (speechDraftProvider === 'local' && status.provider !== 'local') speechDraftProvider = null
+    renderVoiceSettings(status)
+    scheduleVoiceStatusRefresh(status)
+    showToast(status.switchedToCloud
+      ? '已卸载 CoRead 下载的语音模型，识别方式已切回云端'
+      : '已卸载 CoRead 下载的语音模型')
+  } catch (error) {
+    showToast(String(error?.message || '卸载模型失败，请重试。'), true)
+  } finally {
+    voiceSpeechPending = false
+    if (voiceStatus) renderVoiceSettings(voiceStatus)
+    else setVoiceBusy(false)
+  }
+}
+
+async function recheckLocalSpeech() {
+  if (voiceSpeechPending) return
+  voiceSpeechPending = true
+  setVoiceBusy(true)
+  const localStatus = document.getElementById('speech-local-status')
+  if (localStatus) {
+    localStatus.dataset.error = 'false'
+    localStatus.textContent = '正在检测本地模型…'
+  }
+  let failure = ''
+  try {
+    const status = normalizedVoiceStatus(await voiceRequest('status'))
+    voiceStatus = status
+    renderVoiceSettings(status)
+    scheduleVoiceStatusRefresh(status)
+  } catch (error) {
+    failure = String(error?.message || '检测本地模型失败，请重试。')
+  } finally {
+    voiceSpeechPending = false
+    if (voiceStatus) renderVoiceSettings(voiceStatus)
+    else setVoiceBusy(false)
+    if (failure) {
+      if (localStatus) {
+        localStatus.dataset.error = 'true'
+        localStatus.textContent = failure
+      }
+      showToast(failure, true)
+    }
+  }
+}
+
+async function saveTtsVoice(voice) {
+  if (voiceTtsPending) return
+  voiceTtsPending = true
+  setVoiceBusy(true)
+  stopTtsPreview()
+  stopReplySpeech()
+  const testStatus = document.getElementById('tts-test-status')
+  if (testStatus) { testStatus.dataset.error = 'false'; testStatus.textContent = '' }
+  try {
+    const status = normalizedVoiceStatus(await voiceRequest('tts-voice', { voice }))
+    voiceStatus = status
+    renderVoiceSettings(status)
+  } catch (error) {
+    showToast(String(error?.message || '保存音色失败'), true)
+  } finally {
+    voiceTtsPending = false
+    if (voiceStatus) renderVoiceSettings(voiceStatus)
+    else setVoiceBusy(false)
+  }
+}
+
+function stopTtsPreview() {
+  if (voiceTtsAudio) {
+    voiceTtsAudio.onended = null
+    voiceTtsAudio.onerror = null
+    voiceTtsAudio.pause()
+    voiceTtsAudio.src = ''
+    voiceTtsAudio = null
+  }
+  if (voiceTtsUrl) {
+    URL.revokeObjectURL(voiceTtsUrl)
+    voiceTtsUrl = ''
+  }
+}
+
+async function playTtsBlob(blob, speed = 1) {
+  stopTtsPreview()
+  voiceTtsUrl = URL.createObjectURL(blob)
+  const audio = new Audio(voiceTtsUrl)
+  voiceTtsAudio = audio
+  audio.preservesPitch = true
+  audio.playbackRate = normalizeTtsSpeed(speed)
+  audio.onended = () => {
+    const status = document.getElementById('tts-test-status')
+    if (status) { status.dataset.error = 'false'; status.textContent = '已播放' }
+    stopTtsPreview()
+  }
+  audio.onerror = () => {
+    const status = document.getElementById('tts-test-status')
+    if (status) { status.dataset.error = 'true'; status.textContent = '音频无法播放。' }
+    stopTtsPreview()
+  }
+  try {
+    await audio.play()
+  } catch {
+    stopTtsPreview()
+    throw Error('音频无法播放。')
+  }
+}
+
+async function testTts() {
+  if (voiceTtsPending) return
+  if (voiceStatus && !voiceStatus.ttsConfigured) {
+    showToast('请先在「语音合成」里配置模型，或沿用对话模型。', true)
+    return
+  }
+  const voice = document.querySelector('#tts-voice-choice input:checked')?.value === 'tide' ? 'tide' : 'stella'
+  const speed = normalizeTtsSpeed(document.querySelector('#tts-speed-choice input:checked')?.value)
+  const testStatus = document.getElementById('tts-test-status')
+  voiceTtsPending = true
+  setVoiceBusy(true)
+  stopTtsPreview()
+  stopReplySpeech()
+  if (testStatus) { testStatus.dataset.error = 'false'; testStatus.textContent = '正在合成…' }
+  try {
+    const response = await fetch(`${RECEIVER}/speech/tts`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '你好，我是 CoRead。', voice }),
+    })
+    if (!response.ok) {
+      const data = await response.json().catch(() => null)
+      throw Error(data?.error || '语音合成失败，请重试。')
+    }
+    const blob = await response.blob()
+    if (!blob.size) throw Error('语音合成没有返回音频。')
+    await playTtsBlob(blob, speed)
+    if (testStatus) testStatus.textContent = '正在播放…'
+  } catch (error) {
+    if (testStatus) {
+      testStatus.dataset.error = 'true'
+      testStatus.textContent = String(error?.message || '语音合成失败')
+    }
+  } finally {
+    voiceTtsPending = false
+    if (voiceStatus) renderVoiceSettings(voiceStatus)
+    else setVoiceBusy(false)
+  }
+}
+
+function openApiConfig(tabId = 'api-chat-tab') {
   if (moreMenu) moreMenu.classList.remove('on')
   if (!apiOverlay) return
-  const chatTab = apiTabButtons[0]
-  if (chatTab) selectApiTab(chatTab)
+  speechDraftProvider = null
+  const target = apiTabButtons.find(button => button.id === tabId) || apiTabButtons[0]
+  if (target) selectApiTab(target)
   apiOverlay.classList.add('on')
   const errEl = document.getElementById('api-err')
   if (errEl) errEl.textContent = ''
+  const visionErr = document.getElementById('vision-err')
+  if (visionErr) visionErr.textContent = ''
 }
 
 function closeApiConfig() {
   apiPresets?.closeMenus()   // 下拉还开着就把弹窗关了时，别让它留到下一次打开
+  clearTimeout(voiceStatusTimer)
+  stopTtsPreview()
+  speechDraftProvider = null
   apiOverlay?.classList.remove('on')
 }
+
+// 语音输入 / 视频转写在识别方式未就绪时，直接把设置开到「语音识别」页签。
+window.CoreadOpenSpeechRecognition = () => openApiConfig('api-speech-tab')
 
 // 拉当前生效配置；接收端未响应返回 null（与"确认未配置"区分开）
 async function fetchApiConfig() {
@@ -8502,6 +9895,40 @@ function fillApiForm(cfg) {
   if (base) base.value = cfg.apiBase || ''
   if (key) key.value = cfg.apiKey || ''
   if (model) model.value = cfg.model || ''
+}
+
+/** 翻译与识图页签只显示「自己填的覆盖项」；空着 = 沿用对话模型。 */
+function fillVisionForm(cfg) {
+  const custom = cfg?.vision?.custom || {}
+  const set = (id, value) => {
+    const el = document.getElementById(id)
+    if (el && document.activeElement !== el) el.value = value || ''
+  }
+  set('vision-base', custom.apiBase)
+  set('vision-key', custom.apiKey)
+  set('vision-model', custom.model)
+  const base = document.getElementById('vision-base')
+  const key = document.getElementById('vision-key')
+  const model = document.getElementById('vision-model')
+  if (base) base.placeholder = cfg?.apiBase ? '沿用对话模型：' + cfg.apiBase : '沿用对话模型的地址'
+  if (key) key.placeholder = cfg?.apiKey ? '沿用对话模型的 Key（对话页已填写）' : '沿用对话模型的 Key'
+  if (model) model.placeholder = cfg?.model ? '沿用对话模型：' + cfg.model : '沿用对话模型（需支持图片输入）'
+}
+function fillTtsForm(cfg) {
+  const custom = cfg?.tts?.custom || {}
+  const set = (id, value) => {
+    const el = document.getElementById(id)
+    if (el && document.activeElement !== el) el.value = value || ''
+  }
+  set('tts-base', custom.apiBase)
+  set('tts-key', custom.apiKey)
+  set('tts-model', custom.model)
+  const base = document.getElementById('tts-base')
+  const key = document.getElementById('tts-key')
+  const model = document.getElementById('tts-model')
+  if (base) base.placeholder = cfg?.apiBase ? '沿用对话模型：' + cfg.apiBase : '沿用对话模型的地址'
+  if (key) key.placeholder = cfg?.apiKey ? '沿用对话模型的 Key（对话页已填写）' : '沿用对话模型的 Key'
+  if (model) model.placeholder = cfg?.model ? '沿用对话模型：' + cfg.model : '沿用对话模型'
 }
 
 // ── 预设地址 / 模型（2026-10-21）──────────────────────────────────────────────
@@ -8528,7 +9955,7 @@ async function refreshApiStatus() {
 }
 
 // 打开配置弹窗：firstRun = 未配置时的引导态（多一行说明）
-function showApiConfigModal(cfg, firstRun) {
+function showApiConfigModal(cfg, firstRun, tabId) {
   /**
    * ⚠️ source === 'none' 表示**什么都没配过**。这时后端返回的 model 不是用户填的，
    * 而是 lib/api-config.js 的兜底默认值（以前是 gpt-4o，2026-10-21 用户报"还有那个
@@ -8538,12 +9965,14 @@ function showApiConfigModal(cfg, firstRun) {
    * 所以这种状态下先清空，再让预设预填。
    */
   if (cfg) fillApiForm(cfg.source === 'none' ? { apiBase: '', apiKey: '', model: '' } : cfg)
+  fillVisionForm(cfg)
+  fillTtsForm(cfg)
   applyApiPresetDefaults()   // 空着的字段补预设（已有值一律不动）
   const first = document.getElementById('api-first')
   if (first) first.hidden = !firstRun
   const src = document.getElementById('api-src')
   if (src) src.hidden = !(cfg && cfg.source === 'env')
-  openApiConfig()
+  openApiConfig(tabId || 'api-chat-tab')
 }
 
 // 打开插件时检查一次：确认"未配置"才自动弹窗，并把已填的部分配置预填进输入框
@@ -8579,7 +10008,38 @@ async function saveApiConfig() {
     if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || '保存失败')
     renderApiStatus({ configured: true, model: d.model || payload.model })
     closeApiConfig()
-    showToast('模型 API 已保存，下次提问即生效')
+    showToast('模型 API 已保存，立即生效')
+  } catch (e) {
+    const msg = (e && e.message) ? e.message : '保存失败'
+    fail(/fetch|network/i.test(msg) ? 'CoRead 本机服务未连接，保存失败。请先启动 CoRead。' : msg)
+  } finally {
+    if (btn) btn.disabled = false
+  }
+}
+
+async function saveVisionConfig() {
+  const btn = document.getElementById('vision-save-btn')
+  const errEl = document.getElementById('vision-err')
+  const payload = {
+    visionBase: (document.getElementById('vision-base')?.value || '').trim(),
+    visionKey: (document.getElementById('vision-key')?.value || '').trim(),
+    visionModel: (document.getElementById('vision-model')?.value || '').trim(),
+  }
+  const fail = (msg) => { if (errEl) errEl.textContent = msg }
+  fail('')
+  // 三项都允许留空（= 沿用对话模型）；URL 合法性由后端统一校验。
+  if (btn) btn.disabled = true
+  try {
+    const r = await fetch(`${RECEIVER}/api-config/vision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const d = await r.json().catch(() => null)
+    if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || '保存失败')
+    closeApiConfig()
+    refreshTranslateStatus()
+    showToast('翻译与识图配置已保存，立即生效')
   } catch (e) {
     const msg = (e && e.message) ? e.message : '保存失败'
     fail(/fetch|network/i.test(msg) ? 'CoRead 本机服务未连接，保存失败。请先启动 CoRead。' : msg)
@@ -8598,9 +10058,72 @@ document.getElementById('mm-api-config')?.addEventListener('click', async () => 
   }
 })
 document.getElementById('api-save-btn')?.addEventListener('click', saveApiConfig)
+document.getElementById('vision-save-btn')?.addEventListener('click', saveVisionConfig)
+async function saveSpeechProvider() {
+  const provider = speechDraftProvider || voiceStatus?.provider
+  if (!provider || voiceSpeechPending) return
+  if (provider === 'local' && !voiceStatus?.localReady) return
+  voiceSpeechPending = true
+  renderSpeechSettings(voiceStatus)
+  try {
+    const status = normalizedVoiceStatus(await voiceRequest('provider', { provider }))
+    voiceStatus = status
+    closeApiConfig()
+    showToast(provider === 'local' ? '已切换为本机语音识别' : '已切换为云端语音识别')
+  } catch (error) {
+    showToast(String(error?.message || '保存语音识别方式失败'), true)
+  } finally {
+    voiceSpeechPending = false
+    if (voiceStatus && apiOverlay?.classList.contains('on')) renderVoiceSettings(voiceStatus)
+  }
+}
+async function saveTtsConfig() {
+  const err = document.getElementById('tts-err')
+  if (err) err.textContent = ''
+  const payload = { ttsBase: document.getElementById('tts-base')?.value.trim() || '', ttsKey: document.getElementById('tts-key')?.value.trim() || '', ttsModel: document.getElementById('tts-model')?.value.trim() || '' }
+  try {
+    const r = await fetch(`${RECEIVER}/api-config/tts`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+    const d = await r.json().catch(() => null)
+    if (!r.ok || !d?.ok) throw Error(d?.error || '保存失败')
+    closeApiConfig(); showToast('语音合成模型已保存，立即生效')
+  } catch (e) { if (err) err.textContent = e.message || '保存失败' }
+}
+document.getElementById('tts-save-btn')?.addEventListener('click', saveTtsConfig)
+document.getElementById('tts-cancel-btn')?.addEventListener('click', closeApiConfig)
 document.getElementById('api-cancel-btn')?.addEventListener('click', closeApiConfig)
+document.getElementById('vision-cancel-btn')?.addEventListener('click', closeApiConfig)
 document.getElementById('api-close-btn')?.addEventListener('click', closeApiConfig)
 document.getElementById('api-embedding-refresh')?.addEventListener('click', refreshEmbeddingStatus)
+document.getElementById('speech-provider-choice')?.addEventListener('change', (event) => {
+  const input = event.target.closest('input[name="speech-provider"]')
+  if (!input || voiceSpeechPending) return
+  speechDraftProvider = input.value
+  if (voiceStatus) renderSpeechSettings(voiceStatus)
+})
+document.getElementById('speech-save-btn')?.addEventListener('click', saveSpeechProvider)
+document.getElementById('speech-cancel-btn')?.addEventListener('click', closeApiConfig)
+document.getElementById('speech-open-chat')?.addEventListener('click', () => {
+  const chatTab = apiTabButtons[0]
+  if (chatTab) selectApiTab(chatTab)
+  document.getElementById('api-base')?.focus()
+})
+document.getElementById('tts-open-chat')?.addEventListener('click', () => {
+  const chatTab = apiTabButtons[0]
+  if (chatTab) selectApiTab(chatTab)
+  document.getElementById('api-base')?.focus()
+})
+document.getElementById('speech-download')?.addEventListener('click', () => { void downloadSpeechModel() })
+document.getElementById('speech-remove')?.addEventListener('click', () => { void removeSpeechModel() })
+document.getElementById('speech-local-recheck')?.addEventListener('click', () => { void recheckLocalSpeech() })
+document.getElementById('tts-voice-choice')?.addEventListener('change', (event) => {
+  const input = event.target.closest('input[name="tts-voice"]')
+  if (input) void saveTtsVoice(input.value)
+})
+document.getElementById('tts-speed-choice')?.addEventListener('change', (event) => {
+  const input = event.target.closest('input[name="tts-speed"]')
+  if (input) void saveTtsSpeed(input.value)
+})
+document.getElementById('tts-test')?.addEventListener('click', () => { void testTts() })
 apiTabs?.addEventListener('click', (event) => {
   const tab = event.target.closest('[role="tab"]')
   if (tab) selectApiTab(tab)
@@ -8615,6 +10138,13 @@ apiTabs?.addEventListener('keydown', (event) => {
   selectApiTab(apiTabButtons[next])
   apiTabButtons[next].focus()
 })
+// 页签放不下时，鼠标滚轮上下滚 → 横向滚动（不转的话滚轮只会滚弹窗正文）。
+apiTabs?.addEventListener('wheel', (event) => {
+  if (!event.deltaY || apiTabs.scrollWidth <= apiTabs.clientWidth) return
+  if (Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return
+  event.preventDefault()
+  apiTabs.scrollLeft += event.deltaY
+}, { passive: false })
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !event.defaultPrevented && apiOverlay?.classList.contains('on')) closeApiConfig()
 })
@@ -8623,6 +10153,11 @@ bindMaskClose(apiOverlay, closeApiConfig)
 for (const id of ['api-base', 'api-key', 'api-model']) {
   document.getElementById(id)?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); saveApiConfig() }
+  })
+}
+for (const id of ['vision-base', 'vision-key', 'vision-model']) {
+  document.getElementById(id)?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); saveVisionConfig() }
   })
 }
 // 地址 ↔ 模型互相对齐由 api-presets.js 的 install() 接线（见上面那几行），这里不再重复绑。
@@ -8648,10 +10183,10 @@ document.getElementById('nb-search')?.addEventListener('input', renderNoBookList
 /**
  * PDF 阅读器入口（2026-11 从工具箱提上来）。
  *
- * 两个入口共用它：
- *   · 「⋯」菜单的 📕 PDF 阅读器（`#mm-reader`）
- *   · 无书界面状态卡上的按钮（`#nb-reader-btn`）——给"手上只有一份 PDF、
+ * 入口：
+ *   · 无书界面底部那条的按钮（`#nb-reader-btn`）——给"手上只有一份 PDF、
  *     微信读书里没有这本书"的人一条明确的出路
+ *   · 托盘图标双击（tray.ps1）；「⋯」菜单里的 PDF 阅读器入口 2026-12 已移除。
  *
  * 两个都传 `pick: true`（= 落地后自动拉起选文件框），因为从这两处点进来的人
  * 手里**已经有文件了**，让他再自己找一次「打开 PDF」是白要一步。
@@ -8667,24 +10202,21 @@ function openReaderFrom(where) {
   postSidebarDebug({ stage: 'open-reader', where })
 }
 
-document.getElementById('mm-reader')?.addEventListener('click', () => openReaderFrom('menu'))
 document.getElementById('nb-reader-btn')?.addEventListener('click', () => openReaderFrom('no-book'))
 
-document.getElementById('mm-pick-book')?.addEventListener('click', () => {
-  if (moreMenu) moreMenu.classList.remove('on')
-  openBookPicker()
+document.getElementById('exit-conversation')?.addEventListener('click', () => {
+  _conversationExited = true
+  _manualBook = null
+  saveState()
+  onEffectiveContextChange()
+  renderCurrentBook()
+  renderNoBookView()
+  renderManualBanner()
 })
+
 document.getElementById('mm-exit-manual')?.addEventListener('click', () => {
   if (moreMenu) moreMenu.classList.remove('on')
   exitManualBook()
-})
-// 自检（2026-11）：开一个新标签页跑自检。它要读写 chrome.* 与各模块，
-// 只能在扩展自己的页面里跑，所以是"开页面"而不是"就地跑"。
-document.getElementById('mm-selfcheck')?.addEventListener('click', () => {
-  if (moreMenu) moreMenu.classList.remove('on')
-  chrome.tabs.create({ url: chrome.runtime.getURL('selfcheck.html') }).catch((e) => {
-    showToast('打不开自检页：' + String((e && e.message) || e))
-  })
 })
 // 会意图引导（2026-10-20；2026-10-21 改成完整三步）：正式出现只有一次，错过了就没有入口了。
 // 这里点一下就走**完整流程**（照 ◎ → 打开图落到那个点 → 讲命中），见 startCoachDemo。
@@ -8731,6 +10263,9 @@ async function reportBuildStamp() {
 // applyPendingRefSearch 放在 loadHistory 之后：引用列表就绪后再打开抽屉搜索，
 // 否则搜索框填了词但列表还是空的（AI-011）。
 checkApiConfigOnOpen()  // 打开插件即检查模型 API：确认未配置就自动弹出配置弹窗（用户定调）
+void migrateLegacyTranslateOverrides()  // 旧版工具箱的自定义模型配置 → 模型 API 配置「翻译与识图」
+void loadTtsSpeed()     // 先读出本机保存的朗读语速；没有就用正常语速
+void loadEnterToSend()  // 回车发送偏好：默认开，和用户原来的手感一致
 startPingLoop()         // 存活轮询：驱动连接指示灯 + 决定能不能发送（见 setDot 上方说明）
 reportBuildStamp()      // 上报构建指纹：一眼看出当前跑的是哪一版（见函数注释）
 initGraphCoachBaseline() // 记下"图里现在有几个点"：第一个知识点诞生时要用它判"从 0 到 1"
@@ -8754,6 +10289,9 @@ loadState()
     // 还没答复的时候，那时 _histLoaded 还是假、书也还没认出来，卡被有意压着不发。
     // loadHistory 里已经调过一次，这里是兜底（幂等）。
     syncIntro()
+    // 若快捷键按下时侧栏还没打开：等当前书 / 对话与输入框都就绪后再开始录音，
+    // 免得录音期间上下文才加载完、转写结果被当成「对话已切换」丢掉。
+    void consumePendingVoiceCommand()
   })
   /**
    * ⚠️ **这条链断在哪一步，都不许把 SSE 一起带走**（2026-10-20 用户实测：接收端明明
@@ -8775,7 +10313,7 @@ loadJumpBack()  // AI-006：面板重开后恢复「↩ 返回」能力（有未
 
 // 活动 tab 变化时刷新当前书（AI-001）：用户在多本书 / 多个微信读书 tab 间切换
 try {
-  chrome.tabs.onActivated.addListener(function () { refreshCurrentBook(); refreshWebBindEntry(); refreshVideoEntry() })
+  chrome.tabs.onActivated.addListener(function () { _conversationExited = false; refreshCurrentBook(); refreshWebBindEntry(); refreshVideoEntry(); void refreshShortcutLabels() })
   /**
    * 阅读器标签页**被关掉**时，撤掉"阅读器报着书"那道防线（2026-11）。
    *
@@ -8795,7 +10333,11 @@ try {
   })
   // 同一 tab 内导航（文库章节间跳转 / B 站换视频）也刷新两个上下文入口
   chrome.tabs.onUpdated.addListener(function (tabId, info) {
-    if (info.url || info.status === 'complete') { refreshWebBindEntry(); refreshVideoEntry() }
+    if (info.url || info.status === 'complete') {
+      if (info.url && isGuidedEntryUrl(info.url)) refreshCurrentBook()
+      refreshWebBindEntry()
+      refreshVideoEntry()
+    }
     /**
      * 活动标签页**加载完成**时重算一次当前书（2026-11 二次改版）。
      *
@@ -8854,21 +10396,21 @@ try {
   })
 } catch {}
 
-// ── 工具箱（入口：头部「⋯」菜单；当前只有「翻译」一页）────────────────────────
-// 模型配置默认全部用 CoRead 的（agent/api-config.json，经 receiver 读取）。工具箱里另有
-// 三个可选的按字段覆盖：填了就用填的，留空的仍用 CoRead 的。
+// ── 工具箱：翻译与自动代读设置 ─────────────────────────────────────────────
+// 2026-12 整理：模型配置只有一个入口 = 「模型 API 配置 → 翻译与识图」（存在
+// agent/api-config.json）。工具箱里只留偏好（翻译开关、动作、快捷键、译文记录）。
 // 存储键与 translate-protocol.js 的 STORE_KEYS 保持一致。
 //
-// ⚠️ 2026-11：工具箱的「阅读器」页**已删除**，PDF 阅读器改挂「⋯」菜单顶层（#mm-reader，
-// 见下面 openReader / openReaderFrom）。所以这里只认 'translate' 一个 tab。
-// 原文案「工具箱就是 PDF 阅读器与翻译的入口」已随之下线——它现在只讲对了一半。
+// ⚠️ 2026-11：工具箱的「阅读器」页**已删除**；2026-12 「⋯」菜单里的 PDF 阅读器入口也移除了
+// （见下面 openReader / openReaderFrom，入口仍有无书界面底部按钮与托盘双击）。
+// 2026-12：工具箱页签 = 翻译 / 自动代读 / 语音输入 / 快捷键；
+// 模型配置收进「⋯ → 模型 API 配置」（对话、翻译与识图、向量、语音识别）。
 const TR_KEYS = {
   enabled: 'stEnabled',
-  apiBase: 'stApiBaseOverride',
-  apiKey: 'stApiKeyOverride',
-  model: 'stModelOverride',
-  legacyModel: 'stVisionModel',   // 旧键：早期只能覆盖模型，读到就迁移过来
 }
+// 旧版保存在扩展本地的自定义模型覆盖项。现在配置搬到模型 API 配置了，
+// 首次打开翻译设置时把它们迁过去（见 migrateLegacyTranslateOverrides），然后删掉旧键。
+const TR_LEGACY_OVERRIDE_KEYS = ['stApiBaseOverride', 'stApiKeyOverride', 'stModelOverride', 'stVisionModel']
 const toolbox = document.getElementById('toolbox')
 let trStatus = null   // 最近一次 getTranslateStatus 的结果，按钮处理函数要用里面的 origin
 
@@ -8893,23 +10435,8 @@ async function refreshTranslateStatus() {
   const resp = await sendTranslate({ action: 'getTranslateStatus' })
   const st = resp && resp.ok ? resp.status : null
   trStatus = st
-  const baseEl = document.getElementById('tr-base-model')
-  const endpointEl = document.getElementById('tr-endpoint')
   const warn = document.getElementById('tr-grant-warn')
   const originEl = document.getElementById('tr-origin')
-  if (baseEl) {
-    if (!st) baseEl.textContent = '读取失败'
-    else if (!st.configured) baseEl.textContent = '未配置'
-    else baseEl.textContent = (st.model || '（未填模型）') + (st.usingOverride ? '（自定义）' : '')
-  }
-  // 实际会去打的那个地址（含覆盖项生效后的结果）。报 NETWORK 时先看这一行：
-  // 它若是空的或不合法的（没有 https://），就不是授权问题，是地址问题。
-  if (endpointEl) {
-    if (!st) endpointEl.textContent = '读取失败'
-    else if (!st.apiBase) endpointEl.textContent = '未配置'
-    else endpointEl.textContent = st.apiBase
-    endpointEl.title = endpointEl.textContent
-  }
   renderEnableSwitch(!st || st.enabled !== false)
   if (warn) warn.hidden = !(st && st.configured && st.origin && !st.granted)
   if (originEl) originEl.textContent = (st && st.origin) || ''
@@ -8985,36 +10512,42 @@ async function setTranslateEnabled(on) {
   showToast(on ? '翻译已启用' : '翻译已禁用，快捷键不再响应')
 }
 
-// ── 自定义模型配置（三项可选覆盖）─────────────────────────────────────────────
-const TR_OVERRIDE_FIELDS = [
-  ['tr-api-base', TR_KEYS.apiBase],
-  ['tr-api-key', TR_KEYS.apiKey],
-  ['tr-model', TR_KEYS.model],
-]
-
 async function loadTranslateSettings() {
   let store = {}
-  try { store = await chrome.storage.local.get([TR_KEYS.enabled, TR_KEYS.apiBase, TR_KEYS.apiKey, TR_KEYS.model, TR_KEYS.legacyModel]) } catch (e) {}
+  try { store = await chrome.storage.local.get([TR_KEYS.enabled]) } catch (e) {}
   renderEnableSwitch(store[TR_KEYS.enabled] !== false)
-  // 旧键只在没有新键时兜底，让早期填过的「视觉模型」不丢
-  const modelValue = store[TR_KEYS.model] || store[TR_KEYS.legacyModel] || ''
-  const values = { 'tr-api-base': store[TR_KEYS.apiBase] || '', 'tr-api-key': store[TR_KEYS.apiKey] || '', 'tr-model': modelValue }
-  for (const [id] of TR_OVERRIDE_FIELDS) {
-    const el = document.getElementById(id)
-    // 正在输入的框不要被覆盖
-    if (el && document.activeElement !== el) el.value = values[id] || ''
-  }
 }
 
-async function saveTranslateOverride(id, key) {
-  const el = document.getElementById(id)
-  if (!el) return
+/**
+ * 把旧版工具箱里填的「自定义模型配置」搬到模型 API 配置的「翻译与识图」页签。
+ * receiver 没起来、或新页签已经填过东西时不动旧键（下次还能再来）；迁移成功才删旧键，
+ * 保证同一个覆盖项不会被悄悄丢掉。
+ */
+async function migrateLegacyTranslateOverrides() {
+  let store = {}
+  try { store = await chrome.storage.local.get(TR_LEGACY_OVERRIDE_KEYS) } catch { return }
+  const visionBase = String(store.stApiBaseOverride || '').trim()
+  const visionKey = String(store.stApiKeyOverride || '').trim()
+  const visionModel = String(store.stModelOverride || store.stVisionModel || '').trim()
+  if (!visionBase && !visionKey && !visionModel) return
+  const cfg = await fetchApiConfig()
+  if (!cfg) return
+  const custom = cfg.vision?.custom || {}
+  if (custom.apiBase || custom.apiKey || custom.model) {
+    // 新页签已经有配置：旧键只清掉，不能反过来覆盖用户现在的选择
+    try { await chrome.storage.local.remove(TR_LEGACY_OVERRIDE_KEYS) } catch {}
+    return
+  }
   try {
-    await chrome.storage.local.set({ [key]: el.value.trim() })
-    if (key === TR_KEYS.model) await chrome.storage.local.remove(TR_KEYS.legacyModel)
-  } catch (e) {}
-  showToast('模型配置已保存')
-  refreshTranslateStatus()
+    const r = await fetch(`${RECEIVER}/api-config/vision`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visionBase, visionKey, visionModel }),
+    })
+    if (!r.ok) return
+    await chrome.storage.local.remove(TR_LEGACY_OVERRIDE_KEYS)
+    showToast('旧的自定义模型配置已搬到「模型 API 配置 → 翻译与识图」')
+    refreshTranslateStatus()
+  } catch {}
 }
 
 /** 快捷键按 chrome.commands 的实际绑定显示：改过键、或与别的扩展冲突时这里会露出真相。 */
@@ -9025,35 +10558,354 @@ async function refreshShortcutLabels() {
     const c = cmds.find((x) => x.name === name)
     return c && c.shortcut ? c.shortcut : '未设置'
   }
-  const region = document.getElementById('tr-key-region')
-  const selection = document.getElementById('tr-key-selection')
-  if (region) region.textContent = pick('translate-region')
-  if (selection) selection.textContent = pick('translate-selection')
+  const labels = {
+    'tr-key-region': 'translate-region',
+    'tr-key-selection': 'translate-selection',
+    'voice-key': 'voice-input',
+    'sc-open': '_execute_action',
+    'sc-region': 'translate-region',
+    'sc-selection': 'translate-selection',
+    'sc-voice': 'voice-input',
+  }
+  for (const [id, command] of Object.entries(labels)) {
+    const el = document.getElementById(id)
+    if (el) el.textContent = pick(command)
+  }
+  // 语音命令最容易出现「浏览器还留着旧绑定 / 根本没注册上」的情况，直接把排查结果写出来。
+  const voiceWarn = document.getElementById('sc-voice-warn')
+  if (voiceWarn) {
+    const voice = cmds.find((x) => x.name === 'voice-input')
+    if (!voice) {
+      voiceWarn.hidden = false
+      voiceWarn.textContent = '未加载语音快捷键，请重新加载 CoRead 扩展。'
+    } else if (String(voice.shortcut || '').toLowerCase() === 'alt+v') {
+      voiceWarn.hidden = false
+      voiceWarn.textContent = 'Alt+V 被 Chrome 占用，请在下方改用其他组合。'
+    } else if (!voice.shortcut) {
+      voiceWarn.hidden = false
+      voiceWarn.textContent = '尚未设置语音快捷键，请点下方按钮设置。'
+    } else {
+      voiceWarn.hidden = true
+      voiceWarn.textContent = ''
+    }
+  }
 }
+
+// 快捷键是在 Chrome 的 chrome://extensions/shortcuts 页里改的，Chrome 没有“绑定已变化”事件。
+// 所以侧栏每次重新拿到焦点、重新可见、切换回浏览器标签页时都重新问一遍，
+// 保证这里显示的是此刻真正的绑定，而不是打开侧栏那一刻的旧值。
+window.addEventListener('focus', () => { void refreshShortcutLabels() })
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') void refreshShortcutLabels()
+})
 
 // 打开工具箱并切到指定 tab。tab 切换是通用的：按钮的 data-tab 与页面的 data-page 同名即可，
 // 以后加工具只要在 sidebar.html 里加一个按钮 + 一个 .tb-page，这里不用改。
-function openToolbox(tab) {
+let toolboxOpener = null
+function openToolbox(tab, opener = null) {
   if (moreMenu) moreMenu.classList.remove('on')
   if (!toolbox) return
+  toolboxOpener = opener
   if (tab) selectToolboxTab(tab)
+  void refreshShortcutLabels()
   toolbox.classList.add('on')
-  trSetErr('')
-  loadTranslateSettings()
-  refreshShortcutLabels()
-  refreshTranslateStatus()
+  toolbox.querySelector('.tb-tab.on')?.focus()
 }
 
 function closeToolbox() {
-  if (toolbox) toolbox.classList.remove('on')
+  if (!toolbox?.classList.contains('on')) return
+  toolbox.classList.remove('on')
+  toolboxOpener?.focus()
+  toolboxOpener = null
 }
 
 function selectToolboxTab(name) {
   const tabs = document.querySelectorAll('#tb-tabs .tb-tab')
   const pages = document.querySelectorAll('#toolbox .tb-page')
-  for (const t of tabs) t.classList.toggle('on', t.dataset.tab === name)
+  for (const t of tabs) {
+    const selected = t.dataset.tab === name
+    t.classList.toggle('on', selected)
+    t.setAttribute('aria-pressed', String(selected))
+  }
   for (const p of pages) p.hidden = p.dataset.page !== name
+  if (name === 'translate') {
+    trSetErr('')
+    loadTranslateSettings()
+    refreshShortcutLabels()
+    refreshTranslateStatus()
+    void migrateLegacyTranslateOverrides()
+  }
+  if (name === 'voice') {
+    void loadVoiceLazyMode()
+    void loadVoiceQuoteTrigger()
+    void loadTtsSpeed()
+    void refreshVoiceSettings()
+    const testStatus = document.getElementById('tts-test-status')
+    if (testStatus) { testStatus.dataset.error = 'false'; testStatus.textContent = '' }
+    refreshShortcutLabels()
+  }
+  if (name === 'shortcuts') { void loadEnterToSend(); refreshShortcutLabels() }
 }
+
+// ── 语音输入快捷键与懒人模式（2026-12）──────────────────────────────────────
+// 懒人模式 = 语音输入后自动发送，AI 回复完成后自动朗读。开关存在扩展本地；
+// 识别方式在模型 API 配置，朗读音色和速度在工具箱的语音输入页。
+const VOICE_LAZY_KEY = 'voiceLazyMode'
+// 后台收到语音快捷键时，侧栏可能还没打开：先记下这枚待办，面板加载后补读（见 consumePendingVoiceCommand）。
+const VOICE_PENDING_KEY = 'coreadPendingVoice'
+// 自动划线口令（2026-12）：语音里出现这个（些）词，才去 PDF 里找原文并划引用。
+const VOICE_QUOTE_TRIGGER_KEY = 'voiceQuoteTrigger'
+let voiceLazyMode = false
+let lastVoiceTriggerAt = 0
+let voiceQuoteTriggerRaw = ''
+let voiceQuoteTriggers = []
+let voiceQuoteTriggerSaveTimer = null
+
+function renderVoiceLazy(on) {
+  const sw = document.getElementById('voice-lazy')
+  if (sw) {
+    sw.classList.toggle('on', on)
+    sw.setAttribute('aria-checked', String(on))
+  }
+  document.getElementById('voice-lazy-on')?.classList.toggle('act', on)
+  document.getElementById('voice-lazy-off')?.classList.toggle('act', !on)
+  // 懒人模式关着时，它下面的附属设置（自动划线口令）收起且不可聚焦
+  const dependent = document.getElementById('voice-dependent')
+  if (dependent) {
+    dependent.classList.toggle('is-open', on)
+    dependent.toggleAttribute('inert', !on)
+    dependent.setAttribute('aria-hidden', String(!on))
+  }
+}
+
+async function loadVoiceLazyMode() {
+  let on = false
+  try {
+    const store = await chrome.storage.local.get(VOICE_LAZY_KEY)
+    on = store?.[VOICE_LAZY_KEY] === true
+  } catch {}
+  voiceLazyMode = on
+  renderVoiceLazy(on)
+  return on
+}
+
+async function setVoiceLazy(on) {
+  voiceLazyMode = !!on
+  renderVoiceLazy(voiceLazyMode)
+  try {
+    await chrome.storage.local.set({ [VOICE_LAZY_KEY]: voiceLazyMode })
+  } catch {
+    showToast('懒人模式保存失败，请重新加载 CoRead 扩展后再试。', true)
+  }
+  showToast(voiceLazyMode ? '懒人模式已开启：说完自动发送，回复后自动朗读' : '懒人模式已关闭')
+}
+
+/** 读出"自动划线口令"设置；没设置过时用默认口令，并填进设置框。 */
+async function loadVoiceQuoteTrigger() {
+  let raw
+  try {
+    const store = await chrome.storage.local.get(VOICE_QUOTE_TRIGGER_KEY)
+    raw = store?.[VOICE_QUOTE_TRIGGER_KEY]
+  } catch {}
+  const api = globalThis.CoreadVoiceQuoteTrigger
+  if (!api) return
+  voiceQuoteTriggers = api.parse(raw)
+  voiceQuoteTriggerRaw = raw === undefined || raw === null
+    ? api.DEFAULT.join('，')
+    : String(raw)
+  const input = document.getElementById('voice-quote-trigger')
+  if (input && document.activeElement !== input) input.value = voiceQuoteTriggerRaw
+}
+
+/** 输入框改动先更新内存（立刻生效），再延迟落盘，避免每敲一个字都写一次存储。 */
+function setVoiceQuoteTrigger(raw) {
+  voiceQuoteTriggerRaw = String(raw ?? '')
+  const api = globalThis.CoreadVoiceQuoteTrigger
+  voiceQuoteTriggers = api ? api.parse(voiceQuoteTriggerRaw) : []
+}
+
+function persistVoiceQuoteTrigger() {
+  try {
+    chrome.storage.local.set({ [VOICE_QUOTE_TRIGGER_KEY]: voiceQuoteTriggerRaw }).catch(() => {})
+  } catch {}
+}
+
+function startLocalVoiceInput() {
+  const button = document.getElementById('speech-mic')
+  if (!button) return
+  // 语音只服务对话输入框和「添加到对话」这类弹窗里的文本框；搜索框、API 配置等一律不接。
+  const target = CoreadVoiceFocus.pick(() => document.getElementById('input'), {
+    allowed: el => typeof el.matches === 'function'
+      && el.matches('#input, #reading-input, #reading-purpose, #reading-intent, #reply-comment-editor textarea'),
+  })
+  if (target.barrier) {
+    showToast(target.reason === 'not-allowed'
+      ? '这个输入框不支持语音；语音只用于对话输入框和「添加到对话」弹窗。'
+      : '这里没有可输入文字的地方：先关闭这个窗口，或回到对话输入框再按一次。', true)
+    return
+  }
+  const input = target.input
+  void localSpeech.microphone(input, button, {
+    autoSend: voiceLazyMode,
+    // 转写完成后才决定要不要自动发：以那一刻的开关为准。
+    onTranscribed: (text) => { if (voiceLazyMode) void submitLazyVoice(text, input.id === 'input') },
+  })
+}
+
+/**
+ * 语音的落点优先级：本页最上层弹窗 → 活动标签页里打开着的弹窗（阅读器/代读页的评论框）
+ * → 侧栏输入框。弹窗可能在别的文档里，侧栏自己看不见，所以要问后台一句。
+ * 输入框旁的话筒按钮和全局快捷键走同一条规则；不是只有快捷键才先看弹窗。
+ */
+function startVoiceInput() {
+  const focusPicker = typeof CoreadVoiceFocus !== 'undefined' ? CoreadVoiceFocus : null
+  const localModal = focusPicker?.hasModal?.() === true
+  if (localModal) { startLocalVoiceInput(); return }
+  chrome.runtime.sendMessage({ action: 'coreadVoiceModalStart' }).then(res => {
+    if (!res?.handled) startLocalVoiceInput()
+  }).catch(() => startLocalVoiceInput())
+}
+/**
+ * 懒人模式 + PDF 阅读器（2026-12）：语音里说了"自动划线口令"时，才去书里近似找原文并设为引用。
+ *
+ * 返回值区分两种"没划成"：
+ *   · attempted:false —— 当前不是在读 PDF，口令当作普通内容，调用方仍按老流程发送；
+ *   · attempted:true、quoted:false —— 确实在读 PDF，但没找到/不够像/同一句有多处，
+ *     调用方应把问题退回输入框，让用户自己划选后再发，别发一期没有引用的提问。
+ */
+async function autoQuoteFromVoice(transcript) {
+  const text = String(transcript || '').trim()
+  if (!text) return { attempted: false, quoted: false }
+  const requestId = 'vq-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+  // 活动标签页是不是读着书的阅读器：问后台（与侧栏认书同一条只读通道），不自己猜
+  let ctx = null
+  try {
+    const r = await chrome.runtime.sendMessage({ action: 'readerContextQuery', req: requestId })
+    if (r && r.req === requestId && r.ok && r.activeKind === 'reader') ctx = r
+  } catch {}
+  if (!ctx) return { attempted: false, quoted: false }
+  // 活动标签页是阅读器，但还没读出书来：按"没找到"处理，别把口令当普通内容发出去
+  if (!ctx.book || !ctx.book.bookId) return { attempted: true, quoted: false }
+  // 侧栏当前认的书必须就是这本 PDF；否则（例如手动选了别的书）不该把引用悄悄挂过去
+  const sideBase = effectiveBookBase()
+  if (sideBase && baseBookId(sideBase) !== baseBookId(ctx.book.bookId)) {
+    return { attempted: true, quoted: false }
+  }
+
+  // 让阅读器找并设为引用。它首次要解析整本书，给一个上限；超时按"没找到"走，
+  // 免得语音提问被一本书拖住。
+  let res = null
+  try {
+    res = await Promise.race([
+      chrome.runtime.sendMessage({
+        action: 'readerCommand',
+        type: 'voiceQuote',
+        bookId: ctx.book.bookId,
+        transcript: text,
+        requestId,
+      }),
+      new Promise(resolve => setTimeout(() => resolve(null), 8000)),
+    ])
+  } catch {}
+  if (!res || !res.ok || !res.found || !res.quote || !res.quote.selectedText) {
+    return { attempted: true, quoted: false }
+  }
+
+  // 引用的真值已在接收端（阅读器调了 setTranslationRef）；这里把侧栏的当前引用补选中，
+  // 紧接着 submit 就会带上它。SSE 之后再到同一条会命中幂等分支，不会叠两条。
+  applySetRef({
+    bookId: res.quote.bookId || ctx.book.bookId,
+    bookTitle: res.quote.bookTitle || ctx.book.bookTitle || ctx.book.name || '',
+    chapter: '',
+    chapterUid: '',
+    chapterUidInt: 0,
+    selectedText: res.quote.selectedText,
+    sourceUrl: res.quote.sourceUrl || '',
+  })
+  const flat = res.quote.selectedText.replace(/\s+/g, ' ')
+  showToast('已按语音划出引用：' + flat.slice(0, 30) + (flat.length > 30 ? '…' : ''))
+  return { attempted: true, quoted: true }
+}
+
+/**
+ * 懒人模式自动发送的完整流程（2026-12 加入口令）：
+ *   ① 主输入框的语音里出现"自动划线口令" → 先去掉口令，再尝试在 PDF 里找原文；
+ *   ② 找到：选中引用后发出这一轮提问；
+ *   ③ 找不到：把去掉口令的问题放回输入框，不自动发送（让用户手动划选后重发）；
+ *   ④ 没有口令 / 当前不在 PDF 阅读器：不找，按原来的懒人模式直接发送。
+ *
+ * 这样普通提问不必每次都多等一次全书检索，也不会因为碰巧撞上原文而误划线。
+ */
+async function submitLazyVoice(transcript, mainInput) {
+  if (!voiceLazyMode) return
+  const input = document.getElementById('input')
+  // 只有发到主输入框（也就是对 AI 提问）时才处理口令；
+  // "添加到对话"弹窗里的语音仍按原样只走自动发送。
+  if (mainInput === true) {
+    const api = globalThis.CoreadVoiceQuoteTrigger
+    const gate = api ? api.take(transcript, voiceQuoteTriggers) : { triggered: false, text: transcript }
+    if (gate.triggered) {
+      // 只说了口令、没说哪一段：别把"划一下"当问题发出去
+      if (!gate.text) {
+        showToast('要划哪一段？把原文或大意和口令一起说。', true)
+        return
+      }
+      let outcome = { attempted: false, quoted: false }
+      try {
+        outcome = await autoQuoteFromVoice(gate.text)
+      } catch {}
+      // 口令已经完成使命：不管找没找到，都不该出现在发给 AI 的问题里
+      if (input) {
+        input.value = gate.text
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+      if (outcome.attempted && !outcome.quoted) {
+        input?.focus()
+        showToast('没找到能对应的原文，已放回输入框；手动划选后可直接发送。', true)
+        return
+      }
+    }
+  }
+  // 等找原文的这几秒里用户可能把懒人模式关了：关了就把文字留在输入框，不再自动发。
+  if (!voiceLazyMode) return
+  await submit({ autoSpeak: true })
+}
+
+/** 同一次快捷键可能从「消息」与「启动时读待办」两条路各到一次；只认第一条。 */
+function requestVoiceToggle() {
+  const now = Date.now()
+  if (now - lastVoiceTriggerAt < 600) return
+  lastVoiceTriggerAt = now
+  startVoiceInput()
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || msg.action !== 'coreadVoiceInput') return
+  // 台前的代读弹窗已经接住这次语音时，后台仍在广播同一条消息：侧栏不能也跟着录音。
+  if (msg.targetTabId) return
+  try { chrome.storage.session.remove(VOICE_PENDING_KEY) } catch {}
+  requestVoiceToggle()
+  sendResponse({ ok: true })
+  return true
+})
+
+async function consumePendingVoiceCommand() {
+  let pending = 0
+  try {
+    const store = await chrome.storage.session.get(VOICE_PENDING_KEY)
+    pending = Number(store?.[VOICE_PENDING_KEY]) || 0
+  } catch {}
+  if (!pending) return
+  try { await chrome.storage.session.remove(VOICE_PENDING_KEY) } catch {}
+  if (Date.now() - pending > 15000) return
+  await loadVoiceLazyMode()
+  await loadVoiceQuoteTrigger()
+  requestVoiceToggle()
+}
+
+// 懒人模式开关（语音快捷键行为据此决定）。放在声明之后调用，避免脚本求值期间读到未初始化的 let。
+void loadVoiceLazyMode()
+void loadVoiceQuoteTrigger()
 
 // 面板上的两个动作按钮：先确认已配置且已授权，再发起翻译。
 // chrome.permissions.request 必须在用户手势里调用，所以 origin 提前存在 trStatus 里，
@@ -9081,8 +10933,248 @@ async function runTranslateAction(action, label) {
 }
 
 document.getElementById('mm-toolbox')?.addEventListener('click', function () { openToolbox('translate') })
+// ── 相处规则弹窗（2026-12）───────────────────────────────────────────────────
+// 入口只有「⋯ → 相处规则」。规则是全局的，不需要先打开书或进入对话。
+// 数据来自本机接收端：GET /agreement、POST /agreement/{organize,update,delete}。
+// 新规则只能走 AI 整理（避免与现有条目重复/冲突/说不清），已整理好的条目可编辑、删除。
+const agreementOverlay = document.getElementById('agreement-overlay')
+let agreementRules = []
+let agreementMax = 25
+let agreementBusy = false
+
+function agSetErr(text) {
+  const el = document.getElementById('ag-err')
+  if (el) el.textContent = text || ''
+}
+
+function agSetBusy(busy) {
+  agreementBusy = !!busy
+  const submit = document.getElementById('ag-submit-btn')
+  if (submit) { submit.disabled = agreementBusy; submit.textContent = agreementBusy ? '整理中…' : 'AI 整理并添加' }
+}
+
+function renderAgreement(rules, max) {
+  agreementRules = rules || []
+  agreementMax = max || 25
+  const list = document.getElementById('ag-list')
+  const empty = document.getElementById('ag-empty')
+  if (!list) return
+  list.textContent = ''
+  for (let i = 0; i < agreementRules.length; i++) {
+    const rule = agreementRules[i]
+    const item = document.createElement('div')
+    item.className = 'ag-item'
+    item.setAttribute('role', 'listitem')
+
+    const num = document.createElement('span')
+    num.className = 'ag-num'
+    num.textContent = String(i + 1)
+    const text = document.createElement('span')
+    text.className = 'ag-text'
+    text.textContent = rule
+    const del = document.createElement('button')
+    del.type = 'button'
+    del.className = 'ag-del'
+    del.textContent = '删除'
+    del.title = '删除这一条'
+    del.addEventListener('click', () => { void deleteAgreementRule(rule) })
+    const edit = document.createElement('button')
+    edit.type = 'button'
+    edit.className = 'ag-edit'
+    edit.textContent = '编辑'
+    edit.title = '修改这一条的写法'
+    edit.addEventListener('click', () => startAgreementEdit(rule, item))
+    item.append(num, text, edit, del)
+    list.append(item)
+  }
+  if (empty) empty.hidden = agreementRules.length > 0
+  const count = document.getElementById('ag-count')
+  if (count) count.textContent = `${agreementRules.length} / ${max || 25} 条`
+}
+
+async function loadAgreement() {
+  agSetErr('')
+  const empty = document.getElementById('ag-empty')
+  if (empty) { empty.textContent = '读取中…'; empty.hidden = false }
+  try {
+    const r = await fetch(`${RECEIVER}/agreement`, { cache: 'no-store' })
+    let data = null
+    try { data = await r.json() } catch {}
+    if (!r.ok) {
+      // 404/405 多半是接收端还是旧版本（没有 /agreement 接口）：直接告诉用户怎么让它读到新代码。
+      if (r.status === 404 || r.status === 405) {
+        throw new Error('本机服务还是旧版本：请从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启后重试')
+      }
+      throw new Error((data && data.error) || `读取相处规则失败（${r.status}）`)
+    }
+    if (empty) empty.textContent = '还没有相处规则。在下面说一条开始。'
+    renderAgreement((data && data.rules) || [], data && data.max)
+    if (data && data.invalid) {
+      agSetErr('现有 agreement.md 不是条目清单（旧版散文格式），先清洗成清单才能在这里增删。')
+    }
+  } catch (e) {
+    agSetErr((e && e.message) || '读取相处规则失败')
+    // 读失败时不要显示「还没有相处规则」——那会把故障说成规则为空。
+    if (empty) { empty.textContent = '读取失败，请看下方提示。'; empty.hidden = false }
+  }
+}
+
+async function submitAgreement() {
+  if (agreementBusy) return
+  const input = document.getElementById('ag-input')
+  const text = String(input?.value || '').trim()
+  if (!text) { agSetErr('请先输入你的要求'); input?.focus(); return }
+  agSetErr('')
+  agSetBusy(true)
+  try {
+    const r = await fetch(`${RECEIVER}/agreement/organize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    })
+    let data = null
+    try { data = await r.json() } catch {}
+    if (!r.ok) throw new Error((data && data.error) || `保存失败（${r.status}）`)
+    if (data && Array.isArray(data.rules)) renderAgreement(data.rules, data.max)
+    if (input) input.value = ''
+    const receipt = document.getElementById('ag-receipt')
+    const reply = String((data && data.reply) || '')
+    if (/^⚠️/.test(reply)) {
+      agSetErr(reply)
+      if (receipt) receipt.hidden = true
+    } else {
+      if (receipt) { receipt.textContent = reply || '已更新'; receipt.hidden = !reply }
+    }
+    if (input) input.focus()
+  } catch (e) {
+    agSetErr((e && e.message) || '保存失败')
+  } finally {
+    agSetBusy(false)
+  }
+}
+
+/** 把某一条切成编辑态：保存走 /agreement/update，取消则重画回只读列表。 */
+function startAgreementEdit(rule, item) {
+  if (agreementBusy) return
+  const num = item.querySelector('.ag-num')
+  const area = document.createElement('div')
+  area.className = 'ag-edit-area'
+  const ta = document.createElement('textarea')
+  ta.className = 'ag-edit-input'
+  ta.rows = 2
+  ta.value = rule
+  ta.setAttribute('aria-label', '编辑相处规则')
+  const actions = document.createElement('div')
+  actions.className = 'ag-edit-actions'
+  const save = document.createElement('button')
+  save.type = 'button'
+  save.className = 'ag-edit-save'
+  save.textContent = '保存'
+  const cancel = document.createElement('button')
+  cancel.type = 'button'
+  cancel.className = 'ag-edit-cancel'
+  cancel.textContent = '取消'
+  actions.append(save, cancel)
+  area.append(ta, actions)
+  item.textContent = ''
+  if (num) item.append(num)
+  item.append(area)
+  ta.focus()
+  ta.setSelectionRange(ta.value.length, ta.value.length)
+  cancel.addEventListener('click', () => renderAgreement(agreementRules, agreementMax))
+  save.addEventListener('click', () => { void updateAgreementRule(rule, ta.value) })
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); renderAgreement(agreementRules, agreementMax) }
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void updateAgreementRule(rule, ta.value) }
+  })
+}
+
+async function updateAgreementRule(from, to) {
+  if (agreementBusy) return
+  const nextText = String(to || '').trim()
+  if (!nextText) { agSetErr('内容不能为空'); return }
+  if (nextText === from) { renderAgreement(agreementRules, agreementMax); return }
+  agSetErr('')
+  agSetBusy(true)
+  try {
+    const r = await fetch(`${RECEIVER}/agreement/update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from, to: nextText }),
+    })
+    let data = null
+    try { data = await r.json() } catch {}
+    if (!r.ok) throw new Error((data && data.error) || `保存失败（${r.status}）`)
+    if (data && Array.isArray(data.rules)) renderAgreement(data.rules, data.max)
+    const receipt = document.getElementById('ag-receipt')
+    if (receipt) receipt.hidden = true
+    showToast('已修改')
+  } catch (e) {
+    agSetErr((e && e.message) || '保存失败')
+  } finally {
+    agSetBusy(false)
+  }
+}
+
+async function deleteAgreementRule(rule) {
+  if (agreementBusy) return
+  agSetErr('')
+  agSetBusy(true)
+  try {
+    const r = await fetch(`${RECEIVER}/agreement/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: rule }),
+    })
+    let data = null
+    try { data = await r.json() } catch {}
+    if (!r.ok) throw new Error((data && data.error) || `删除失败（${r.status}）`)
+    if (data && Array.isArray(data.rules)) renderAgreement(data.rules, data.max)
+    const receipt = document.getElementById('ag-receipt')
+    if (receipt) receipt.hidden = true
+    showToast('已删除')
+  } catch (e) {
+    agSetErr((e && e.message) || '删除失败')
+  } finally {
+    agSetBusy(false)
+  }
+}
+
+function openAgreementPanel() {
+  if (moreMenu) moreMenu.classList.remove('on')
+  if (!agreementOverlay) return
+  const receipt = document.getElementById('ag-receipt')
+  if (receipt) receipt.hidden = true
+  agSetErr('')
+  agreementOverlay.classList.add('on')
+  void loadAgreement()
+  document.getElementById('ag-input')?.focus()
+}
+
+function closeAgreementPanel() {
+  agreementOverlay?.classList.remove('on')
+}
+
+document.getElementById('mm-agreement')?.addEventListener('click', openAgreementPanel)
+document.getElementById('ag-close-btn')?.addEventListener('click', closeAgreementPanel)
+bindMaskClose(agreementOverlay, closeAgreementPanel)
+document.getElementById('ag-submit-btn')?.addEventListener('click', () => { void submitAgreement() })
+document.getElementById('ag-input')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void submitAgreement() }
+})
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !event.defaultPrevented && agreementOverlay?.classList.contains('on')) closeAgreementPanel()
+})
+document.getElementById('nb-favorite-shortcut')?.addEventListener('click', event => openToolbox('reading', event.currentTarget))
 document.getElementById('tb-close-btn')?.addEventListener('click', closeToolbox)
 bindMaskClose(toolbox, closeToolbox)
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.defaultPrevented || !toolbox?.classList.contains('on')) return
+  // 「运行说明」浮层开着时，Esc 先关浮层（浏览器自带的轻关闭），不要把整个工具箱一起关掉。
+  if (document.getElementById('nb-favorite-help-panel')?.matches(':popover-open')) return
+  event.preventDefault()
+  closeToolbox()
+})
 document.getElementById('tb-tabs')?.addEventListener('click', function (e) {
   const tab = e.target.closest('.tb-tab')
   if (tab && tab.dataset.tab) selectToolboxTab(tab.dataset.tab)
@@ -9260,18 +11352,28 @@ document.getElementById('tr-enable')?.addEventListener('click', function () {
   setTranslateEnabled(!this.classList.contains('on'))
 })
 
-for (const [id, key] of TR_OVERRIDE_FIELDS) {
-  const el = document.getElementById(id)
-  el?.addEventListener('change', function () { saveTranslateOverride(id, key) })
-  el?.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter') { e.preventDefault(); this.blur() }   // blur 触发 change
-    else if (e.key === 'Escape') closeToolbox()
-  })
-}
-
-document.getElementById('tr-shortcuts-btn')?.addEventListener('click', function () {
+function openChromeShortcutsPage() {
   try { chrome.tabs.create({ url: 'chrome://extensions/shortcuts' }) }
   catch (e) { showToast('请在 chrome://extensions/shortcuts 中修改快捷键', true) }
+}
+document.getElementById('sc-shortcuts-btn')?.addEventListener('click', openChromeShortcutsPage)
+document.getElementById('voice-lazy')?.addEventListener('click', function () {
+  void setVoiceLazy(!this.classList.contains('on'))
+})
+document.getElementById('voice-quote-trigger')?.addEventListener('input', function () {
+  setVoiceQuoteTrigger(this.value)
+  clearTimeout(voiceQuoteTriggerSaveTimer)
+  voiceQuoteTriggerSaveTimer = setTimeout(persistVoiceQuoteTrigger, 300)
+})
+document.getElementById('voice-quote-trigger')?.addEventListener('change', function () {
+  setVoiceQuoteTrigger(this.value)
+  clearTimeout(voiceQuoteTriggerSaveTimer)
+  voiceQuoteTriggerSaveTimer = null
+  persistVoiceQuoteTrigger()
+})
+document.getElementById('voice-config-btn')?.addEventListener('click', function () {
+  closeToolbox()
+  openApiConfig('api-speech-tab')
 })
 
 document.getElementById('tr-grant-btn')?.addEventListener('click', async function () {
@@ -9294,12 +11396,6 @@ document.getElementById('tr-test-btn')?.addEventListener('click', async function
   } else {
     trSetErr(trErrorText(resp, '连接测试失败'))
   }
-})
-
-document.getElementById('tr-api-cfg-btn')?.addEventListener('click', async function () {
-  closeToolbox()
-  const cfg = await fetchApiConfig()
-  showApiConfigModal(cfg, false)
 })
 
 // 把本页已记录的译文贴回页面：按记录里的页面坐标还原气泡，滚回原处即可看到

@@ -52,8 +52,9 @@ test('同一会话的两次停止操作使用不同信号文件', () => {
 
 test('侧栏提交 A 尚未返回时，同一侧栏可提交 B，重复点 A 不会重发', async () => {
   const sidebar = readFileSync(new URL('../../extension/sidebar.js', import.meta.url), 'utf8')
-  const code = sidebar.slice(sidebar.indexOf('function videoConversationKey('),
-    sidebar.indexOf("document.getElementById('nb-video-act')?.addEventListener"))
+  const code = sidebar.slice(sidebar.indexOf('function videoNeedsAsr('), sidebar.indexOf('/** 卡片按状态换面貌'))
+    + sidebar.slice(sidebar.indexOf('function videoConversationKey('),
+      sidebar.indexOf("document.getElementById('nb-video-act')?.addEventListener"))
   const queued = []
   const ctx = vm.createContext({
     _videoSending: new Set(), _videoSource: { bvid: 'BVAAA', text: '字幕' },
@@ -70,4 +71,35 @@ test('侧栏提交 A 尚未返回时，同一侧栏可提交 B，重复点 A 不
   assert.deepEqual(queued.map(request => request.bookId), ['video_BVAAA', 'video_BVBBB'])
   for (const request of queued) request.resolve({ ok: true, json: async () => ({}) })
   await Promise.all([a, b])
+})
+
+test('B站图文整篇提交：用图文 key，article scope 只带原链接、不把链接当正文传', async () => {
+  const sidebar = readFileSync(new URL('../../extension/sidebar.js', import.meta.url), 'utf8')
+  const code = sidebar.slice(sidebar.indexOf('function videoNeedsAsr('), sidebar.indexOf('/** 卡片按状态换面貌'))
+    + sidebar.slice(sidebar.indexOf('function videoConversationKey('),
+      sidebar.indexOf("document.getElementById('nb-video-act')?.addEventListener"))
+  const queued = []
+  const articleUrl = 'https://www.bilibili.com/opus/966723264948731941'
+  const ctx = vm.createContext({
+    _videoSending: new Set(),
+    _videoSource: { site: 'bilibili', kind: 'article', articleId: 'opus_966723264948731941', url: articleUrl, title: '怎么发图文', tabId: 1 },
+    _backendAlive: true, _guidedReadingSupported: true, RECEIVER: 'http://localhost',
+    paintVideoCard() {}, paintVideoHistory() {}, showToast() {}, refreshVideoHistory() {},
+    videoPendingInfo() { return null }, videoLabel: src => src.title,
+    fetch: (_url, options) => new Promise(resolve => queued.push({ ...JSON.parse(options.body), resolve })),
+  })
+  const start = vm.runInContext(code + '\nstartVideoReading', ctx)
+  const submitted = start()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(queued.length, 1)
+  const request = queued[0]
+  assert.equal(request.bookId, 'video_bili_opus_966723264948731941')
+  assert.equal(request.bookTitle, '怎么发图文')
+  assert.match(request.content, /^图文代读\n\n怎么发图文$/u)
+  assert.deepEqual({ ...request.guidedReading }, {
+    version: 1, input: articleUrl, scope: 'article', sourceUrl: articleUrl,
+  })
+  assert.equal(Object.hasOwn(request.guidedReading, 'text'), false, '正文应由主程序按链接取，不能把 URL 当正文')
+  request.resolve({ ok: true, json: async () => ({}) })
+  await submitted
 })

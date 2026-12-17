@@ -1,0 +1,103 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import vm from 'node:vm'
+
+const speechSource = fs.readFileSync(new URL('../local-speech.js', import.meta.url), 'utf8')
+const sidebarSource = fs.readFileSync(new URL('../sidebar.js', import.meta.url), 'utf8')
+const html = fs.readFileSync(new URL('../sidebar.html', import.meta.url), 'utf8')
+
+function load(fetch, extra = {}) {
+  const context = vm.createContext({
+    RECEIVER: 'http://127.0.0.1:7239', fetch, showToast() {}, ...extra,
+  })
+  vm.runInContext(speechSource, context)
+  return vm.runInContext('localSpeech', context)
+}
+
+test('语音设置都在模型 API 配置的页签里，旧的独立入口已经移除', () => {
+  const ids = new Set()
+  for (const source of [speechSource, sidebarSource]) {
+    for (const match of source.matchAll(/getElementById\((['"])((?:api-)?(?:speech|tts)[^'"]*)\1\)/g)) ids.add(match[2])
+  }
+  for (const id of ids) assert.ok(html.includes(`id="${id}"`), '侧栏缺少 #' + id)
+  assert.match(html, /id="api-speech-tab"/)
+  assert.match(html, /id="api-tts-tab"/)
+  assert.match(html, /id="api-speech-page"/)
+  assert.match(html, /id="api-tts-page"/)
+  assert.match(html, /id="speech-local-recheck"/)
+  assert.match(html, /id="speech-remove"/)
+  assert.match(sidebarSource, /voiceRequest\('remove'/)
+  // 模型文件没到位就要有下载入口；运行组件缺失不能把下载按钮一起藏掉。
+  assert.match(sidebarSource, /download\.hidden = status\.downloading \|\| status\.localReady \|\| status\.modelPresent\r?\n/)
+  assert.doesNotMatch(html, /id="speech-setup"/)
+  assert.doesNotMatch(html, /id="mm-speech-config"/)
+  assert.doesNotMatch(html, /id="speech-existing"/)
+  assert.doesNotMatch(html, /id="speech-directory"/)
+  assert.doesNotMatch(html, /id="speech-use-directory"/)
+  assert.doesNotMatch(html, /使用已有模型/)
+  assert.doesNotMatch(sidebarSource, /speech-use-directory|speech-directory|\/speech\/directory/)
+})
+
+test('语音合成页提供本机朗读语速选项，并用扩展存储记住选择', () => {
+  assert.match(html, /id="tts-speed-choice"/)
+  assert.match(html, /name="tts-speed" value="0\.75"/)
+  assert.match(html, /name="tts-speed" value="1"/)
+  assert.match(html, /name="tts-speed" value="1\.25"/)
+  assert.match(html, /name="tts-speed" value="1\.5"/)
+  assert.match(html, /id="tts-speed-label">速度</)
+  assert.match(html, /<script src="speech-stretch\.js"><\/script>[\s\S]{0,120}<script src="sidebar\.js"><\/script>/)
+  assert.match(sidebarSource, /chrome\.storage\.local\.get\(TTS_SPEED_KEY\)/)
+  assert.match(sidebarSource, /chrome\.storage\.local\.set\(\{ \[TTS_SPEED_KEY\]: speed \}\)/)
+  assert.match(sidebarSource, /audio\.preservesPitch = true/)
+
+  const start = sidebarSource.indexOf("const TTS_SPEED_KEY = 'ttsSpeed'")
+  const end = sidebarSource.indexOf('function speechBilledChars(', start)
+  assert.ok(start >= 0 && end > start, '找不到朗读语速选项定义')
+  const helpers = vm.runInNewContext(
+    sidebarSource.slice(start, end) + '\n;({ normalizeTtsSpeed, TTS_SPEED_OPTIONS })',
+    {},
+  )
+  assert.deepEqual(Array.from(helpers.TTS_SPEED_OPTIONS), [0.75, 1, 1.25, 1.5])
+  assert.equal(helpers.normalizeTtsSpeed('1.25'), 1.25)
+  assert.equal(helpers.normalizeTtsSpeed('1.3'), 1)
+  assert.equal(helpers.normalizeTtsSpeed(undefined), 1)
+})
+
+test('工具语音页：懒人模式关着时，附属设置（自动划线口令）折叠且不可聚焦', () => {
+  assert.match(html, /id="voice-dependent"[^>]*aria-hidden="true"[^>]*inert/)
+  assert.match(html, /id="voice-lazy"[^>]*aria-controls="voice-dependent"/)
+  // 开关状态一变，同步折叠、inert 与 aria-hidden
+  assert.match(sidebarSource, /dependent\.classList\.toggle\('is-open', on\)/)
+  assert.match(sidebarSource, /dependent\.toggleAttribute\('inert', !on\)/)
+  assert.match(sidebarSource, /dependent\.setAttribute\('aria-hidden', String\(!on\)\)/)
+  // 语音输入页按「语音输入 / 朗读」分组，懒人模式是顶上的第一组
+  assert.match(html, /class="voice-section-title">语音输入</)
+  assert.match(html, /class="voice-section-title">朗读</)
+})
+
+test('DeepSeek API 就绪时，即使没装本地模型和运行组件也能直接用', async () => {
+  const speech = load(async () => ({ ok: true, json: async () => ({
+    provider: 'deepseek', ready: true, runtime: false,
+  }) }))
+  assert.equal(await speech.prepare(), true)
+})
+
+test('识别方式没就绪时，打开模型 API 配置的语音识别页并提示再试', async () => {
+  const calls = []
+  const opened = []
+  const toasts = []
+  const speech = load(async (url) => {
+    calls.push(url)
+    return { ok: true, json: async () => ({ provider: 'local', ready: false, runtime: true }) }
+  }, {
+    window: { CoreadOpenSpeechRecognition: () => opened.push(true) },
+    showToast: (message, error) => toasts.push({ message, error }),
+  })
+  assert.equal(await speech.prepare(), false)
+  assert.deepEqual(opened, [true])
+  assert.equal(toasts.length, 1)
+  assert.match(toasts[0].message, /语音识别/)
+  assert.equal(toasts[0].error, true)
+  assert.deepEqual(calls, ['http://127.0.0.1:7239/speech/status'])
+})

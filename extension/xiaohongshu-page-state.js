@@ -2,7 +2,11 @@
  * CoRead 小红书页面数据桥（content script，world: MAIN，经典脚本，不 import 模块）
  *
  * 只做一件事：把当前笔记页里**页面自己已经拿到的数据**读出来，回给隔离世界的
- * video-source-xhs.js。读的数据包括：标题 / 作者 / 封面 / 时长 / 字幕轨地址。
+ * video-source-xhs.js。图文返回正文，视频返回时长和字幕轨地址，两者都返回封面。
+ *
+ * 2026-12 增加「专辑页」一种读法：返回专辑里的笔记列表（含签名参数 xsecToken）。
+ * 专辑页卡片的 <a href> 是裸路由，只有点击时页面才用这个 token 拼出带签名的地址；
+ * 不读它，隔离世界就只能拿到裸链接，打开笔记时会被平台 302 到 404（error 300031）。
  *
  * 为什么必须跑在 MAIN world：
  *   `window.__INITIAL_STATE__` 是小红书页面自己的 JS 全局变量，隔离世界看不见；
@@ -31,7 +35,12 @@
 
   /** 当前地址里的笔记 id：/explore/<id>、/discovery/item/<id>、/user/profile/<uid>/<id> */
   function noteIdFromPath() {
+    const query = new URLSearchParams(location.search)
     const hits = String(location.pathname || '').match(NOTE_ID_RE) || []
+    if (!hits.length || (location.pathname.startsWith('/user/profile/') && hits.length === 1)) {
+      const id = query.get('note_id') || query.get('noteId') || ''
+      return /^[0-9a-f]{24}$/i.test(id) ? id.toLowerCase() : ''
+    }
     return (hits[hits.length - 1] || '').toLowerCase()
   }
 
@@ -169,22 +178,31 @@
     } catch (e) { return '' }
   }
 
+  /**
+   * 图文笔记的图片地址（顺序 = 笔记里的阅读顺序，去重）。
+   * 很多笔记的正文就画在这些图里，desc 是空的；地址字段几代写法同封面（urlDefault → urlPre → infoList）。
+   */
+  function imageUrlsOf(note) {
+    try {
+      const list = unref(note.imageList || note.image_list)
+      const urls = []
+      for (const raw of Array.isArray(list) ? list : []) {
+        const url = pickImageUrl(unref(raw), 0)
+        if (url && !urls.includes(url)) urls.push(url)
+      }
+      return urls
+    } catch (e) { return [] }
+  }
+
   /** 读当前笔记；失败时给一句能直接显示在卡片上的原因 */
   function readNote() {
     const noteId = noteIdFromPath()
     if (!noteId) return { ok: false, error: '当前页面不是小红书笔记页' }
     const note = findNote(window.__INITIAL_STATE__, noteId)
-    if (!note) return { ok: false, error: '笔记数据还没加载好，请等页面加载完点「重试」' }
+    if (!note) return { ok: false, loading: true, error: '笔记数据还没加载好，请确认笔记可打开后点「重试」' }
     const type = String(unref(note.type) || '')
-    if (type && type !== 'video') {
-      return { ok: false, error: '这不是视频笔记，暂时只支持代读视频笔记' }
-    }
     const video = unref(note.video)
-    if (!video) return { ok: false, error: '这条笔记没有视频数据，暂时不能代读' }
-    const tracks = subtitleTracks(video)
-    if (!tracks) {
-      return { ok: false, error: '这条视频没有平台字幕（或字幕还在生成），暂时不能代读' }
-    }
+    const isVideo = type === 'video' || (!type && !!video)
     return {
       ok: true,
       site: 'xiaohongshu',
@@ -192,9 +210,53 @@
       title: String(unref(note.title) || '').trim(),
       owner: ownerOf(note),
       cover: coverOf(note, video),
-      duration: durationOf(video),
-      tracks,
+      kind: isVideo ? 'video' : 'note',
+      ...(isVideo ? { duration: durationOf(video), tracks: subtitleTracks(video) }
+        : { text: String(unref(note.desc) || '').trim(), images: imageUrlsOf(note) }),
     }
+  }
+
+  /** 当前地址里的专辑 id：/board/<id> */
+  function boardIdFromPath() {
+    return String(location.pathname || '').match(/^\/board\/([a-z0-9_-]{1,80})\/?$/i)?.[1] || ''
+  }
+
+  /**
+   * 专辑页的笔记列表（2026-12 实测结构）：
+   *   window.__INITIAL_STATE__.board.boardFeedsMap（Vue 的 ref，真实数据在 _rawValue）
+   *     └─ [专辑id].notes[]  →  { noteId, xsecToken, type, displayTitle, cover }
+   * 平台改结构时这里会读不到；隔离世界那边有兜底（先抠 DOM 列表，打开笔记时再点卡片）。
+   * 不在这里报错硬失败：列表读不到时返回空 notes + loading，让调用方继续等或降级。
+   */
+  function readBoard(requested) {
+    const id = requested || boardIdFromPath()
+    if (!id) return { ok: false, error: '当前页面不是小红书专辑页' }
+    try {
+      const board = unref(window.__INITIAL_STATE__ && window.__INITIAL_STATE__.board)
+      const map = unref(board && (board.boardFeedsMap || board.board_feeds_map))
+      const entry = unref(map && (map[id] || map[String(id)]))
+      const details = unref(board && (board.boardDetails || board.board_details)) || {}
+      const notes = unref(entry && entry.notes)
+      const list = (Array.isArray(notes) ? notes : []).map(function (raw) {
+        const note = unref(raw) || {}
+        return {
+          noteId: String(unref(note.noteId || note.note_id) || '').toLowerCase(),
+          // 签名参数：没它就只能靠"在专辑页里点一下卡片"让页面自己拼地址
+          token: String(unref(note.xsecToken || note.xsec_token) || ''),
+          type: String(unref(note.type) || ''),
+          title: String(unref(note.displayTitle || note.display_title || note.title) || '').trim(),
+          cover: pickImageUrl(unref(note.cover || note.imageList || note.image_list), 0),
+        }
+      }).filter(function (n) { return /^[0-9a-f]{24}$/.test(n.noteId) })
+      return {
+        ok: true,
+        boardId: id,
+        title: String(unref(details.name) || document.title || '').trim(),
+        hasMore: !!unref(entry && (entry.hasMore ?? entry.has_more)),
+        notes: list,
+        loading: !list.length,
+      }
+    } catch (e) { return { ok: false, error: '读取专辑数据失败：' + String((e && e.message) || e) } }
   }
 
   window.addEventListener('message', function (event) {
@@ -202,7 +264,15 @@
     const data = event.data
     if (!data || data.__coreadXhs !== REQ_TAG || !data.reqId) return
     let result
-    try { result = readNote() } catch (e) {
+    try {
+      if (data.kind === 'account') {
+        const info = unref(unref(window.__INITIAL_STATE__?.user)?.userInfo)
+        const id = String(unref(info?.userId || info?.user_id) || '')
+        result = { state: info?.guest ? 'signed-out' : id ? 'signed-in' : 'unknown',
+          name: id && !info?.guest ? String(unref(info.nickname) || '').slice(0, 80) : '' }
+      } else if (data.kind === 'board') result = readBoard(data.boardId)
+      else result = readNote()
+    } catch (e) {
       result = { ok: false, error: '读取页面数据失败：' + String((e && e.message) || e) }
     }
     window.postMessage({ __coreadXhs: RES_TAG, reqId: data.reqId, data: result }, '*')

@@ -20,6 +20,9 @@ import {
   readApiConfigFile,
   resolveApiConfig,
   resolveEmbedConfig,
+  validateVisionConfigInput,
+  writeVisionConfig,
+  resolveVisionConfig,
   isConfigured,
 } from '../lib/api-config.js'
 
@@ -151,4 +154,67 @@ test('resolveEmbedConfig：三个字段齐了才算已配置；文件优先于�
   // 什么都没有 → 未配置，且**不给默认地址**（给默认值会让人以为配好了却调不通）
   const empty = resolveEmbedConfig({}, tmpConfigFile(), path.join(path.dirname(file), 'no-such.env'))
   assert.deepEqual(empty, { embedBase: '', embedKey: '', embedModel: '', configured: false })
+})
+
+// ── 翻译 / 识图配置（2026-12）：从工具箱搬进模型 API 配置 ──────────────────────
+
+test('validateVisionConfigInput 允许三项全空（沿用对话模型），非法地址仍拒绝', () => {
+  assert.deepEqual(validateVisionConfigInput({}), {
+    ok: true, value: { visionBase: '', visionKey: '', visionModel: '' },
+  })
+  const bad = validateVisionConfigInput({ visionBase: '不是地址' })
+  assert.equal(bad.ok, false)
+  assert.match(bad.error, /URL/)
+  const ftp = validateVisionConfigInput({ visionBase: 'ftp://x/v1' })
+  assert.equal(ftp.ok, false)
+  assert.match(ftp.error, /http/)
+  const ok = validateVisionConfigInput({
+    visionBase: ' https://api.example.com/v1/ ', visionKey: ' sk-v ', visionModel: ' vision-m ',
+  })
+  assert.deepEqual(ok.value, {
+    visionBase: 'https://api.example.com/v1', visionKey: 'sk-v', visionModel: 'vision-m',
+  })
+})
+
+test('writeVisionConfig 只改三个 vision 字段，同一文件里的对话 / 向量配置原样保留', () => {
+  const file = tmpConfigFile()
+  fs.writeFileSync(file, JSON.stringify({
+    apiBase: 'https://chat/v1', apiKey: 'chat-key', model: 'chat-m',
+    embedBase: 'https://embed/v1', embedKey: 'embed-key', embedModel: 'embed-m',
+  }, null, 2))
+  writeVisionConfig({ visionBase: ' https://vision/v1/ ', visionKey: 'vk', visionModel: 'vm' }, file)
+  const back = readApiConfigFile(file)
+  assert.equal(back.apiBase, 'https://chat/v1')
+  assert.equal(back.apiKey, 'chat-key')
+  assert.equal(back.embedKey, 'embed-key')
+  assert.equal(back.visionBase, 'https://vision/v1')
+  assert.equal(back.visionKey, 'vk')
+  assert.equal(back.visionModel, 'vm')
+})
+
+test('resolveVisionConfig：空项沿用对话模型，自己填的项优先；文件里的空值不再回退环境变量', () => {
+  const file = tmpConfigFile()
+  const noEnv = path.join(path.dirname(file), 'no-such.env')
+  writeApiConfig({ apiBase: 'https://chat/v1', apiKey: 'chat-key', model: 'chat-m' }, file)
+  const inherited = resolveVisionConfig({}, file, noEnv)
+  assert.deepEqual(inherited, {
+    visionBase: '', visionKey: '', visionModel: '',
+    effective: { apiBase: 'https://chat/v1', apiKey: 'chat-key', model: 'chat-m' },
+    configured: true,
+  })
+
+  writeVisionConfig({ visionBase: 'https://vision/v1/', visionKey: '', visionModel: 'vision-m' }, file)
+  const overridden = resolveVisionConfig({}, file, noEnv)
+  assert.equal(overridden.effective.apiBase, 'https://vision/v1')
+  assert.equal(overridden.effective.apiKey, 'chat-key', '空着的 Key 仍然沿用对话模型')
+  assert.equal(overridden.effective.model, 'vision-m')
+
+  // 文件里显式写空值（用户清空过）时，即使环境里有 COREAD_VISION_* 也不该「复活」
+  writeVisionConfig({}, file)
+  const cleared = resolveVisionConfig(
+    { COREAD_VISION_API_BASE: 'https://env-vision/v1', COREAD_VISION_MODEL: 'env-vision-m' },
+    file, noEnv,
+  )
+  assert.equal(cleared.effective.apiBase, 'https://chat/v1')
+  assert.equal(cleared.effective.model, 'chat-m')
 })

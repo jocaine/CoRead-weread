@@ -1,7 +1,8 @@
 import { readingLineRects, lineBottomAbove, pagePercent, pagePercentClamp, pagePercentOffset, setFlagTop, setFlagLeft, placeAiFlag, alignFlagConnector } from './reading-line-geometry.js'
 import { createOnwardProgress } from './reader-onward-progress.js'
 import { readOnwardChunk } from './reader-onward.js'
-import { findUniqueText } from './reader-search.js'
+import { findUniqueText, collectSearchBook, findApproximateText } from './reader-search.js'
+import { expandRangeToSentence } from './voice-quote-match.js'
 import { confirmReadingDelete } from './reading-delete.js'
 import { readingInsetBox } from './reading-inset-position.js'
 /**
@@ -16,6 +17,7 @@ import { readingInsetBox } from './reading-inset-position.js'
  * 译文与进度存在 chrome.storage.local，按文件内容哈希关联：同一份 PDF 再打开就还在。
  */
 import * as pdfjsLib from './vendor/pdfjs/pdf.min.mjs'
+import { readerFormat, READER_MIME } from './reader-format.js'
 import {
   offsetsAcrossPages,
   rangeFromOffsets,
@@ -86,6 +88,14 @@ const READINGS_RETRY_MAX = 4
  * 没有这条记录的阅读器页面**不响应**这些命令，免得先答一句「未找到」把真正干活的页面盖掉。
  */
 const ENTRY_SCOPED_COMMANDS = new Set(['reveal', 'remove', 'reference', 'retranslate', 'precise', 'toggle', 'showTranslation'])
+/**
+ * 语音找原文用的整本书检索文字缓存（见 reader-search.js 的 collectSearchBook）。
+ * 只服务"正在读的这一本"；换书/关书时清掉。整本提取只在"当前页附近没找到"时
+ * 才按需发生，不在打开书时预热——大部分语音引用的是眼前这一段。
+ */
+let voiceSearchCache = { doc: null, promise: null, model: null }
+/** 语音找原文的请求级去重（见 voiceQuote）：同一条命令会从侧栏直发和后台广播各到一次 */
+const voiceQuoteRequests = new Map()
 /**
  * 参考线：滚动区顶端往下让 8px。
  *
@@ -172,6 +182,10 @@ const state = {
   doc: null,
   hash: '',
   name: '',
+  /** 完整书名：优先 PDF 自带的标题元数据；取不到时回落 state.name（文件名） */
+  bookTitle: '',
+  /** 正在打开一本书（深链、书库、本地文件）：告诉侧栏「还没准备好」，别把中途的无书状态当成回到书库。 */
+  loadingBook: false,
   scale: 1.25,
   fitWidth: true,
   pages: [],            // {num, wrap, canvas, layer, page, viewport, renderTask, textLayer, links, linkLayer, rendered, spaceFix}
@@ -273,6 +287,8 @@ const state = {
 
   /** 固定范围代读进行中的页边标记：{bookId, anchors, at, progress:{done,total,title}} */
   pendingReadings: new Map(),
+  /** 自主代读刚提交、主程序还没推第一条进度时，先在起点留一颗小圆点。 */
+  pendingOnwardDots: new Map(),
   savePending: null,      // { key, name }：排队中的那次保存写给谁（见 scheduleSave）
   /**
    * 正在进行的"落位纠偏"（2026-11 二次改版，见 restorePosition）：
@@ -385,7 +401,7 @@ async function archiveToLibrary(bytes, name) {
   try {
     await receiverJson(
       '/reader-book-file?hash=' + state.hash + '&name=' + encodeURIComponent(name || ''),
-      { method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: bytes },
+      { method: 'POST', headers: { 'Content-Type': READER_MIME[state.doc?.format || 'pdf'] }, body: bytes },
       60000,
     )
     state.archived = true
@@ -420,6 +436,7 @@ function touchLibraryMeta(posArg) {
       hash: state.hash,
       bookId: readerBookId(state.hash),   // 共读侧 ID（receiver 据此写 meta.json）
       name: state.name,
+      format: state.doc?.format || 'pdf',
       pages: state.doc ? state.doc.numPages : 0,
       entries: state.entries.length,
       page: state.doc ? pos.page : 0,
@@ -507,7 +524,10 @@ function renderLibrary(books) {
     const meta = document.createElement('span')
     meta.className = 'rd-lib-meta'
     const bits = []
-    if (b.pages) bits.push(b.pages + ' 页')
+    // 电子书的 numPages 是"书里的分段数"（spine 项，前言/后记各算一个），既不是页也不是章：
+    // 写「39 章」等于替这本书断言它有 39 章（2026-12 用户报的同一个问题），写「页」又不是真的页。
+    // 电子书就不在这行报数了——文件大小已经说明书的体量。
+    if (b.pages && (!b.format || b.format === 'pdf')) bits.push(b.pages + ' 页')
     if (b.entries) bits.push(b.entries + ' 条译文')
     if (b.size) bits.push(fmtSize(b.size))
     if (b.lastOpenedAt) bits.push(fmtWhen(b.lastOpenedAt))
@@ -679,7 +699,7 @@ async function openFromLibrary(book) {
   toast('正在从书库读取 ' + (book.name || '') + '…')
   // 打开期间置位：这段时间 `hasBook()` 还是 false，而对侧栏来说
   // **"正在打开"和"没有书"必须区分**（见 readerBookInfo 的注释）
-  state.loading = true
+  state.loadingBook = true
   try {
     const ctl = new AbortController()
     const timer = setTimeout(() => ctl.abort(), 60000)
@@ -694,8 +714,11 @@ async function openFromLibrary(book) {
     await openBytes(bytes, book.name || '未命名.pdf', { archived: true })
   } catch (e) {
     toast('从书库打开失败：' + ((e && e.message) || e) + '（可改用「打开本地 PDF」）', true)
+    // 深链进来时书库已被藏起来让位给「正在打开」；失败必须把书库还回来，
+    // 不能留下一张没有内容的空白页。
+    if (els.empty?.hidden) showLibrary()
   } finally {
-    state.loading = false
+    state.loadingBook = false
   }
 }
 
@@ -797,7 +820,10 @@ function syncTocPosition() {
     els.tocRange.value = String(cur)
   }
   if (els.tocPos) {
-    els.tocPos.textContent = `${cur} / ${total} 页`
+    // 电子书的 total 是"书里的分段数"（spine 项），前言、后记、附录都算一个 ——
+    // 写「39 章」等于替这本书断言它有 39 章，对很多书是错的（2026-12 用户报）。
+    // 所以电子书只报数字；PDF 的页是真页，照旧带「页」。
+    els.tocPos.textContent = state.doc?.format ? `${cur} / ${total}` : `${cur} / ${total} 页`
   }
   for (const el of els.tocList.querySelectorAll('.rd-toc-item')) {
     const on = Number(el.dataset.page) === cur
@@ -808,7 +834,7 @@ function syncTocPosition() {
 async function openToc() {
   if (!hasBook() || !els.toc) return
   els.toc.hidden = false
-  els.tocKind.textContent = 'PDF 书签 + 页码'
+  els.tocKind.textContent = state.doc?.format ? '电子书目录' : 'PDF 书签 + 页码'
   els.tocList.replaceChildren()
   const loading = document.createElement('div')
   loading.className = 'rd-toc-empty'
@@ -820,12 +846,12 @@ async function openToc() {
   if (!items.length) {
     const empty = document.createElement('div')
     empty.className = 'rd-toc-empty'
-    empty.textContent = '这本 PDF 里没有书签目录（书签是制作 PDF 时做进去的，扫不出内容）。用上面的滑杆翻页。'
+    empty.textContent = state.doc?.format ? '这本电子书没有目录，可用上方滑杆跳转。' : '这本 PDF 里没有书签目录（书签是制作 PDF 时做进去的，扫不出内容）。用上面的滑杆翻页。'
     els.tocList.appendChild(empty)
   } else {
     const sec = document.createElement('div')
     sec.className = 'rd-toc-sec'
-    sec.textContent = `书签目录 · ${items.length} 条`
+    sec.textContent = `${state.doc?.format ? '电子书目录' : '书签目录'} · ${items.length} 条`
     els.tocList.appendChild(sec)
     for (const it of items) els.tocList.appendChild(tocItem(it))
   }
@@ -864,13 +890,14 @@ function failOpen(message) {
   closeDoc()
   setToolbar('library')
   setEmptyVisible(true)
-  els.name.textContent = '未打开 PDF'
+  els.name.textContent = '未打开电子书'
   els.status.textContent = message
   els.status.style.color = '#9a3b3b'
   toast(message, true)
 }
 
 async function openBytes(bytes, name, opts = {}) {
+  state.loadingBook = true
   closeDoc()
   state.name = name || '未命名.pdf'
   els.name.textContent = state.name
@@ -891,7 +918,9 @@ async function openBytes(bytes, name, opts = {}) {
     // 刚打开一本书 → 立刻告诉侧栏"当前书换成这本了"（用户点「打开 PDF」时期望的就是它）
     notifyBookChanged()
   } catch (e) {
-    failOpen('无法打开该 PDF：' + ((e && e.message) || e))
+    failOpen('无法打开该电子书：' + ((e && e.message) || e))
+  } finally {
+    state.loadingBook = false
   }
 }
 
@@ -943,11 +972,13 @@ function currentPosition() {
   return positionFromBoxes(scrollRefLine(), pageBoxes())
 }
 
-/** 状态栏的"第几页 / 第几章"（滚动时要跟着走；教程书的章号来自 Tutorial） */
+/** 状态栏的"第几页 / 第几段"（滚动时要跟着走；教程书的分段号来自 Tutorial） */
 function updatePageInfo() {
   if (!els.pageinfo || !hasBook()) return
-  const text = state.tutorialOpen
-    ? '第 ' + currentPage() + ' / ' + bookTotal() + ' 章'
+  // 电子书那一格报的是"分到第几段 / 一共几段"（见 syncTocPosition 的注释）：
+  // 这些段里有前言、后记，不能叫「章」，所以只报数字。
+  const text = state.tutorialOpen || state.doc?.format
+    ? currentPage() + ' / ' + bookTotal()
     : '第 ' + currentPage() + ' / ' + bookTotal() + ' 页'
   if (els.pageinfo.textContent !== text) els.pageinfo.textContent = text
 }
@@ -1093,7 +1124,10 @@ function onScroll() {
 async function loadDocument(bytes, name) {
   state.hash = await sha256Hex(bytes)
   _outlineCache = { hash: '', items: null }   // 换书了，目录缓存作废
-  const doc = await pdfjsLib.getDocument({
+  const format = readerFormat(bytes)
+  const doc = format !== 'pdf'
+    ? await (await import('./reader-ebook.js')).openEbook(bytes, name)
+    : await pdfjsLib.getDocument({
     data: bytes,
     // 这四项是 pdf.js 的"附件"，缺了不会报错，只会让整类 PDF 变成**空白页**：
     //   wasm           JBIG2 / JPEG2000 图像解码（扫描件大量使用）
@@ -1108,6 +1142,20 @@ async function loadDocument(bytes, name) {
     iccUrl: assetUrl('vendor/pdfjs/iccs/'),
   }).promise
   state.doc = doc
+  // 完整书名（2026-12）：PDF 自带的 Title 元数据通常比文件名完整（比如《置身事内.pdf》
+  // 的元数据标题是"置身事内 中国政府与经济发展……"）。取不到就回落文件名。
+  // state.name 仍是文件名——书库存档、去重都用它；引用与对话里显示的是 state.bookTitle。
+  state.bookTitle = ''
+  try {
+    const meta = typeof doc.getMetadata === 'function' ? await doc.getMetadata() : null
+    const info = meta && meta.info
+    const title = info && typeof info.Title === 'string' ? info.Title.replace(/\s+/g, ' ').trim() : ''
+    if (title) state.bookTitle = title
+  } catch {}
+  if (!state.bookTitle) state.bookTitle = state.name
+  els.pages.classList.toggle('rd-ebook-pages', !!doc.format)
+  els.box.disabled = !!doc.format
+  els.box.title = doc.format ? '电子书可直接选字翻译，无需框选识别' : '在页面上框选识别或翻译'
 
   // 用第一页的尺寸给所有页占位；每页真正渲染时会按自己的尺寸纠正
   const first = await doc.getPage(1)
@@ -1224,7 +1272,9 @@ async function loadDocument(bytes, name) {
   // 顶栏的"第 x / y 页"要立刻有位：不能等用户滚一下才出现
   updatePageInfo()
 
-  toast('已打开：' + state.name + '（' + doc.numPages + ' 页）')
+  // 电子书的 numPages 是分段数（前言、后记各算一个），不是页数：报「3 页」会让人以为
+  // 打开的是一本三页的小册子。这一句只说"打开了"，数量去看状态栏（那里也只报数字）。
+  toast(doc.format ? '已打开：' + state.name : '已打开：' + state.name + '（' + doc.numPages + ' 页）')
   if (saved && state.entries.length) toast('已恢复 ' + state.entries.length + ' 条译文的原文位置')
 }
 
@@ -1241,9 +1291,13 @@ function closeDoc() {
   io.disconnect()
   onwardRuns.clear()
   selectedOnwardRun = ''
+  lastOnwardResultInView = 0
   onwardView.reset()
+  if (state.doc?.format) state.doc.destroy()
   state.doc = null
   state.pages = []
+  state.bookTitle = ''
+  voiceSearchCache = { doc: null, promise: null, model: null }
   state.entries = []
   // 换书就换一份"已引用的段落"（下划线按书算，别把上一本的画到这一本上）
   state.refsSeen = []
@@ -1259,6 +1313,7 @@ function closeDoc() {
   clearTimeout(state.readingsTimer)
   state.readingsTimer = null
   state.pendingReadings.clear()
+  clearPendingOnwardDots()
   if (state.readingFallback) { state.readingFallback.remove(); state.readingFallback = null }
   state.pendingLocate = null   // 上一本书没画完的跳引用目标，换书后作废
   state.activeId = ''
@@ -1266,6 +1321,7 @@ function closeDoc() {
   state.revealAt = 0
   state.lastRenderError = null
   state.hash = ''
+  els.pages.classList.remove('rd-ebook-pages')
   els.pages.replaceChildren()
   els.pages.style.setProperty('--total-scale-factor', String(state.scale))
   els.pageinfo.textContent = '—'
@@ -1363,7 +1419,7 @@ setToolbar('library')
  * `showLibrary()` 原先只放回空状态就完事，这些一律留在原地。
  */
 function resetToolbarText() {
-  if (els.name) els.name.textContent = '未打开 PDF'
+  if (els.name) els.name.textContent = '未打开电子书'
   if (els.pageinfo) els.pageinfo.textContent = '—'
   if (els.status) { els.status.textContent = '书库'; els.status.style.color = '' }
   closeToc()
@@ -1480,6 +1536,7 @@ function pumpRenderQueue() {
       })
       .finally(() => {
         if (page) page.rendering = false
+        if (page) refreshAppearancePage(page)
         state.rendering--
         pumpRenderQueue()
       })
@@ -1496,12 +1553,69 @@ function sizeCanvas(p, viewport) {
   return scale
 }
 
+const appearance = window.CoReadReaderAppearance
+const readerAppearance = () => appearance.get().id
+
+for (const preset of appearance.presets) {
+  const label = document.createElement('label')
+  const input = document.createElement('input')
+  input.type = 'radio'
+  input.name = 'rd-appearance'
+  input.value = preset.id
+  const preview = document.createElement('span')
+  preview.className = 'rd-appearance-preview'
+  preview.setAttribute('aria-hidden', 'true')
+  preview.style.backgroundColor = preset.background
+  preview.style.color = preset.foreground
+  preview.textContent = 'Aa'
+  const name = document.createElement('span')
+  name.textContent = preset.name
+  label.append(input, preview, name)
+  $('rd-appearance-options').append(label)
+}
+
+// 只重画像素，不改页尺寸或文字层；选区、引用与滚动位置保持原样。
+function refreshAppearancePage(p) {
+  if (p.page?.mount) { p.appearance = readerAppearance(); return }
+  if (p.appearance === readerAppearance() || !p.rendered) return
+  p.needsRender = true
+  if (isPageNear(p, 400)) enqueueRender(p.num)
+}
+
+for (const input of document.querySelectorAll('input[name="rd-appearance"]')) {
+  input.checked = input.value === readerAppearance()
+  input.addEventListener('change', () => {
+    appearance.set(input.value, true)
+  })
+}
+window.addEventListener('coread-appearance-change', () => {
+  for (const input of document.querySelectorAll('input[name="rd-appearance"]')) input.checked = input.value === readerAppearance()
+  for (const p of state.pages) refreshAppearancePage(p)
+})
+
 function renderTaskFor(p, viewport, scale) {
-  return p.page.render({
+  p.appearance = readerAppearance()
+  const canvas = p.canvas
+  const drawingAppearance = p.appearance
+  // PDF.js 到绘制结束才把白底转成外观色。中间只露出页容器的主题底色，
+  // 不能预铺深色：深色会被 PDF.js 再转换成浅色。文字层保持原样。
+  canvas.style.visibility = 'hidden'
+  const token = {}
+  canvas.readerPaintToken = token
+  const task = p.page.render({
     canvasContext: p.canvas.getContext('2d'),
+    pageColors: p.appearance === 'original' ? null : appearance.get(),
+    // 先铺原白底再由 PDF.js 配色；预铺深色会被再次转换成浅色。
     viewport,
     transform: scale === 1 ? null : [scale, 0, 0, scale, 0, 0],
   })
+  task.promise.then(() => {
+    // 快速缩放或换色时，旧任务结束不能提前揭开正在重画的画布。
+    if (canvas.readerPaintToken === token && drawingAppearance === readerAppearance()) {
+      canvas.style.visibility = 'visible'
+    }
+  }, () => {}) // 取消/失败继续遮住半成品；原有调用方负责显示错误与重试。
+  return task
 }
 
 async function renderPage(num) {
@@ -1519,60 +1633,70 @@ async function renderPage(num) {
   p.wrap.style.height = viewport.height + 'px'
   p.wrap.classList.remove('rd-page-idle')
 
-  if (isFirstBuild) {
-    const canvas = document.createElement('canvas')
-    canvas.className = 'rd-canvas'
-    const layer = document.createElement('div')
-    layer.className = 'textLayer'
-    p.wrap.append(canvas, layer)
-    p.canvas = canvas
-    p.layer = layer
-    const label = document.createElement('div')
-    label.className = 'rd-page-num'
-    label.textContent = String(num)
-    p.wrap.appendChild(label)
-    /**
-     * 链接层（2026-11 补）：PDF 的超链接是页面上的**注释**，不是正文文字，pdf.js 画 canvas
-     * 时不会画它、文字层里也没有它。必须自己铺一层可点的盒子，否则那些蓝字只是像素。
-     * 先建空层再异步填：读注释不该拖慢正文首屏（见 buildLinkLayer）。
-     */
-    const links = document.createElement('div')
-    links.className = 'rd-links'
-    links.hidden = true
-    p.wrap.appendChild(links)
-    p.linkLayer = links
-  }
+  if (page.mount) {
+    if (isFirstBuild) {
+      p.layer = document.createElement('div')
+      p.wrap.append(p.layer)
+      p.textLayer = page.mount(p.layer, viewport, gotoPage)
+    } else p.textLayer.update({ viewport })
+    p.appearance = readerAppearance()
+    p.needsRender = false
+  } else {
+    if (isFirstBuild) {
+      const canvas = document.createElement('canvas')
+      canvas.className = 'rd-canvas'
+      const layer = document.createElement('div')
+      layer.className = 'textLayer'
+      p.wrap.append(canvas, layer)
+      p.canvas = canvas
+      p.layer = layer
+      const label = document.createElement('div')
+      label.className = 'rd-page-num'
+      label.textContent = String(num)
+      p.wrap.appendChild(label)
+      /**
+       * 链接层（2026-11 补）：PDF 的超链接是页面上的**注释**，不是正文文字，pdf.js 画 canvas
+       * 时不会画它、文字层里也没有它。必须自己铺一层可点的盒子，否则那些蓝字只是像素。
+       * 先建空层再异步填：读注释不该拖慢正文首屏（见 buildLinkLayer）。
+       */
+      const links = document.createElement('div')
+      links.className = 'rd-links'
+      links.hidden = true
+      p.wrap.appendChild(links)
+      p.linkLayer = links
+    }
 
-  const scale = sizeCanvas(p, viewport)
-  p.needsRender = false
-  state.renderCount++
-  p.renderTask = renderTaskFor(p, viewport, scale)
-  const t0 = performance.now()
-  try {
-    await p.renderTask.promise
-  } finally {
-    p.renderTask = null
-    // 记录耗时：性能问题要看数字，不靠"感觉卡"
-    p.lastRenderMs = Math.round(performance.now() - t0)
-    state.renderMs += p.lastRenderMs
-  }
+    const scale = sizeCanvas(p, viewport)
+    p.needsRender = false
+    state.renderCount++
+    p.renderTask = renderTaskFor(p, viewport, scale)
+    const t0 = performance.now()
+    try {
+      await p.renderTask.promise
+    } finally {
+      p.renderTask = null
+      // 记录耗时：性能问题要看数字，不靠"感觉卡"
+      p.lastRenderMs = Math.round(performance.now() - t0)
+      state.renderMs += p.lastRenderMs
+    }
 
-  if (isFirstBuild) {
-    const textContent = await page.getTextContent()
-    const tl = new pdfjsLib.TextLayer({ textContentSource: textContent, container: p.layer, viewport })
-    await tl.render()
-    p.textLayer = tl
-  } else if (p.textLayer) {
-    // 只改尺寸、不重建 DOM：文字节点上的 Range 与高亮因此不会失效
-    p.textLayer.update({ viewport })
-  }
+    if (isFirstBuild) {
+      const textContent = await page.getTextContent()
+      const tl = new pdfjsLib.TextLayer({ textContentSource: textContent, container: p.layer, viewport })
+      await tl.render()
+      p.textLayer = tl
+    } else if (p.textLayer) {
+      // 只改尺寸、不重建 DOM：文字节点上的 Range 与高亮因此不会失效
+      p.textLayer.update({ viewport })
+    }
 
+  }
   p.rendered = true
   // 链接层不 await：注释是"有就更好"的一层，读它失败或慢都不该拖住正文
-  if (isFirstBuild) buildLinkLayer(p).catch((e) => console.warn('[阅读器] 链接层没铺成（不影响正文）', e))
+  if (isFirstBuild && !page.mount) buildLinkLayer(p).catch((e) => console.warn('[阅读器] 链接层没铺成（不影响正文）', e))
   p.textChars = pageTextIndex(p.layer).total
   // 画布像素回读（GPU→CPU）不便宜，只在最前面几页做：状态行与"扫描件"判断只需要它
-  if (num <= 3) {
+  if (num <= 3 && p.canvas) {
     p.canvasInk = canvasInkRatio(p.canvas)
     p.canvasBlank = p.canvasInk < 0.004
   }
@@ -1695,6 +1819,7 @@ function clearLinkHover() {
     _linkHot = null
   }
   els.pages.classList.remove('is-link-hover')
+  els.pages.classList.remove('is-ref-hover')
 }
 
 /** 悬停：mousemove 一秒几十次，命中压到一帧一次；只在高亮目标变化时动 DOM */
@@ -1706,6 +1831,9 @@ function onPageLinkHover(ev) {
   _linkHotRaf = requestAnimationFrame(() => {
     _linkHotRaf = 0
     const hit = linkAtPoint(_linkPointer.x, _linkPointer.y)
+    // 与点击使用同一处文字范围判断；即使链接目标没变化，也要更新引用的小手。
+    const ref = referenceAtPoint(_linkPointer.x, _linkPointer.y)
+    els.pages.classList.toggle('is-ref-hover', !!ref)
     if (hit === _linkHot) return
     if (_linkHot) _linkHot.el.classList.remove('is-hot')
     _linkHot = hit
@@ -1835,6 +1963,7 @@ function isCanvasBlank(canvas) {
  * 扫描书的第一页常常是封面（本来就没字），只看第 1 页会误判。
  */
 function updateScanHint() {
+  if (state.doc?.format) { els.scanHint.hidden = true; return }
   const rendered = state.pages.filter((p) => p.rendered)
   if (!rendered.length) return
   const noText = rendered.every((p) => (p.textChars || 0) < 20)
@@ -1938,6 +2067,7 @@ async function setScale(next, { fromFit = false, cheap = false } = {}) {
       p.canvas.style.height = viewport.height + 'px'
     }
     if (!p.rendered) continue
+    if (p.page.mount) { p.textLayer.update({ viewport }); p.needsRender = false; continue }
 
     if (!cheap && isPageNear(p, 400)) {
       // 文字层只改尺寸、不重建 DOM：文字节点上的 Range 与高亮因此不会失效
@@ -1947,7 +2077,7 @@ async function setScale(next, { fromFit = false, cheap = false } = {}) {
       state.renderCount++
       reRendered++
       p.renderTask = renderTaskFor(p, viewport, s)
-      p.renderTask.promise.catch(() => {}).finally(() => { p.renderTask = null })
+      p.renderTask.promise.catch(() => {}).finally(() => { p.renderTask = null; refreshAppearancePage(p) })
       p.needsRender = false
     } else {
       // 便宜的路径：文字层不用管（span 按百分比定位，font-size 跟 --total-scale-factor 走，
@@ -2002,7 +2132,7 @@ async function fitWidth(cheap = false) {
   }
   const base = state.pages[0].viewport
   const unit = base.width / base.scale
-  await setScale(avail / unit, { fromFit: true, cheap })
+  await setScale(state.doc?.format ? Math.min(1, avail / unit) : avail / unit, { fromFit: true, cheap })
   state.fitWidth = true
 }
 
@@ -2333,7 +2463,7 @@ function hideTip() { els.tip.hidden = true }
  */
 function bookNameForModel() {
   return String(state.name || '')
-    .replace(/\.pdf$/i, '')
+    .replace(/\.(pdf|epub|mobi)$/i, '')
     .replace(/\s*--\s*[0-9a-f]{16,}\s*--\s*.*$/i, '')
     .trim()
 }
@@ -2446,7 +2576,7 @@ async function referenceSelection() {
       url: 'reader://' + state.hash + (state.name ? '#' + state.name : ''),
       pageTitle: state.name,
       bookId: readerBookId(state.hash),
-      bookTitle: state.name || '',
+      bookTitle: state.bookTitle || state.name || '',
     })
   } catch (e) {
     res = { ok: false, error: { message: String((e && e.message) || e) } }
@@ -2464,6 +2594,201 @@ async function referenceSelection() {
     toast('设为引用失败：' + ((res && res.error && res.error.message) || '原因未知'), true)
   }
   return res || { ok: false }
+}
+
+// ── 语音找原文并设为引用（懒人模式，2026-12）──────────────────────────────────
+/**
+ * 整本书的检索文字：只有当前页附近没找到时才调用，首次逐页 getTextContent，
+ * 之后复用；换书后自动作废。同一本书同时被问两次时共用同一个 Promise，不重复解析。
+ */
+function getVoiceSearchModel() {
+  const doc = state.doc
+  if (!doc || doc.format) return Promise.resolve(null)
+  if (voiceSearchCache.doc === doc) {
+    if (voiceSearchCache.model) return Promise.resolve(voiceSearchCache.model)
+    if (voiceSearchCache.promise) return voiceSearchCache.promise
+  }
+  const promise = collectSearchBook(doc, () => state.doc === doc).then((model) => {
+    if (state.doc === doc) voiceSearchCache = { doc, promise: null, model }
+    return model
+  }).catch((e) => {
+    if (voiceSearchCache.doc === doc) voiceSearchCache = { doc: null, promise: null, model: null }
+    throw e
+  })
+  voiceSearchCache = { doc, promise, model: null }
+  return promise
+}
+
+/**
+ * 当前页附近几页的检索文字（±2 页）。只取这几页的文字层，代价很小；
+ * 语音提到的大多是眼前或刚翻过的段落，先用这份找，找不到再整本找。
+ */
+async function getNearbyVoiceSearchModel(current) {
+  const doc = state.doc
+  if (!doc || doc.format) return null
+  const cur = Math.max(1, Math.trunc(Number(current) || 1))
+  const from = Math.max(1, cur - 2)
+  const to = Math.min(doc.numPages, cur + 2)
+  const model = await collectSearchBook(doc, () => state.doc === doc, { from, to })
+  return model && !model.cancelled ? model : null
+}
+
+/** 一组锚点 → 可读原文（已渲染走文字层，没渲染现取 pdf.js 文字；都有空格修正）。 */
+async function textOfAnchors(anchors) {
+  const parts = []
+  for (const a of anchors || []) {
+    const src = await pageTextAt(a.page)
+    if (!src) continue
+    const t = src.slice(a.start, a.end)
+    if (t) parts.push(t)
+  }
+  return joinSlices(parts)
+}
+
+/**
+ * 把语音匹配到的字面范围扩到它所在的整句。
+ *
+ * 为什么不能只信匹配窗口：语音只说/模糊记得半句时，Dice 分数最高的往往就是那一小段，
+ * 于是书页上只划出"有一对年轻情侣，"这种几字碎片。这里在原句所在页的 raw 文本里
+ * 找句首/句尾，把首段往前扩、末段往后扩；跨页时中间段保持不动。
+ */
+async function expandQuoteAnchors(anchors) {
+  const list = (Array.isArray(anchors) ? anchors : [])
+    .map((a) => ({ page: a.page, start: a.start, end: a.end }))
+  if (!list.length) return list
+  const first = list[0]
+  const last = list[list.length - 1]
+  const rawOf = async (num) => {
+    const src = await pageTextAt(num)
+    return src ? String(src.raw || '') : ''
+  }
+  try {
+    if (first.page === last.page) {
+      const raw = await rawOf(first.page)
+      if (raw) {
+        const r = expandRangeToSentence(raw, first.start, first.end)
+        first.start = r.start
+        first.end = r.end
+      }
+      return list
+    }
+    const rawFirst = await rawOf(first.page)
+    if (rawFirst) {
+      const r = expandRangeToSentence(rawFirst, first.start, first.end, { forward: false })
+      first.start = r.start
+    }
+    const rawLast = await rawOf(last.page)
+    if (rawLast) {
+      const r = expandRangeToSentence(rawLast, last.start, last.end, { backward: false })
+      last.end = r.end
+    }
+  } catch {}
+  return list
+}
+
+/** 把一段已定位的原文报给共读侧、设为当前引用，并在本地立即画线。 */
+async function setVoiceReference(source, anchors) {
+  const context = await contextAround(anchors)
+  let res
+  try {
+    res = await callBackground({
+      action: 'setTranslationRef',
+      original: source,
+      ...(context ? { context } : {}),
+      url: 'reader://' + state.hash + (state.name ? '#' + state.name : ''),
+      pageTitle: state.name,
+      bookId: currentBookId(),
+      bookTitle: state.bookTitle || state.name || '',
+    })
+  } catch (e) {
+    res = { ok: false, error: { message: String((e && e.message) || e) } }
+  }
+  if (res && res.ok) {
+    // 与划词「设为引用」同一条乐观更新：书页绿线立刻出现，不等 SSE 回来
+    rememberRef({ source, translation: '', kind: 'text', anchors }, '')
+    scheduleSave()
+  }
+  return res || { ok: false }
+}
+
+/**
+ * 语音内容 → 书里最像的一段 → 设为引用（返回给侧栏，让它在自动发送前选中）。
+ * 只处理有文字层的 PDF：没有文字层的页整本检索串为空/极短，findApproximateText 会报 no-text。
+ */
+async function voiceQuote(msg) {
+  const rid = String((msg && msg.requestId) || '')
+  if (!rid) return voiceQuoteNow(msg)
+  const seen = voiceQuoteRequests.get(rid)
+  if (seen) return seen.result || seen.promise
+  const promise = voiceQuoteNow(msg).then((result) => {
+    const now = Date.now()
+    for (const [k, v] of voiceQuoteRequests) {
+      if (now - v.at > 60000) voiceQuoteRequests.delete(k)
+    }
+    voiceQuoteRequests.set(rid, { at: now, result })
+    while (voiceQuoteRequests.size > 12) voiceQuoteRequests.delete(voiceQuoteRequests.keys().next().value)
+    return result
+  }, (err) => {
+    voiceQuoteRequests.delete(rid)
+    throw err
+  })
+  voiceQuoteRequests.set(rid, { at: Date.now(), promise })
+  return promise
+}
+
+async function voiceQuoteNow(msg) {
+  const transcript = String((msg && msg.transcript) || '').trim()
+  if (!transcript) return { ok: false, found: false, error: { message: '没有语音内容' } }
+  if (!hasBook()) return { ok: true, found: false, reason: 'no-book' }
+  if (state.doc.format) return { ok: true, found: false, reason: 'not-pdf' }
+  const cur = currentPage()
+  let hit = null
+  // 先只搜当前页附近几页：语音引用的大多是眼前这一段，不必每次解析整本书
+  try {
+    const near = await getNearbyVoiceSearchModel(cur)
+    if (near) {
+      hit = findApproximateText(near, transcript, { preferPages: [cur] })
+      // 附近没有才回退整本；附近已经"有但分不清"（ambiguous）就按歧义处理，不再扩大范围
+      if (!hit.found && hit.reason !== 'missing' && hit.reason !== 'no-text') {
+        return { ok: true, found: false, reason: hit.reason }
+      }
+    }
+  } catch {}
+  if (!hit || !hit.found) {
+    let model
+    try {
+      model = await getVoiceSearchModel()
+    } catch (e) {
+      return { ok: true, found: false, reason: 'search-failed', detail: String((e && e.message) || e) }
+    }
+    if (!model || model.cancelled) return { ok: true, found: false, reason: 'cancelled' }
+    hit = findApproximateText(model, transcript, { preferPages: [cur] })
+  }
+  if (!hit.found) return { ok: true, found: false, reason: hit.reason }
+
+  // 命中的窗口常常只是半句：先扩到所在整句，再拿它当引用
+  const anchors = await expandQuoteAnchors(hit.anchors)
+  const source = String(await textOfAnchors(anchors)).trim()
+  if (!source) return { ok: true, found: false, reason: 'empty-source' }
+
+  const res = await setVoiceReference(source, anchors)
+  if (!res.ok) return { ok: false, found: false, error: res.error || { message: '设为引用失败' } }
+
+  // 就在当前页：闪一下定位标记让用户看见机器划到哪；不在当前页就不抢滚动位置
+  if (anchors.some(a => a.page === cur)) scrollToAnchor(anchors[0], anchors)
+  return {
+    ok: true,
+    found: true,
+    quote: {
+      bookId: currentBookId(),
+      bookTitle: state.bookTitle || state.name || '',
+      selectedText: source,
+      sourceUrl: 'reader://' + state.hash + (state.name ? '#' + state.name : ''),
+      anchors,
+      page: anchors[0].page,
+      score: hit.score,
+    },
+  }
 }
 
 // ── 框选识别 / 翻译（扫描件 / 图片页）──────────────────────────────────────────
@@ -2486,6 +2811,7 @@ async function referenceSelection() {
  * ⚠️ Alt+S 保持一次性：快捷键是"来一下就走"的手势，按完还要再按一次才退出反而别扭。
  */
 function startBoxSelect(opts) {
+  if (state.doc?.format) { toast('电子书可直接选中文字翻译'); return }
   if (!state.doc) { toast('请先打开 PDF', true); return }
   /**
    * `oneShot`：框完一处就自动退出。只有快捷键（Alt+S）用它——
@@ -2689,6 +3015,23 @@ function cropCanvas(canvas, frac) {
   return out.toDataURL('image/png')
 }
 
+// 外观会改变画布像素。识别和翻译另画原色页，用完释放，不长期保留双份画布。
+async function cropOriginalPage(p, frac) {
+  if (p.appearance === 'original' && !p.renderTask && !p.needsRender) return cropCanvas(p.canvas, frac)
+  const canvas = document.createElement('canvas')
+  const viewport = p.page.getViewport({ scale: state.scale })
+  const scale = bitmapScaleFor(viewport)
+  canvas.width = Math.max(1, Math.floor(viewport.width * scale))
+  canvas.height = Math.max(1, Math.floor(viewport.height * scale))
+  try {
+    await p.page.render({
+      canvasContext: canvas.getContext('2d'), viewport,
+      transform: scale === 1 ? null : [scale, 0, 0, scale, 0, 0],
+    }).promise
+    return cropCanvas(canvas, frac)
+  } finally { canvas.width = canvas.height = 0 }
+}
+
 async function translateRegion(pageEl, frac) {
   const num = Number(pageEl.dataset.page)
   const p = state.pages[num - 1]
@@ -2701,7 +3044,7 @@ async function translateRegion(pageEl, frac) {
 
   let dataUrl
   try {
-    dataUrl = cropCanvas(p.canvas, frac)
+    dataUrl = await cropOriginalPage(p, frac)
   } catch (e) {
     toast('裁图失败：' + ((e && e.message) || e), true)
     return
@@ -2772,7 +3115,7 @@ async function recognizeRegionText(pageEl, frac) {
 
   let dataUrl
   try {
-    dataUrl = cropCanvas(p.canvas, frac)
+    dataUrl = await cropOriginalPage(p, frac)
   } catch (e) {
     toast('裁图失败：' + ((e && e.message) || e), true)
     return
@@ -2854,7 +3197,7 @@ function notesSnapshot() {
     // bookId 是共读侧 ID（见 readerBookId）：侧栏的译文对照、引用归属都按它走，
     // 不是每处各自用 hash 拼一遍。
     book: hasBook()
-      ? { bookId: currentBookId(), hash: state.hash, name: state.name }
+      ? { bookId: currentBookId(), hash: state.hash, name: state.name, bookTitle: state.bookTitle || state.name }
       : null,
     // notify：这份快照要不要顺带把侧栏的"当前书"切过来。只有**换书**（打开/切换/关掉
     // 一份 PDF）才置真，"翻页/翻译出条新译文"这类同步不置 —— 否则每次滚动都会把侧栏
@@ -3529,16 +3872,196 @@ async function deleteOnwardResult(reading) {
  * 侧栏的 reply-comments 会消费 readingComment:* 这类键（与代读结果页同一套通道），
  * 用户随后在侧栏提问时，这条注释连同原文一起发给主程序。
  */
-async function addOnwardToConversation({ messageId, text, startOffset, endOffset, sourceText }) {
+// ── 代读结果「添加到对话」的就地备注框 ──────────────────────────────────────
+// 点按钮后在按钮旁弹一个小输入框（和侧栏里给 AI 回复写备注的是同一个样子），
+// 备注可选；取消就不加入，避免只写进侧栏却没有地方写想法。
+let remarkPop = null, remarkInput = null, remarkMic = null, remarkResolve = null
+let remarkVoiceTabId = null, remarkVoicePort = null, remarkVoiceHeartbeat = null
+try { chrome.tabs.getCurrent()?.then?.(tab => { remarkVoiceTabId = tab?.id ?? null }).catch?.(() => {}) } catch {}
+
+function ensureRemarkPop() {
+  if (remarkPop) return remarkPop
+  const pop = document.createElement('div')
+  pop.className = 'rd-comment-pop'
+  pop.hidden = true
+  pop.setAttribute('role', 'dialog')
+  pop.setAttribute('aria-modal', 'true')
+  pop.setAttribute('aria-label', '添加到对话')
+  pop.innerHTML = '<textarea id="rd-comment-input" rows="2" placeholder="添加可选评论…" aria-label="评论内容"></textarea>'
+    + '<div class="rd-comment-actions">'
+    + '<button type="button" class="rd-comment-mic" aria-label="语音输入" title="语音输入">'
+    + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></svg>'
+    + '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden><rect x="6" y="6" width="12" height="12" rx="2"/></svg>'
+    + '</button>'
+    + '<span id="speech-mic-status" class="rd-comment-voice-status" hidden><span role="status"></span><span aria-hidden="true"></span></span>'
+    + '<span class="rd-comment-gap"></span>'
+    + '<button type="button" class="rd-comment-cancel">取消</button>'
+    + '<button type="button" class="rd-comment-save">添加到对话</button>'
+    + '</div>'
+  document.body.appendChild(pop)
+  remarkPop = pop
+  remarkInput = pop.querySelector('textarea')
+  remarkMic = pop.querySelector('.rd-comment-mic')
+  pop.querySelector('.rd-comment-cancel').addEventListener('click', () => closeRemarkPop(null))
+  pop.querySelector('.rd-comment-save').addEventListener('click', () => closeRemarkPop(remarkInput.value.trim()))
+  remarkMic.addEventListener('click', startRemarkVoiceButton)
+  remarkInput.addEventListener('keydown', event => {
+    event.stopPropagation()
+    if (event.key === 'Escape') { event.preventDefault(); closeRemarkPop(null) }
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault(); closeRemarkPop(remarkInput.value.trim())
+    }
+  })
+  document.addEventListener('pointerdown', event => {
+    if (pop.hidden || pop.contains(event.target)) return
+    closeRemarkPop(null)
+  }, true)
+  return pop
+}
+
+function resetRemarkVoice() {
+  if (remarkVoicePort) { try { remarkVoicePort.disconnect() } catch {} remarkVoicePort = null }
+  if (remarkVoiceHeartbeat) { clearInterval(remarkVoiceHeartbeat); remarkVoiceHeartbeat = null }
+}
+
+function syncRemarkVoiceModal() {
+  const open = !!(remarkPop && !remarkPop.hidden)
+  if (!open) { resetRemarkVoice(); return }
+  // 心跳跟「弹窗还开着」绑定，不跟连接绑定：后台休眠/重载会把长连接掐断，
+  // 只在已连上的端口上发消息，弹窗开久后快捷键就再也不会落到这里（退回侧栏输入框）。
+  if (!remarkVoiceHeartbeat) remarkVoiceHeartbeat = setInterval(syncRemarkVoiceModal, 20000)
+  if (!remarkVoicePort) {
+    try {
+      remarkVoicePort = chrome.runtime.connect({ name: 'coread-voice-modal' })
+      remarkVoicePort.onMessage.addListener(msg => {
+        if (msg?.action === 'start') startRemarkVoiceShortcut()
+        else if (msg?.action === 'blocked') toast('这里没有可输入文字的地方', true)
+      })
+      remarkVoicePort.onDisconnect.addListener(() => { remarkVoicePort = null })
+    } catch { remarkVoicePort = null }
+  }
+  // tabId 只是给后台的备用线索：内嵌 iframe 里 chrome.tabs.getCurrent() 可能拿不到编号，
+  // 后台会优先用端口自带的 sender.tab，所以这里拿不到也照样登记。
+  try { remarkVoicePort?.postMessage({ tabId: remarkVoiceTabId, hasField: true }) } catch {}
+}
+/** 选段后的「AI 代读」确认框（rd-reading-pop）也能接语音：它是非模态小浮窗，
+ *  自己声明 aria-modal="false" 不挡其他操作；但语音仍要先落到它（见 voice-focus.js 的 data-voice-modal）。 */
+let readingVoicePort = null, readingVoiceHeartbeat = null
+function resetReadingVoice() {
+  if (readingVoicePort) { try { readingVoicePort.disconnect() } catch {} readingVoicePort = null }
+  if (readingVoiceHeartbeat) { clearInterval(readingVoiceHeartbeat); readingVoiceHeartbeat = null }
+}
+function readingVoiceOpen() {
+  return !!(els.readingPop && !els.readingPop.hidden)
+}
+function syncReadingVoiceModal() {
+  if (!readingVoiceOpen()) { resetReadingVoice(); return }
+  if (!readingVoiceHeartbeat) readingVoiceHeartbeat = setInterval(syncReadingVoiceModal, 20000)
+  if (!readingVoicePort) {
+    try {
+      readingVoicePort = chrome.runtime.connect({ name: 'coread-voice-modal' })
+      readingVoicePort.onMessage.addListener(msg => {
+        if (msg?.action === 'start') startReadingVoiceShortcut()
+        else if (msg?.action === 'blocked') toast('这里没有可输入文字的地方', true)
+      })
+      readingVoicePort.onDisconnect.addListener(() => { readingVoicePort = null })
+    } catch { readingVoicePort = null }
+  }
+  try { readingVoicePort?.postMessage({ tabId: remarkVoiceTabId, hasField: true }) } catch {}
+}
+/** 确认框里的语音按钮：直接录进「补充要求」文本框。 */
+function startReadingVoiceButton() {
+  if (!readingVoiceOpen()) return
+  if (typeof localSpeech === 'undefined') { toast('语音输入没有加载，请刷新阅读器后重试', true); return }
+  const button = document.getElementById('rd-reading-pop-mic')
+  if (!button) return
+  void localSpeech.microphone(els.readingPopIntent, button, { statusId: 'rd-reading-pop-voice-status' })
+}
+/** 全局语音快捷键：确认框开着时，语音优先落进它的「补充要求」。 */
+function startReadingVoiceShortcut() {
+  if (!readingVoiceOpen()) return
+  if (typeof localSpeech === 'undefined') { toast('语音输入没有加载，请刷新阅读器后重试', true); return }
+  const picker = typeof CoreadVoiceFocus !== 'undefined' ? CoreadVoiceFocus : null
+  const target = picker?.pick?.(() => null, { allowed: el => el.id === 'rd-reading-pop-intent' })
+  if (!target || target.barrier || !target.input) { toast('这里没有可输入文字的地方', true); return }
+  if (!target.modal) return
+  const button = document.getElementById('rd-reading-pop-mic')
+  if (!button) return
+  void localSpeech.microphone(target.input, button, { statusId: 'rd-reading-pop-voice-status' })
+}
+/** 弹窗里的语音按钮：直接录进这个评论框，不再绕「猜哪个框」的那套查找。 */
+function startRemarkVoiceButton() {
+  if (!remarkPop || remarkPop.hidden || !remarkMic || !remarkInput) return
+  if (typeof localSpeech === 'undefined') { toast('语音输入没有加载，请刷新阅读器后重试', true); return }
+  // 正在录音时再点一次是「结束并识别」，不是取消；取消只留给关闭弹窗。
+  // localSpeech.microphone 自己会处理 recording → stop() 的切换。
+  void localSpeech.microphone(remarkInput, remarkMic)
+}
+
+/** 全局语音快捷键：从最上层弹窗里找文本框，这里只有我们的评论框。 */
+function startRemarkVoiceShortcut() {
+  if (!remarkPop || remarkPop.hidden || !remarkMic) return
+  if (typeof localSpeech === 'undefined') { toast('语音输入没有加载，请刷新阅读器后重试', true); return }
+  const picker = typeof CoreadVoiceFocus !== 'undefined' ? CoreadVoiceFocus : null
+  const target = picker?.pick?.(() => null, { allowed: el => el.id === 'rd-comment-input' })
+  if (!target || target.barrier || !target.input) { toast('这里没有可输入文字的地方', true); return }
+  if (!target.modal) return
+  void localSpeech.microphone(target.input, remarkMic)
+}
+
+function placeRemarkPop(anchor) {
+  const pop = ensureRemarkPop()
+  pop.hidden = false
+  const rect = anchor?.getBoundingClientRect?.() || { left: innerWidth / 2, top: innerHeight / 2, bottom: innerHeight / 2 }
+  const width = pop.offsetWidth || 300
+  const height = pop.offsetHeight || 104
+  const left = Math.max(8, Math.min(rect.left, innerWidth - width - 8))
+  let top = rect.top - height - 10
+  if (top < 8) top = Math.min(innerHeight - height - 8, (rect.bottom || rect.top) + 10)
+  pop.style.left = Math.round(left) + 'px'
+  pop.style.top = Math.round(Math.max(8, top)) + 'px'
+}
+
+function closeRemarkPop(value) {
+  if (!remarkPop) return
+  if (!remarkPop.hidden) {
+    if (typeof localSpeech !== 'undefined' && remarkMic?.dataset.state === 'recording') localSpeech.cancel()
+    remarkPop.hidden = true
+    syncRemarkVoiceModal()
+  }
+  const resolve = remarkResolve
+  remarkResolve = null
+  if (resolve) resolve(value)
+}
+
+function askRemark(anchor) {
+  return new Promise(resolve => {
+    if (remarkResolve) { const previous = remarkResolve; remarkResolve = null; previous(null) }
+    ensureRemarkPop()
+    remarkInput.value = ''
+    remarkResolve = resolve
+    placeRemarkPop(anchor)
+    remarkInput.focus()
+    syncRemarkVoiceModal()
+  })
+}
+
+async function addOnwardToConversation({ messageId, text, startOffset, endOffset, sourceText, sourceFormat, sourceUnitId, anchor }) {
   const bookId = currentBookId()
   if (!bookId) throw Error('请先打开一本书')
   if (!Number.isSafeInteger(Number(messageId))) throw Error('结果还没保存好，请稍等一秒再试')
+  const comment = await askRemark(anchor)
+  if (comment === null) return false
+  if (currentBookId() !== bookId) return false
   const id = 'rc_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
+  const format = sourceFormat === 'onward-source-v1' ? sourceFormat : 'onward-handoff-v1'
   await chrome.storage.local.set({ ['readingComment:' + id]: { conversation: bookId, annotation: {
-    id, text, comment: '',
-    source: { messageId: Number(messageId), startOffset, endOffset, text: sourceText, format: 'onward-handoff-v1' },
+    id, text, comment,
+    source: { messageId: Number(messageId), startOffset, endOffset, text: sourceText, format,
+      ...(format === 'onward-source-v1' ? { sourceUnitId: Number(sourceUnitId) } : {}) },
   } } })
-  toast('已加入侧栏待发送注释，可在侧栏写一句想法')
+  toast(comment ? '已加入侧栏待发送注释，并带上你的备注' : '已加入侧栏待发送注释')
+  return true
 }
 const onwardRuns = new Map()
 let selectedOnwardRun = ''
@@ -3555,7 +4078,6 @@ const onwardView = createOnwardProgress({
   onDelete: deleteOnwardResult, onError: message => toast(message, true),
   onAddToConversation: addOnwardToConversation,
   getPage: page => state.pages[page - 1], resolveAnchor,
-  onResume: anchors => { if (anchors?.length) scrollToAnchor(anchors[0], anchors) },
   // 页边轨道/起点小旗被点：读到哪儿就带用户看哪儿（2026-12-10 用户要的"点线即到"）
   onJump: anchor => { if (anchor) scrollToAnchor(anchor) },
   // 打开历史自有代读的结果卡时，让阅读器把页边所有已完成读数重画一遍
@@ -3569,6 +4091,8 @@ const onwardView = createOnwardProgress({
 })
 function updateOnwardRun(data) {
   if (!data || data.bookId !== currentBookId()) return
+  // 真正的进度到了，先把提交时那颗「等待中」圆点撤掉，避免和进度自己的起点圆点重合。
+  if (data.turnTs) clearPendingOnwardDot(Number(data.turnTs))
   const existing = onwardRuns.get(data.runId)
   if (existing && existing.updatedAt > data.updatedAt) return
   const finished = ['done', 'stopped', 'error'].includes(data.phase)
@@ -3589,6 +4113,53 @@ async function restoreOnwardProgress() {
     const data = await receiverJson('/onward-progress?all&bookId=' + encodeURIComponent(bookId))
     for (const run of Array.isArray(data) ? data : [data]) updateOnwardRun(run)
   } catch {}
+}
+
+// ── 滚动到哪条自主代读的范围，就切到哪条的结果 ──────────────────────────────
+let lastOnwardResultInView = 0
+let onwardScrollSpyFrame = 0
+
+/** 视口中线落在哪条已完成自主代读的覆盖范围里；同时有多条时取范围最窄的那条。 */
+function onwardReadingAtViewportCenter() {
+  if (!hasBook() || activeOnwardRuns().length) return null
+  const box = els.scroll?.getBoundingClientRect?.()
+  if (!box || !(box.height > 0)) return null
+  const y = box.top + box.height / 2
+  let best = null
+  for (const reading of state.onwardHistory) {
+    let top = Infinity
+    let bottom = -Infinity
+    for (const anchor of reading.anchors || []) {
+      const range = resolveAnchor(anchor)
+      let rects = []
+      try { rects = Array.from(range?.getClientRects?.() || []) } catch {}
+      for (const rect of rects) {
+        if (!(rect.width > 0 && rect.height > 0)) continue
+        if (rect.top < top) top = rect.top
+        if (rect.bottom > bottom) bottom = rect.bottom
+      }
+    }
+    if (!(bottom > top) || y < top || y > bottom) continue
+    const span = bottom - top
+    if (!best || span < best.span) best = { reading, span }
+  }
+  return best?.reading || null
+}
+
+function syncOnwardResultToScroll() {
+  onwardScrollSpyFrame = 0
+  if (!hasBook()) return
+  const reading = onwardReadingAtViewportCenter()
+  if (!reading) { lastOnwardResultInView = 0; return }
+  const id = Number(reading.id)
+  if (!id || id === lastOnwardResultInView) return
+  lastOnwardResultInView = id
+  onwardView.openSaved(reading)
+}
+
+function scheduleOnwardResultByScroll() {
+  if (onwardScrollSpyFrame) return
+  onwardScrollSpyFrame = requestAnimationFrame(syncOnwardResultToScroll)
 }
 
 function removeReadingMarks(id) {
@@ -3735,6 +4306,47 @@ function drawPendingReadingTask(pending) {
     readingLayerOf(group.page).appendChild(wrap)
     alignFlagConnector(wrap, group.top, rect)
   }
+}
+
+/**
+ * 自主代读刚提交、主程序还没推来进度时先画的起点圆点。
+ * 以前这里借用选段代读那套「闭合虚线括号 + 准备中」，会和自主代读自己的开口实线轨道叠在一起。
+ */
+function clearPendingOnwardDot(timestamp) {
+  const key = Number(timestamp)
+  const entry = state.pendingOnwardDots.get(key)
+  if (!entry) return
+  clearTimeout(entry.timer)
+  entry.el?.remove()
+  state.pendingOnwardDots.delete(key)
+}
+
+function clearPendingOnwardDots() {
+  for (const key of [...state.pendingOnwardDots.keys()]) clearPendingOnwardDot(key)
+}
+
+function drawPendingOnwardDot(anchors, timestamp) {
+  const key = Number(timestamp)
+  if (!key || !Array.isArray(anchors) || !anchors.length) return
+  clearPendingOnwardDot(key)
+  const anchor = anchors[0]
+  const page = state.pages[Number(anchor?.page) - 1]
+  const range = resolveAnchor(anchor)
+  if (!page || !range) return
+  let rect = null
+  try { rect = Array.from(range.getClientRects()).find(r => r.width > 0 && r.height > 0) || null } catch {}
+  if (!rect) return
+  const pageRect = page.wrap.getBoundingClientRect()
+  const left = rect.left - pageRect.left
+  const top = rect.top - pageRect.top
+  const dot = document.createElement('span')
+  dot.className = 'rd-ai-dot'
+  dot.setAttribute('aria-hidden', 'true')
+  dot.style.left = pagePercentClamp(left, pageRect, -35, 0, 'width') || Math.max(0, Math.round(left) - 35) + 'px'
+  dot.style.top = pagePercentOffset(Math.round(top), pageRect, -4) || (Math.round(top) - 4) + 'px'
+  page.wrap.appendChild(dot)
+  const timer = setTimeout(() => clearPendingOnwardDot(key), 60000)
+  state.pendingOnwardDots.set(key, { el: dot, timer })
 }
 
 
@@ -4084,12 +4696,24 @@ function renderReadingMarks() {
  * 起点旁的「AI 代读结果 · 查看」小旗，点它打开那一条的结果卡。
  * 当前正由页边进度画的那条要跳过（由 marksResultId 告知），否则同一范围会画两遍。
  */
+/** 这条自主代读覆盖范围最前面的一小段原文，给页边小旗做辨识。 */
+function readingStartSnippet(anchors, max = 14) {
+  for (const anchor of anchors || []) {
+    const range = resolveAnchor(anchor)
+    let text = ''
+    try { text = String(range?.toString?.() || '').replace(/\s+/g, '') } catch {}
+    if (text) return text.length > max ? text.slice(0, max) + '…' : text
+  }
+  return ''
+}
+
 function renderOnwardHistory() {
   const activeId = Number(onwardView.marksResultId?.() || 0)
   for (const reading of state.onwardHistory) {
     if (Number(reading.id) === activeId) continue
     const groups = readingPageGroups(reading)
     if (!groups.length) continue
+    const snippet = readingStartSnippet(reading.anchors)
     const openSaved = (event) => {
       event?.preventDefault?.()
       event?.stopPropagation?.()
@@ -4128,9 +4752,13 @@ function renderOnwardHistory() {
       const flag = document.createElement('button')
       flag.type = 'button'
       flag.className = 'rd-ai-flag is-result is-history'
-      flag.title = '查看这条自主代读结果'
+      flag.title = '查看这条自主代读结果' + (snippet ? ' · ' + snippet : '')
       flag.setAttribute('aria-label', '查看这条自主代读结果')
-      flag.innerHTML = '<b>AI 代读结果</b><span>查看</span>'
+      const flagLabel = document.createElement('b')
+      flagLabel.textContent = 'AI 代读结果'
+      const flagSpan = document.createElement('span')
+      flagSpan.textContent = snippet ? '从「' + snippet + '」' : '查看'
+      flag.append(flagLabel, flagSpan)
       flag.addEventListener('click', openSaved)
       wrap.appendChild(flag)
       placeAiFlag(wrap, flag, {
@@ -4358,7 +4986,59 @@ function pointInSelection(x, y) {
  *   · 刚划完词还留着选区（用户是在选字，不是在点译文）
  *   · 点在浮标/面板/按钮上（那些元素自己有事要做）
  */
+let refDeleteMenu = null
+function closeRefDeleteMenu() {
+  refDeleteMenu?.remove()
+  refDeleteMenu = null
+}
+
+function referenceAtPoint(x, y) {
+  for (const ref of refsSeen()) {
+    const mark = (state.refMarks || []).find(m => compactRefText(m.text) === compactRefText(ref.selectedText))
+    const anchors = ref.anchors?.length ? ref.anchors : mark?.anchors || []
+    for (const anchor of anchors) {
+      const range = resolveAnchor(anchor)
+      if (!range) continue
+      for (const rect of range.getClientRects()) {
+        if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) return ref
+      }
+    }
+  }
+  return null
+}
+
+function showRefDeleteMenu(ref, x, y) {
+  closeRefDeleteMenu()
+  const menu = document.createElement('div')
+  menu.className = 'rd-ref-delete-menu'
+  menu.setAttribute('role', 'group')
+  menu.setAttribute('aria-label', '引用操作')
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.textContent = '删除引用'
+  button.addEventListener('click', async () => {
+    button.disabled = true
+    try {
+      const result = await chrome.runtime.sendMessage({ action: 'readerDeleteReference', ref: { ...ref, bookId: ref.bookId || currentBookId() } })
+      if (result?.ok) { forgetRefLocal(ref.selectedText); toast('已删除引用') }
+      else if (!result) toast('请打开 CoRead 侧栏后删除引用', true)
+    } catch { toast('请打开 CoRead 侧栏后删除引用', true) }
+    closeRefDeleteMenu()
+  })
+  menu.append(button)
+  document.body.append(menu)
+  const rect = menu.getBoundingClientRect()
+  menu.style.left = Math.max(8, Math.min(x, innerWidth - rect.width - 8)) + 'px'
+  menu.style.top = Math.max(8, Math.min(y + 8, innerHeight - rect.height - 8)) + 'px'
+  refDeleteMenu = menu
+  button.focus({ preventScroll: true })
+}
+document.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeRefDeleteMenu() })
+document.addEventListener('scroll', closeRefDeleteMenu, true)
+
 function onReaderClick(ev) {
+  if (ev.target?.closest?.('.rd-ref-delete-menu')) return
+  closeRefDeleteMenu()
   if (state.boxMode) return
   if (state.boxChoice) return
   if (ev.button !== 0) return
@@ -4367,6 +5047,8 @@ function onReaderClick(ev) {
   const sel = window.getSelection()
   if (sel && !sel.isCollapsed && String(sel.toString() || '').trim()) return
   if (els.scroll.contains(el)) clearLocateHighlight()
+  const ref = referenceAtPoint(ev.clientX, ev.clientY)
+  if (ref) { showRefDeleteMenu(ref, ev.clientX, ev.clientY); return }
   const hit = entryAtPoint(ev.clientX, ev.clientY)
   if (!hit) return
   requestNotesOpen()
@@ -4546,7 +5228,7 @@ async function setAsReference(entry, quote) {
     url: 'reader://' + state.hash + (state.name ? '#' + state.name : ''),
     pageTitle: state.name,
     bookId: readerBookId(state.hash),   // 共读侧 ID：后台据此定书、接收端据此归属
-    bookTitle: state.name || '',
+    bookTitle: state.bookTitle || state.name || '',
   })
   if (res && res.ok) {
     toast('已设为引用')
@@ -4583,6 +5265,8 @@ async function onReaderCommand(msg) {
     // msg.quote = 用户在侧栏译文里划出来的那一段（见 reader-notes.js 的划选共读）
     return await setAsReference(e, msg.quote)
   }
+  // 语音找原文（懒人模式）：成功时自己完成"设为引用"，只把结果回给侧栏
+  if (type === 'voiceQuote') return await voiceQuote(msg)
   if (type === 'retranslate') return await retranslateEntry(msg.id, msg.text)
   // 精译（2026-10-24）：开思考重译，慢但更准；toggle 在快速版/精译版之间切换
   if (type === 'precise') return await preciseTranslateEntry(msg.id)
@@ -5026,6 +5710,7 @@ function readerBookInfo() {
       bookId: currentBookId(),
       hash: state.hash,
       name: state.name,
+      bookTitle: state.bookTitle || state.name,
       page: currentPage(),
       total: bookTotal(),
     },
@@ -5237,6 +5922,8 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
      */
     // 多本书同时开着时，让正确的阅读器回答，避免另一页抢先回报失败。
     if (msg.type === 'locate' && msg.bookId && msg.bookId !== currentBookId()) return
+    // 语音找原文同样是"当前这本"的事：不是这本书的阅读器不响应（否则会抢答）
+    if (msg.type === 'voiceQuote' && msg.bookId && msg.bookId !== currentBookId()) return
     if (msg.id && ENTRY_SCOPED_COMMANDS.has(msg.type) && !state.entries.some((e) => e.id === msg.id)) return
     // ⚠️ 必须带 catch：onReaderCommand 里一旦抛错（不是 return ok:false），
     // Promise 会静默 reject，sendResponse 永不执行 —— 后台的 await 只能超时，
@@ -5443,7 +6130,9 @@ function readingPopSetMode(mode) {
 
 function closeReadingPopover() {
   if (!els.readingPop || els.readingPop.hidden) return
+  if (typeof localSpeech !== 'undefined' && document.getElementById('rd-reading-pop-mic')?.dataset.state === 'recording') localSpeech.cancel()
   els.readingPop.hidden = true
+  syncReadingVoiceModal()
   const focus = _readingPop?.returnFocus
   _readingPop = null
   if (focus && document.contains(focus)) focus.focus({ preventScroll: true })
@@ -5484,6 +6173,7 @@ function openReadingPopover(hit, selectedText, rect) {
   els.readingPop.hidden = false
   positionReadingPopover(rect)
   els.readingPopIntent.focus({ preventScroll: true })
+  syncReadingVoiceModal()
 }
 
 function buildReadingQuestion(bookTitle, selectedText, label) {
@@ -5502,7 +6192,7 @@ async function submitReadingPopover() {
   if (selectedText.length > 80000) { els.readingPopError.textContent = '请选择 80,000 个字符以内的正文。'; return }
   if (!hasBook() || !state.hash) { els.readingPopError.textContent = '请先打开一本书。'; return }
   const bookId = readerBookId(state.hash)
-  const bookTitle = state.name || ''
+  const bookTitle = state.bookTitle || state.name || ''
   _readingPopSubmitting = true
   els.readingPopStart.disabled = true
   els.readingPopStart.textContent = '正在提交…'
@@ -5530,9 +6220,12 @@ async function submitReadingPopover() {
     })
     const receipt = await response.json().catch(() => null)
     if (!response.ok) throw Error(receipt?.error || `请求失败（HTTP ${response.status}）`)
-    // 提交成功：页边先出现「AI 正在读」，之后 agent 的逐段进度会更新它。
+    // 提交成功：选段代读在页边先出现「AI 正在读」（闭合虚线括号），之后 agent 的逐段进度会更新它。
+    // 「从这里替我读」属于自主代读，页边由 reader-onward-progress.js 画开口实线轨道；
+    // 若也记进 pendingReadings，就会在同一段上再叠一套闭合虚线括号，两种样式互相矛盾。
     const timestamp = Number(receipt?.timestamp) || 0
-    state.pendingReadings.set(timestamp, { id: Number(receipt?.id), bookId, anchors, at: Date.now(), progress: null, timestamp })
+    if (mode === 'onward') drawPendingOnwardDot(anchors, timestamp)
+    else state.pendingReadings.set(timestamp, { id: Number(receipt?.id), bookId, anchors, at: Date.now(), progress: null, timestamp })
     closeReadingPopover()
     hideTip()
     window.getSelection()?.removeAllRanges()
@@ -5568,6 +6261,7 @@ if (els.readingPop) {
   els.readingPopStart.addEventListener('click', submitReadingPopover)
   els.readingPopCancel.addEventListener('click', closeReadingPopover)
   els.readingPopClose.addEventListener('click', closeReadingPopover)
+  document.getElementById('rd-reading-pop-mic')?.addEventListener('click', startReadingVoiceButton)
   document.addEventListener('mousedown', event => {
     if (els.readingPop.hidden) return
     if (event.target.closest?.('#rd-tip, #rd-reading-pop')) return
@@ -5607,6 +6301,7 @@ els.scroll.addEventListener('scroll', () => {
   // 代读确认 popover 贴着选区，滚动后位置就没有意义了，直接关掉。
   closeReadingPopover()
   onScroll()
+  scheduleOnwardResultByScroll()
 }, { passive: true })
 /**
  * 用户一动手，就**停掉落位纠偏**（2026-11 二次改版）：纠偏的意义是"把打开时的
@@ -5700,7 +6395,17 @@ document.addEventListener('drop', (e) => {
   if (f) openFile(f)
 })
 
-// 初始就是空状态：先把书库列出来
+// 深链一出现就同步置位，不等 setTimeout：侧栏的轮询可能比这里先到。
+// 新开阅读器标签页本来就带着「要打开哪本」，不必先闪一下书库列表。
+try {
+  const pendingOpen = new URL(location.href).searchParams.get('open') || ''
+  if (/^[a-f0-9]{16,64}$/.test(pendingOpen)) {
+    state.loadingBook = true
+    setEmptyVisible(false)
+    if (els.status) els.status.textContent = '正在打开…'
+  }
+} catch {}
+// 初始就是空状态：先把书库列出来（深链要直接开书，不在这里抢一次）
 if (els.empty && !els.empty.hidden) loadLibrary()
 /**
  * 深链：`reader.html?open=<hash>`（侧栏「读」按钮经后台打开阅读器时用）。
@@ -5715,6 +6420,9 @@ async function handleOpenParam() {
     const u = new URL(location.href)
     hash = (u.searchParams.get('open') || '').toLowerCase()
     if (!/^[a-f0-9]{16,64}$/.test(hash)) return false
+    // 从页面一打开就对外报「正在打开」：书库列表还没回来之前，侧栏来问也不能答「没开着书」，
+    // 否则侧栏会把刚刚切好的这本书清回书库界面，等书打开后再跳回来（用户实报的闪烁）。
+    state.loadingBook = true
     // `&chapter=<n>`（可选）：打开后直接翻到第 n 页。
     // 侧栏里点一条引用要"跳回原文"，深链只带书 ID 的话打开的是上次那一页，
     // 用户会以为跳错了（2026-11 用户反馈的那条路）。
@@ -5731,7 +6439,10 @@ async function handleOpenParam() {
     return true
   } catch (e) {
     console.warn('[阅读器] 深链打开失败', e)
+    if (els.empty?.hidden) showLibrary()
     return false
+  } finally {
+    state.loadingBook = false
   }
 }
 
@@ -5779,6 +6490,30 @@ els.scroll.addEventListener('wheel', (e) => {
   state.fitWidth = false
   setScale(state.scale * (e.deltaY < 0 ? 1.1 : 0.9))
 }, { passive: false })
+
+// 阅读器里按回车（焦点不在输入框/按钮，也没有打开评论框等弹层）→ 让侧栏发送输入框里的内容。
+// 焦点在这页时，键盘事件不会到达侧栏；这里显式转一条消息过去。
+const READER_ENTER_OWNER_SELECTOR = 'input, textarea, select, button, a[href], summary, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="menuitem"], [role="option"], [role="tab"], [role="checkbox"], [role="switch"], [role="radio"], [role="textbox"], [role="combobox"], [role="slider"], [role="link"]'
+function readerLayerOpenForEnter() {
+  if (document.querySelector('dialog[open]')) return true
+  if (document.querySelector('#rd-del-overlay:not([hidden])')) return true
+  for (const el of document.querySelectorAll('[aria-modal="true"]')) {
+    if (el.hidden || el.closest('[hidden]')) continue
+    const style = getComputedStyle(el)
+    if (style.display !== 'none' && style.visibility !== 'hidden' && el.getClientRects().length) return true
+  }
+  const deck = document.querySelector('.coread-reading-sheet')
+  return !!deck && deck.getClientRects().length > 0
+}
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || event.isComposing || event.defaultPrevented) return
+  if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return
+  const target = event.target instanceof Element ? event.target : null
+  if (target && target.closest(READER_ENTER_OWNER_SELECTOR)) return
+  if (readerLayerOpenForEnter()) return
+  event.preventDefault()
+  try { chrome.runtime.sendMessage({ action: 'coreadSidebarSend' }).catch(() => {}) } catch {}
+})
 
 // ── 自测入口 ──────────────────────────────────────────────────────────────────// 无头浏览器里由 drive.mjs 调用：直接喂字节、直接走"选区→偏移→翻译→高亮"这条路，
 // 不依赖鼠标拖拽（CDP 里模拟拖选本来就是最不可靠的一环）。

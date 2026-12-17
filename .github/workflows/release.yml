@@ -1,8 +1,8 @@
-# 推 tag 就自动发版：打包便携包 → 建 Release → 传附件
+# 推 tag 就自动发版：打包便携包 → 上传国内下载源（先 ZIP，后 latest.json）→ 建 Release → 传附件
 #
-# 用法：改完扩展的版本号（extension/manifest.json），然后
-#     git commit -am "release: v0.3.1"
-#     git tag v0.3.1
+# 用法：改完 Windows 后台的版本号（receiver/package.json），然后
+#     git commit -am "release: v2.0.2"
+#     git tag v2.0.2
 #     git push origin main --tags
 # 剩下的这里全自动做掉。
 #
@@ -81,17 +81,15 @@ jobs:
           # 这里不接管道、不做包装：交回控制台，让脚本的输出原样进日志
           ./installer/pack-portable-zip.ps1 -NodeDir $nodeDir
 
-      # 版本号以扩展 manifest 为唯一真源；顺便校验 tag 与 manifest 是否一致，
-      # 不一致就报错——否则会出现"文件名 0.3.1、包内插件 0.3.0"这种错配
-      - name: 校验 tag 与 manifest 版本一致
+      - name: 校验 tag 与 Windows 后台版本一致
         shell: pwsh
         run: |
-          $ver = (Get-Content extension/manifest.json -Raw | ConvertFrom-Json).version
+          $ver = ([IO.File]::ReadAllText('receiver/package.json', [Text.Encoding]::UTF8) | ConvertFrom-Json).version
           $tag = "${{ github.ref_name }}"
-          Write-Host "manifest 版本 = $ver"
+          Write-Host "Windows 后台版本 = $ver"
           Write-Host "tag          = $tag"
           if ($tag -ne "v$ver") {
-            Write-Error "tag（$tag）与 extension/manifest.json 的版本（$ver）对不上。请把 manifest 改成 $($tag.TrimStart('v')) 后再打 tag。"
+            Write-Error "tag（$tag）与 receiver/package.json 的版本（$ver）对不上。"
             exit 1
           }
 
@@ -101,6 +99,20 @@ jobs:
           name: portable-zip
           path: installer/build/out/*.zip
           retention-days: 14
+
+      # 用户下载走国内源（阿里云 OSS），不再访问 GitHub。这一步必须在建 GitHub Release
+      # 之前完成：如果 OSS 上传失败，就不应该出现一个“GitHub 上有新版、用户却下载不到”的状态。
+      # 上传顺序由脚本保证：先 ZIP，最后才覆盖 latest.json。
+      - name: 发布到国内下载源（阿里云 OSS）
+        shell: pwsh
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          OSS_BUCKET: ${{ secrets.OSS_BUCKET }}
+          OSS_REGION: ${{ secrets.OSS_REGION }}
+        run: |
+          npm ci --prefix installer/publish
+          node installer/publish/index.mjs
 
       - name: 建 Release 并上传附件（含版本说明）
         if: ${{ hashFiles(format('docs/releases/{0}.md', github.ref_name)) != '' }}

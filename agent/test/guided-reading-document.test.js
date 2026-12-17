@@ -108,6 +108,28 @@ test('结果页目录接线：条目的 targetId 就是 render() 挂上的元素
   assert.match(css, /\.doc-menu, \.toc-panel \{ animation: none; \}/, '减少动态效果时面板不做淡入')
 })
 
+test('结果页外观：入口就在页面上，改的是和阅读器同一个偏好（不是自己存一份）', () => {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+  const page = fs.readFileSync(path.join(root, 'extension', 'guided-reading-page.js'), 'utf8')
+  const html = fs.readFileSync(path.join(root, 'extension', 'guided-reading.html'), 'utf8')
+  const css = fs.readFileSync(path.join(root, 'extension', 'guided-reading.css'), 'utf8')
+  // 两个入口（独立页顶栏 / 嵌入页浮钮）共用一份面板；弹层由 popovertarget 打开。
+  for (const id of ['appearance-btn', 'appearance-fab', 'appearance-panel', 'appearance-options']) {
+    assert.ok(html.includes(`id="${id}"`), `HTML 里要有 #${id}`)
+  }
+  assert.equal((html.match(/popovertarget="appearance-panel"/g) || []).length, 2, '两个入口都要指向同一份面板')
+  assert.match(html, /<div id="result-fabs"[\s\S]*?id="appearance-fab"[\s\S]*?id="toc-fab"/,
+    '嵌入页的两颗浮钮在同一个容器里（目录保留在最右，面板对齐的是它）')
+  // 纸面选项只能来自 reader-appearance.js（否则颜色角色会各写一份）。
+  assert.match(page, /window\.CoReadReaderAppearance/)
+  assert.match(page, /appearance\.set\(input\.value, true\)/, '要带 save：写的是全局偏好，PDF 书页才会跟着换')
+  assert.match(page, /appearance\.presets/)
+  // 面板是 popover，位置不靠 JS：独立页落在顶栏下、嵌入页落在浮钮下。
+  assert.match(css, /#appearance-panel \{[\s\S]*?position: fixed;[\s\S]*?border-radius: 12px;/)
+  assert.match(css, /\.in-place-result #appearance-panel \{ top: 44px; right: 10px; \}/)
+  assert.match(css, /\.result-fabs \{ display: none; \}/, '独立页不该出现浮钮')
+})
+
 test('旧讨论里的用户原话随结果进到页面块里；空值/非字符串被过滤', () => {
   const withQuotes = { ...reading, sections: reading.sections.map((section, i) => i === 0
     ? { ...section, userQuotes: ['我的真实疑问', '   ', 42] } : section) }

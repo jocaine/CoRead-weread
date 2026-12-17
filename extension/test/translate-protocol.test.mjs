@@ -285,7 +285,7 @@ test('isVisionUnsupported 只看 400/404/422 且正文提到图片', () => {
 test('classifyHttpError 把 400 图片不支持映射成 MODEL_NO_VISION', () => {
   const out = classifyHttpError(400, '{"error":{"message":"This model does not support image input"}}')
   assert.equal(out.code, 'MODEL_NO_VISION')
-  assert.match(out.message, /自定义模型配置/)
+  assert.match(out.message, /翻译与识图/)
   assert.match(out.message, /支持图片/)
 })
 

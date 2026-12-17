@@ -6,6 +6,7 @@
 <title>CoRead 阅读器</title>
 <link rel="stylesheet" href="vendor/pdfjs/text-layer.css">
 <link rel="stylesheet" href="reader.css">
+<script src="reader-appearance.js"></script>
 </head>
 <body>
 
@@ -28,16 +29,26 @@
          快捷键 Ctrl+0 与自检都还在用它（见 reader.js）。
   -->
   <span class="rd-brand">CoRead 阅读器</span>
-  <button id="rd-open" class="rd-btn rd-btn-primary" type="button">打开 PDF</button>
-  <button id="rd-library-btn" class="rd-btn" type="button" title="回到书库（打开过的 PDF）">书库</button>
-  <input id="rd-file" type="file" accept="application/pdf,.pdf" hidden>
-  <button id="rd-toc-btn" class="rd-btn" type="button" title="章节目录：跳章 / 跳页">目录</button>
-  <span id="rd-name" class="rd-name">未打开 PDF</span>
+  <button id="rd-open" class="rd-btn rd-btn-primary" type="button">打开电子书</button>
+  <button id="rd-library-btn" class="rd-btn" type="button" title="回到书库（打开过的电子书）">书库</button>
+  <input id="rd-file" type="file" accept="application/pdf,application/epub+zip,application/x-mobipocket-ebook,.pdf,.epub,.mobi" hidden>
+  <button id="rd-toc-btn" class="rd-btn" type="button" title="目录：电子书按段跳，PDF 按页跳">目录</button>
+  <span id="rd-name" class="rd-name">未打开电子书</span>
   <span class="rd-spacer"></span>
   <!-- 视图组：缩放三格贴在一起，百分比那格点一下＝适宽 -->
   <button id="rd-zoom-out" class="rd-btn" type="button" title="缩小（Ctrl+-）">−</button>
   <button id="rd-zoom" class="rd-btn rd-btn-flat" type="button" title="点一下回到「适宽」">100%</button>
   <button id="rd-zoom-in" class="rd-btn" type="button" title="放大（Ctrl++）">＋</button>
+  <div class="rd-appearance">
+    <button class="rd-btn" type="button" popovertarget="rd-appearance-panel">外观</button>
+    <div id="rd-appearance-panel" popover>
+      <strong>阅读外观</strong>
+      <fieldset><legend class="rd-muted">纸面</legend>
+        <div id="rd-appearance-options"></div>
+      </fieldset>
+      <p class="rd-muted">配色会同时改变图片与图表的颜色。核对颜色时请选择原色。</p>
+    </div>
+  </div>
   <button id="rd-fit" class="rd-btn" type="button" title="按窗口宽度缩放（Ctrl+0）" hidden>适宽</button>
   <span class="rd-bar-sep" aria-hidden="true"></span>
   <!-- 识别与翻译组：框选后可选「识别原文」或「翻译」 -->
@@ -76,13 +87,13 @@
           <span class="rd-lib-title">书库</span>
           <span id="rd-lib-status" class="rd-muted">读取中…</span>
           <span class="rd-spacer"></span>
-          <button id="rd-open-main" class="rd-btn rd-btn-primary" type="button">打开本地 PDF</button>
+          <button id="rd-open-main" class="rd-btn rd-btn-primary" type="button">打开本地电子书</button>
         </div>
         <div id="rd-lib-list" class="rd-lib-list"></div>
       </div>
 
       <p class="rd-empty-note" id="rd-empty-note" hidden></p>
-      <p class="rd-hint" id="rd-drag-hint">也可以把 PDF 直接拖到窗口里。</p>
+      <p class="rd-hint" id="rd-drag-hint">支持 PDF、EPUB、MOBI，也可以直接拖入文件。</p>
       <p class="rd-hint rd-warn" id="rd-scan-hint" hidden>本 PDF 没有文字层（扫描件，页面内容为图片），无法使用划词翻译。请点击工具栏的<b>「框选识别」</b>（或按 Alt+S），在页面上拖出选区，再选「识别原文」或「翻译」。</p>
     </div>
   </div>
@@ -100,7 +111,7 @@
 
 <!-- 选段后的代读确认：贴着选区出现的小 popover，不再把侧栏拉出来再盖一层模态。
      范围、目的、开始/取消都在这张卡里；开始后代读进度回到页边（见 renderReadingMarks）。 -->
-<div id="rd-reading-pop" class="rd-reading-pop" role="dialog" aria-modal="false"
+<div id="rd-reading-pop" class="rd-reading-pop" role="dialog" aria-modal="false" data-voice-modal
      aria-labelledby="rd-reading-pop-title" hidden>
   <div class="rd-reading-pop-head">
     <span id="rd-reading-pop-title">AI 代读</span>
@@ -115,8 +126,15 @@
     <button type="button" data-purpose="conclusion">只看结论</button>
     <button type="button" data-purpose="argument">关注论证</button>
   </div>
-  <textarea id="rd-reading-pop-intent" rows="2" maxlength="500"
-            placeholder="想了解什么，或希望略过什么（可选）"></textarea>
+  <div class="rd-reading-pop-field">
+    <textarea id="rd-reading-pop-intent" rows="2" maxlength="500"
+              placeholder="想了解什么，或希望略过什么（可选）"></textarea>
+    <button id="rd-reading-pop-mic" type="button" aria-label="语音输入" title="语音输入">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></svg>
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+    </button>
+  </div>
+  <span id="rd-reading-pop-voice-status" class="rd-reading-pop-voice-status" hidden><span role="status"></span><span aria-hidden="true"></span></span>
   <p id="rd-reading-pop-note" class="rd-reading-pop-note"></p>
   <p id="rd-reading-pop-error" class="rd-reading-pop-error" role="alert"></p>
   <div class="rd-reading-pop-actions">
@@ -178,6 +196,9 @@
 
 <script src="guided-reading-entry.js"></script>
 <script src="reading-deck-host.js"></script>
+<script src="voice-focus.js"></script>
+<script src="reader-voice.js"></script>
+<script src="local-speech.js"></script>
 <script type="module" src="reader.js"></script>
 </body>
 </html>

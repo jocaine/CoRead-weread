@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Plugin
+metadata:
+  author: coread
+  name: CoReadBridge
+  version: 0.1.0
+  description:
+    en_US: Route LangBot messages to the local CoRead free-chat agent.
+    zh_Hans: 将 LangBot 消息交给本机 CoRead 自由对话 agent，并回传回答。
+spec:
+  permissions:
+    capabilities: []
+    workspace_operations: []
+  components:
+    Runner:
+      fromDirs:
+        - path: components/runner/

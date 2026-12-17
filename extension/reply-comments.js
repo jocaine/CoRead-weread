@@ -25,7 +25,7 @@ function replyCommentNumbers(entries) {
   const storage = globalThis.chrome?.storage?.local
   const storageKey = 'replyCommentDraftsV1'
   let scopeFor = key => key || '', configured = false, writeQueue = Promise.resolve()
-  let context = () => '', active = '', selection = null, frame = 0, editing = null
+  let context = () => '', active = '', selection = null, frame = 0, editing = null, editorGraceUntil = 0
   const msgs = document.getElementById('msgs'), wrap = document.getElementById('input-wrap')
   const panel = document.createElement('div')
   panel.id = 'reply-comment-popover'; panel.hidden = true
@@ -43,10 +43,14 @@ function replyCommentNumbers(entries) {
   document.body.appendChild(list)
   const editorPanel = document.createElement('form')
   editorPanel.id = 'reply-comment-editor'; editorPanel.hidden = true
+  // 语音快捷键要把它当成最上层弹窗：焦点在侧栏输入框上时，转写也要落进这里的评论框。
+  editorPanel.setAttribute('role', 'dialog')
+  editorPanel.setAttribute('aria-modal', 'true')
   editorPanel.setAttribute('aria-label', '编辑注释')
-  editorPanel.innerHTML = '<textarea rows="2" placeholder="添加可选评论…" aria-label="评论内容"></textarea><div class="rc-editor-actions"><button type="button" class="rc-delete" aria-label="删除注释"></button><span></span><button type="button" class="rc-cancel">取消</button><button type="submit" class="rc-save">保存</button></div>'
+  editorPanel.innerHTML = '<textarea rows="2" placeholder="添加可选评论…" aria-label="评论内容"></textarea><div class="rc-editor-actions"><button type="button" class="rc-delete" aria-label="删除注释"></button><button type="button" class="rc-mic" aria-label="语音输入" title="语音输入"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></svg><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button><span></span><button type="button" class="rc-cancel">取消</button><button type="submit" class="rc-save">保存</button></div>'
   document.body.appendChild(editorPanel)
   const commentInput = editorPanel.querySelector('textarea')
+  const commentMic = editorPanel.querySelector('.rc-mic')
   const icons = {
     edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m16 3 5 5-12 12-6 1 1-6Z"/><path d="m14 5 5 5"/></svg>',
     trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/></svg>',
@@ -71,7 +75,7 @@ function replyCommentNumbers(entries) {
     const nodes = [], walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT)
     while (walker.nextNode()) {
       const node = walker.currentNode
-      if (!node.parentElement.closest('.cite-box, .ref-quote-preview, .retry-answer, .rc-question-annotations')) nodes.push(node)
+      if (!node.parentElement.closest('.cite-box, .ref-quote-preview, .retry-answer, .rc-question-annotations, .reply-actions')) nodes.push(node)
     }
     return nodes
   }
@@ -151,6 +155,7 @@ function replyCommentNumbers(entries) {
   ready.then(consumeReadingComments)
 
   function closeEditor() {
+    if (commentMic?.dataset.state === 'recording') localSpeech.cancel()
     editorPanel.hidden = true; editing = null
     if (globalThis.CSS?.highlights) CSS.highlights.delete('reply-comment-focus')
     badges.querySelectorAll('.is-active').forEach(b => b.classList.remove('is-active'))
@@ -164,6 +169,9 @@ function replyCommentNumbers(entries) {
   function openEditor(entry, anchor) {
     const rect = anchor.getBoundingClientRect()
     close(); closeEditor(); list.hidden = true
+    // 刚添加注释时，草稿托盘出现会改变输入区高度，浏览器可能补一次滚动；
+    // 这次滚动不是用户要离开编辑器，不能在它打开的下一个瞬间把编辑器关掉。
+    editorGraceUntil = performance.now() + 500
     if (entry.range && globalThis.CSS?.highlights && globalThis.Highlight) CSS.highlights.set('reply-comment-focus', new Highlight(entry.range))
     const index = markers().findIndex(e => e.id === entry.id)
     if (index >= 0) badges.children[index]?.classList.add('is-active')
@@ -171,6 +179,7 @@ function replyCommentNumbers(entries) {
     commentInput.readOnly = !!entry.sentMessageId
     editorPanel.querySelector('.rc-save').hidden = !!entry.sentMessageId
     editorPanel.querySelector('.rc-delete').hidden = !!entry.sentMessageId
+    commentMic.hidden = !!entry.sentMessageId
     editorPanel.querySelector('.rc-cancel').textContent = entry.sentMessageId ? '关闭' : '取消'
     place(editorPanel, rect)
     commentInput.focus()
@@ -184,9 +193,16 @@ function replyCommentNumbers(entries) {
     if (!editing || !current().includes(editing)) return
     editing.comment = commentInput.value.trim()
     closeEditor(); persistDrafts(); paint()
+    // 保存完把焦点还给对话输入框：接着按回车就能直接发送，全程不用碰鼠标。
+    const mainInput = document.getElementById('input')
+    if (mainInput && mainInput.getClientRects().length) mainInput.focus()
   })
   editorPanel.querySelector('.rc-cancel').addEventListener('click', closeEditor)
   editorPanel.querySelector('.rc-delete').addEventListener('click', () => { if (editing) removeEntry(editing) })
+  commentMic.addEventListener('click', () => {
+    if (!editing || commentInput.readOnly) return
+    void localSpeech.microphone(commentInput, commentMic)
+  })
   commentInput.addEventListener('keydown', event => {
     event.stopPropagation()
     if (event.key === 'Escape') { event.preventDefault(); closeEditor() }
@@ -294,8 +310,10 @@ function replyCommentNumbers(entries) {
     }
     queuePosition()
   }
-  msgs.addEventListener('mouseup', event => {
+  // 在整页松手都算：选区从 AI 回复里开始、在气泡外松手时，原来也应当出现「添加到对话」。
+  document.addEventListener('mouseup', event => {
     if (event.button !== 0) return
+    if (event.target?.closest?.('#reply-comment-popover, #reply-comment-editor, #reply-comment-list, #reply-comment-drafts, .reply-comment-badge')) return
     const picked = window.getSelection()
     if (!picked || picked.isCollapsed || !picked.rangeCount) { close(); return }
     const range = picked.getRangeAt(0).cloneRange()
@@ -325,9 +343,12 @@ function replyCommentNumbers(entries) {
     const entry = selection
     const entries = current(); entries.push(entry); drafts.set(context(), entries)
     close(); persistDrafts(); paint(); window.getSelection()?.removeAllRanges()
-    positionBadges()
-    const badge = Array.from(badges.children).find(b => b.dataset.annotationId === entry.id)
-    openEditor(entry, badge && !badge.hidden ? badge : { getBoundingClientRect: () => entry.range.getBoundingClientRect() })
+    // 等草稿托盘落位、角标重新排好后再打开评论框，避免位置还没算好就按旧坐标展示。
+    requestAnimationFrame(() => {
+      positionBadges()
+      const badge = Array.from(badges.children).find(b => b.dataset.annotationId === entry.id)
+      openEditor(entry, badge && !badge.hidden ? badge : { getBoundingClientRect: () => entry.range.getBoundingClientRect() })
+    })
   })
   document.addEventListener('keydown', event => { if (event.key === 'Escape') { close(); closeEditor(); list.hidden = true } })
   document.addEventListener('mousedown', event => {
@@ -335,7 +356,12 @@ function replyCommentNumbers(entries) {
     if (!editorPanel.contains(event.target) && !event.target.closest('.reply-comment-badge, .rc-icon')) closeEditor()
     if (!list.contains(event.target) && !tray.contains(event.target)) list.hidden = true
   })
-  document.addEventListener('scroll', event => { if (event.target === msgs || event.target === document) { close(); closeEditor(); list.hidden = true; queuePosition() } }, true)
+  document.addEventListener('scroll', event => {
+    if (event.target !== msgs && event.target !== document) return
+    close(); list.hidden = true
+    if (performance.now() > editorGraceUntil) closeEditor()
+    queuePosition()
+  }, true)
   window.addEventListener('resize', () => { close(); closeEditor(); list.hidden = true; queuePosition() })
   new MutationObserver(() => {
     if (active !== context()) { active = context(); close(); closeEditor(); list.hidden = true; rebind(); paint() }

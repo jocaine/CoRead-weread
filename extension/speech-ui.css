@@ -1,0 +1,289 @@
+#input-wrap #input { min-width: 0; padding-inline-end: 40px; }
+#speech-mic {
+  position: absolute;
+  inset-inline-end: 2px;
+  inset-block-end: 2px;
+  display: inline-grid;
+  place-items: center;
+  inline-size: 32px;
+  block-size: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--co-text-2);
+  cursor: pointer;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+#speech-mic svg { width: 16px; height: 16px; }
+#speech-mic [hidden] { display: none; }
+#speech-mic:hover:not(:disabled) { background: var(--co-canvas); color: var(--co-text-1); }
+#speech-mic:active:not(:disabled) { background: var(--co-sep); }
+#speech-mic:focus-visible, .voice-button:focus-visible, .voice-link:focus-visible {
+  outline: 2px solid var(--co-focus);
+  outline-offset: 2px;
+}
+#speech-mic[data-state="recording"] { background: var(--co-accent-soft); color: var(--co-accent-text); }
+#speech-mic:disabled { opacity: .55; cursor: default; }
+
+.speech-composer-status {
+  position: absolute;
+  inset-inline-end: 12px;
+  inset-block-end: calc(100% + 6px);
+  z-index: 2;
+  padding: 4px 8px;
+  border: 1px solid var(--co-border);
+  border-radius: 8px;
+  color: var(--co-text-2);
+  background: var(--co-canvas);
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.speech-composer-status[hidden] { display: none; }
+
+/* 麦克风权限页（speech-microphone.html）仍用这一套面板样式。 */
+.speech-panel {
+  box-sizing: border-box;
+  width: min(352px, calc(100% - 24px));
+  margin: auto;
+  padding: 20px;
+  border: 1px solid var(--co-border);
+  border-radius: 12px;
+  background: var(--co-canvas);
+  color: var(--co-text-1);
+  font-size: 12px;
+  line-height: 24px;
+}
+.speech-panel h2 { margin: 0; font-size: 17px; font-weight: 700; line-height: 24px; }
+.speech-panel p { margin: 4px 0 0; color: var(--co-text-2); }
+.speech-panel p:empty { display: none; }
+.speech-panel-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-block-start: 16px; }
+.speech-panel button {
+  min-height: 36px;
+  padding: 4px 12px;
+  border: 1px solid var(--co-border);
+  border-radius: 8px;
+  background: var(--co-canvas);
+  color: var(--co-text-1);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 120ms ease-out;
+}
+.speech-panel button:hover:not(:disabled) { background: var(--co-surface); }
+.speech-panel button:active:not(:disabled) { background: var(--co-sep); }
+.speech-panel button:disabled { opacity: .55; cursor: default; }
+.speech-panel button:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+.speech-panel .speech-primary { color: var(--co-on-accent); background: var(--co-accent-text); border-color: transparent; }
+.speech-panel .speech-primary:hover:not(:disabled) { background: var(--co-accent-solid-hover); }
+.speech-panel .speech-primary:active:not(:disabled) { background: var(--co-accent-text); }
+
+/* 语音识别 / 语音合成设置：模型 API 配置里的两个页签。 */
+.speech-intro { margin: 0 0 8px; color: var(--co-text-2); font-size: 12px; line-height: 20px; }
+.speech-choices { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.speech-choice { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 8px; padding: 10px 0; border-top: 1px solid var(--co-sep); cursor: pointer; }
+.speech-choice > input { width: 15px; height: 15px; margin: 3px 0 0; accent-color: var(--co-accent-text); }
+.speech-choice strong { display: block; color: var(--co-text-1); font-size: 13px; font-weight: 600; line-height: 20px; }
+.speech-choice small { display: block; color: var(--co-text-2); font-size: 12px; line-height: 20px; overflow-wrap: anywhere; }
+.speech-local-status { display: block; margin-top: 2px; color: var(--co-text-3); font-size: 11px; line-height: 18px; }
+.speech-local-status[data-error="true"] { color: var(--co-danger-text); }
+.speech-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.speech-actions[hidden] { display: none; }
+.speech-actions .voice-button { min-height: 32px; padding: 4px 10px; }
+#speech-download-progress { width: 100%; height: 4px; margin-top: 6px; accent-color: var(--co-accent-text); }
+#speech-download-progress[hidden] { display: none; }
+#speech-api-status { margin-top: 6px; }
+#api-speech-page .api-body { padding-bottom: 4px; }
+#api-speech-page .api-actions { padding-top: 8px; }
+#api-speech-page .api-save { background: var(--co-accent-text); }
+#api-speech-page .voice-link { min-height: 32px; }
+.voice-status, .voice-test-status { font-size: 12px; line-height: 18px; color: var(--co-text-2); }
+.voice-status { margin: 0; }
+.voice-status[data-error="true"], .voice-test-status[data-error="true"] { color: var(--co-danger-text); }
+.voice-label { margin: 0 0 4px; font-size: 12px; line-height: 18px; color: var(--co-text-2); }
+.voice-group + .voice-group { margin-top: 12px; }
+.voice-note { margin: 4px 0 0; font-size: 11px; line-height: 18px; color: var(--co-text-3); }
+.voice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+/* 工具箱「语音输入」页：按「懒人模式 / 语音输入 / 朗读」分组；懒人模式的附属设置
+   只在开关打开时展开（2026-12，用户定：不开就别把下面那堆摊着）。 */
+.voice-section + .voice-section {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--co-sep);
+}
+.voice-section-title {
+  margin: 0 0 10px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  color: var(--co-text-3);
+}
+.voice-summary { margin: 0; }
+.voice-dependent {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  transition: grid-template-rows 180ms cubic-bezier(.4, 0, .2, 1), opacity 120ms ease-out, visibility 0s linear 180ms;
+}
+.voice-dependent.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  transition: grid-template-rows 180ms cubic-bezier(.4, 0, .2, 1), opacity 120ms ease-out, visibility 0s;
+}
+.voice-dependent-inner { overflow: hidden; min-height: 0; }
+.voice-dependent-card {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--co-surface);
+}
+.voice-dependent-card .api-input { background: var(--co-canvas); }
+.voice-dependent-card .voice-label { margin-bottom: 6px; }
+.voice-dependent-card .voice-note { margin-top: 6px; }
+.voice-button {
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--co-border);
+  border-radius: 8px;
+  background: var(--co-canvas);
+  color: var(--co-text-1);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+.voice-button:hover:not(:disabled) { background: var(--co-surface); }
+.voice-button:active:not(:disabled) { background: var(--co-sep); }
+.voice-button:disabled { opacity: .55; cursor: default; }
+.voice-primary { border-color: transparent; background: var(--co-accent); color: var(--co-on-accent); font-weight: 600; }
+.voice-primary:hover:not(:disabled) { background: var(--co-accent-hover); }
+.voice-primary:active:not(:disabled) { background: var(--co-accent-solid-hover); }
+.voice-link {
+  margin-top: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--co-accent-text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+}
+.voice-link:hover { text-decoration: underline; }
+.voice-test-status { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+#speech-download-progress { display: block; width: 100%; height: 4px; margin-top: 8px; accent-color: var(--co-accent-text); }
+#speech-download-progress[hidden] { display: none; }
+#speech-api-panel[hidden], #speech-local-panel[hidden], #speech-open-chat[hidden], #speech-download[hidden] { display: none; }
+#api-tts-page .api-body { padding-bottom: 8px; }
+#api-speech-page .segmented { margin-top: 0; }
+#api-tts-page .segmented { margin: 0; }
+#api-tts-page .voice-status { margin-top: 12px; }
+
+/* 语音输入状态浮层（2026-12，按 Apple HIG 材质 + CoRead 视觉规格重做）：
+   原先是一块深色大药丸、亮红点、硬编码白字——在明亮低饱和的侧栏里太抢，也和
+   输入框麦克风的录音态（浅绿底 + 深绿图标）不是一套语义。
+   现在是一层薄材质：画布色 82% + 背景模糊（系统材质做法），细描边、浮起档阴影；
+   绿色波形 = 正在收音（与麦克风录音态共用 --co-accent-text），识别中改为轻微呼吸；
+   文字用已有角色色（标签 12px/600 主文字、计时 11px 三级文字），计时等宽不跳。
+   位置、显示/隐藏和 data-state 仍由 local-speech.js 控制。 */
+#voice-indicator {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  /* 朗读/录音状态要盖在“文章代读”等弹窗之上：这个浮层不参与弹窗内的布局，
+     它只负责告诉用户“正在听”，工具条弹窗再高也不能把唯一的状态藏起来。 */
+  z-index: 13000;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 1px solid var(--co-border);
+  border-radius: 12px;
+  background: var(--co-canvas);
+  background: color-mix(in srgb, var(--co-canvas) 82%, transparent);
+  color: var(--co-text-1);
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.10);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  backdrop-filter: blur(20px) saturate(1.4);
+  pointer-events: none;
+  user-select: none;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+#voice-indicator[hidden] { display: none; }
+#voice-indicator .vi-bars {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 14px;
+}
+#voice-indicator .vi-bars span {
+  display: block;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--co-accent-text);
+  transform-origin: center;
+  animation: coread-voice-bar 900ms ease-in-out infinite;
+}
+#voice-indicator .vi-bars span:nth-child(1) { height: 8px; animation-delay: -600ms; }
+#voice-indicator .vi-bars span:nth-child(2) { height: 12px; animation-delay: -200ms; }
+#voice-indicator .vi-bars span:nth-child(3) { height: 14px; animation-delay: -400ms; }
+#voice-indicator .vi-bars span:nth-child(4) { height: 10px; animation-delay: -300ms; }
+#voice-indicator .vi-bars span:nth-child(5) { height: 7px; animation-delay: -500ms; }
+#voice-indicator #voice-indicator-text {
+  font-weight: 600;
+  color: var(--co-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#voice-indicator .vi-time {
+  flex: 0 0 auto;
+  min-width: 32px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--co-text-3);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+#voice-indicator .vi-time:empty { display: none; }
+#voice-indicator[data-state="busy"] .vi-bars { animation: coread-voice-breathe 1.4s ease-in-out infinite; }
+#voice-indicator[data-state="busy"] .vi-bars span { animation: none; opacity: 0.45; }
+@keyframes coread-voice-bar {
+  0%, 100% { transform: scaleY(0.35); opacity: 0.55; }
+  50% { transform: scaleY(1); opacity: 1; }
+}
+@keyframes coread-voice-breathe {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+/* 系统要求减少透明时退回实色材质（Apple HIG：Materials 要照系统偏好走）。 */
+@media (prefers-reduced-transparency: reduce) {
+  #voice-indicator { background: var(--co-canvas); -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #voice-indicator { transition: none; }
+  #voice-indicator .vi-bars,
+  #voice-indicator[data-state="busy"] .vi-bars,
+  #voice-indicator .vi-bars span { animation: none; transform: none; opacity: 1; }
+  #voice-indicator[data-state="busy"] .vi-bars span { opacity: 0.45; }
+}
+
+@media (pointer: coarse) {
+  #input-wrap #input { min-height: 48px; padding-inline-end: 48px; }
+  #speech-mic, .voice-button, .voice-link { min-width: 44px; min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #speech-mic, .speech-panel button, .voice-button, .segmented-option span, .voice-dependent { transition: none; }
+}

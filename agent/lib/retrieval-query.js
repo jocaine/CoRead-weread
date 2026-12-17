@@ -80,7 +80,7 @@ export async function rewriteRetrievalQuery(turn, callLLM) {
 }
 
 export async function retrieveDiscussion(turn, { search, rewrite, log = () => {} }) {
-  if (!turn.question) return { hits: [], candidates: [] }
+  if (!turn.question) return { candidates: [] }
   let format = {}
   if (search) {
     try {
@@ -89,16 +89,16 @@ export async function retrieveDiscussion(turn, { search, rewrite, log = () => {}
         format = { answerForm: { brief: true, request: turn.question } }
       }
       const query = queryOf(output)
-      if (query === null) return { hits: [], candidates: [], ...format }
+      if (query === null) return { candidates: [], ...format }
       if (query === undefined) throw new Error('检索改写返回格式不正确')
-      // 自动查找只走向量检索；读者主动引用由调用方另行处理。
+      // 向量检索只给候选；cites（读者当场提交的引用）由调用方另行处理。
       const matches = await search(query)
       const candidates = matches.map(node => node.id)
       format.retrievalMatches = matches.map(({ id, matchedText, score }) => ({ id, matchedText, score }))
-      return { hits: [], candidates, retrievalQuery: query, ...format }
+      return { candidates, retrievalQuery: query, ...format }
     } catch (e) { log(`会意检索暂不可用，本轮不提供自动检索材料：${e.message}`) }
   } else {
     log('会意检索暂不可用（没有可用的向量索引），本轮不提供自动检索材料')
   }
-  return { hits: [], candidates: [], ...format }
+  return { candidates: [], ...format }
 }

@@ -48,5 +48,78 @@
     return !!parse(raw)
   }
 
-  root.CoReadVideoUrl = { parse, isVideoUrl }
+  // 抖音的图文在网页版是 /note/<id>，视频是 /video/<id>，两者共用同一个作品编号。
+  // 推荐流弹层（?modal_id=…）只看得到编号、看不出类型，因此 kind 留空。
+  function douyinItem(raw) {
+    let url
+    try { url = new URL(raw) } catch { return null }
+    if (url.origin !== 'https://www.douyin.com') return null
+    const modal = url.searchParams.get('modal_id')
+    if (modal !== null) return /^\d{15,25}$/.test(modal) ? { id: modal, kind: '' } : null
+    const note = url.pathname.match(/^\/note\/(\d{15,25})\/?$/)
+    if (note) return { id: note[1], kind: 'note' }
+    const video = url.pathname.match(/^\/video\/(\d{15,25})\/?$/)
+    return video ? { id: video[1], kind: 'video' } : null
+  }
+
+  function douyinId(raw) {
+    return douyinItem(raw)?.id || ''
+  }
+
+  function douyinKind(raw) {
+    return douyinItem(raw)?.kind || ''
+  }
+
+  // B站图文（动态的图文 / 旧版专栏）走整篇代读；和视频是两个入口。
+  function biliArticle(raw) {
+    let url
+    try { url = new URL(String(raw || '')) } catch { return null }
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null
+    const host = url.hostname.toLowerCase()
+    if (host !== 'www.bilibili.com' && host !== 'bilibili.com') return null
+    const opus = url.pathname.match(/^\/opus\/(\d{1,25})\/?$/)
+    if (opus) return { site: 'bilibili', kind: 'article', articleId: 'opus_' + opus[1],
+      url: 'https://www.bilibili.com/opus/' + opus[1] }
+    const cv = url.pathname.match(/^\/read\/cv(\d{1,25})\/?$/i)
+    if (cv) return { site: 'bilibili', kind: 'article', articleId: 'cv_' + cv[1],
+      url: 'https://www.bilibili.com/read/cv' + cv[1] }
+    return null
+  }
+
+  function xhsId(raw) {
+    let url
+    try { url = new URL(raw) } catch { return '' }
+    if (!/^https?:\/\/(?:www\.)?xiaohongshu\.com$/.test(url.origin)) return ''
+    const id = url.pathname.match(/^\/(?:explore|search_result|board\/[a-z0-9_-]{1,80}|discovery\/item|user\/profile\/[0-9a-f]{24})\/([0-9a-f]{24})\/?$/i)?.[1]
+      || url.searchParams.get('note_id') || url.searchParams.get('noteId') || ''
+    return /^[0-9a-f]{24}$/i.test(id) ? id.toLowerCase() : ''
+  }
+
+  // 推荐流切换作品时地址可能不变。只认屏幕内面积最大的播放器，避开预加载的下一条。
+  function douyinPlayer() {
+    let video = null
+    let area = 0
+    for (const el of document.querySelectorAll('video')) {
+      const r = el.getBoundingClientRect()
+      const width = Math.min(innerWidth, r.right) - Math.max(0, r.left)
+      const height = Math.min(innerHeight, r.bottom) - Math.max(0, r.top)
+      if (width < 100 || height < 100 || !el.readyState || width * height <= area) continue
+      video = el
+      area = width * height
+    }
+    if (!video) return null
+    let id = douyinId(location.href)
+    const item = video.closest('[data-e2e="feed-active-video"],[data-e2e="feed-video"],[data-aweme-id],[data-vid]')
+    if (!id && item) {
+      const value = item.getAttribute('data-aweme-id') || item.getAttribute('data-vid')
+      if (/^\d{15,25}$/.test(value)) id = value
+      if (!id) id = douyinId(item.querySelector('a[href*="/video/"]')?.href)
+    }
+    const address = [video.currentSrc, video.src, ...[...video.querySelectorAll('source')].map(el => el.src)]
+      .find(url => url.startsWith('https://')) || ''
+    const title = item?.querySelector('[data-e2e="video-desc"],h1')?.textContent || document.querySelector('h1')?.textContent || document.title
+    return { id, address, title, duration: video.duration, source: video.currentSrc }
+  }
+
+  root.CoReadVideoUrl = { parse, isVideoUrl, douyinId, douyinKind, biliArticle, xhsId, douyinPlayer }
 })(typeof window !== 'undefined' ? window : globalThis)

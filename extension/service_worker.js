@@ -11,8 +11,18 @@
 import { installTranslateBackground } from './translate-background.js'
 import { reportExtensionToHost } from './translate-protocol.js'
 import { installFavoriteBackground } from './favorite-background.js'
+import { readDouyinMedia } from './favorite-douyin.js'
+import { installVideoDownload } from './video-download.js'
+import { installNoteOcrBackground } from './note-ocr-background.js'
+import { installPlatformAccounts } from './platform-accounts.js'
+import { checkDesktopConnection } from './desktop-connection.js'
+installVideoDownload()
 
-installFavoriteBackground()
+installPlatformAccounts({
+  bilibili: installFavoriteBackground(),
+  douyin: installFavoriteBackground('douyin'),
+  xiaohongshu: installFavoriteBackground('xiaohongshu'),
+})
 
 const RECEIVER = 'http://127.0.0.1:7239'
 
@@ -130,8 +140,139 @@ function openSidePanelForTab(tabId) {
   )
 }
 
+// ── 语音输入快捷键（2026-12）──────────────────────────────────────────────────
+// 快捷键由后台收到；侧栏可能还没开。两步顺序有讲究：
+//   ① openSidePanelForTab() 必须在 onCommand 回调的同步段里发起（需要用户手势）；
+//   ② 再写待办 + 通知侧栏：已打开的侧栏立刻响应；刚打开还没加载完的，
+//      加载后从 storage.session 读这枚待办自动开始录音（见 sidebar.js consumePendingVoiceCommand）。
+// 待办写进 session（浏览器关掉即清），带时间戳，侧栏只认 15 秒内的。
+// 默认键是 Ctrl+Shift+8（不是 Alt+V：那是 Chrome 自带的查看菜单，扩展收不到）。
+// 注意：改完扩展后要把**已经打开的侧栏关掉再重开**，旧侧栏页面里还是旧代码/旧键名，
+// 容易让人以为快捷键还是旧的。
+// 全局快捷键可能在别的程序有焦点时按下：把 Chrome 窗口提到前台，用户才看得到
+// 侧栏里的「正在听你说」提示；这一步不要求手势，也不影响录音本身。
+// 代读弹窗用一条长连接告诉后台「现在最上层有弹窗」：弹窗里的文本框优先接语音，
+// 侧栏不能抢；弹窗挡着却没有文本框时只给提示。长连接在弹窗关闭时断开。
+// 同一个标签页里可能同时有两个文档（阅读器页 + 它内嵌的代读结果页），各自都可能有弹窗，
+// 所以按标签页存一列，取最后打开的那个；关掉一个还能退回另一个，而不是整格清空。
+const voiceModalPorts = new Map() // tabId -> [{ port, tabId, hasField }]（按弹窗打开先后排列）
+function removeVoiceModalEntry(entry) {
+  if (!entry) return
+  const list = voiceModalPorts.get(entry.tabId)
+  if (!list) return
+  const next = list.filter(item => item !== entry)
+  if (next.length) voiceModalPorts.set(entry.tabId, next)
+  else voiceModalPorts.delete(entry.tabId)
+}
+function voiceModalForTab(tabId) {
+  const list = tabId ? voiceModalPorts.get(tabId) : null
+  return list && list.length ? list[list.length - 1] : null
+}
+/** 把这次语音交给弹窗；端口已断就顺手摘掉，返回 false 让调用方继续找别的落点。 */
+function startVoiceModal(modal) {
+  try {
+    modal.port.postMessage({ action: modal.hasField ? 'start' : 'blocked' })
+    return true
+  } catch {
+    removeVoiceModalEntry(modal)
+    return false
+  }
+}
+
+/** 逐个试当前标签页上登记着的弹窗（最后打开的最先试）；端口已断的摘掉后继续试下一个。 */
+function routeVoiceToModal(tabId) {
+  let modal = voiceModalForTab(tabId)
+  while (modal) {
+    if (startVoiceModal(modal)) return true
+    modal = voiceModalForTab(tabId)
+  }
+  return false
+}
+
+chrome.runtime.onConnect.addListener(port => {
+  if (port.name !== 'coread-voice-modal') return
+  let entry = null
+  port.onMessage.addListener(msg => {
+    if (!msg || typeof msg.hasField !== 'boolean') return
+    // 端口自带的 sender.tab 最可信：内嵌 iframe 里 chrome.tabs.getCurrent() 可能拿不到编号，
+    // 不能只信页面报来的 tabId。
+    const tabId = Number(port.sender?.tab?.id) || Number(msg.tabId) || 0
+    if (!tabId) return
+    if (entry) {
+      if (entry.tabId === tabId) { entry.hasField = msg.hasField; return }
+      removeVoiceModalEntry(entry)
+    }
+    entry = { port, tabId, hasField: msg.hasField }
+    const list = voiceModalPorts.get(tabId) || []
+    list.push(entry)
+    voiceModalPorts.set(tabId, list)
+  })
+  port.onDisconnect.addListener(() => {
+    if (entry) removeVoiceModalEntry(entry)
+  })
+})
+
+function notifySidebarVoice() {
+  return (async () => {
+    try { await chrome.storage.session.set({ coreadPendingVoice: Date.now() }) } catch {}
+    let handled = false
+    try {
+      const res = await chrome.runtime.sendMessage({ action: 'coreadVoiceInput' })
+      handled = !!(res && res.ok)
+    } catch {}
+    if (handled) {
+      try { await chrome.storage.session.remove('coreadPendingVoice') } catch {}
+    }
+  })()
+}
+
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (command !== 'voice-input') return
+  if (tab?.windowId !== undefined) {
+    try { chrome.windows.update(tab.windowId, { focused: true }).catch(() => {}) } catch {}
+  }
+  if (tab?.id) {
+    if (routeVoiceToModal(tab.id)) return
+    // 必须在用户手势的同步段里发起（见上方注释）；有弹窗时已经在上面提前返回。
+    openSidePanelForTab(tab.id)
+    void notifySidebarVoice()
+    return
+  }
+  // 全局快捷键在 Chrome 窗口失焦或焦点在侧栏时，tab 参数可能是空的（文档里它是可选的）。
+  // 这时先向最近聚焦的窗口问活动标签页，有弹窗仍优先给它；拿不到弹窗才回侧栏。
+  void (async () => {
+    let active = null
+    try { const [found] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }); active = found || null } catch {}
+    if (active?.id) {
+      if (routeVoiceToModal(active.id)) return
+      openSidePanelForTab(active.id)
+    }
+    await notifySidebarVoice()
+  })()
+})
 // 来自 content.js / sidebar 的消息
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.action === 'coreadDouyinMediaFallback') {
+    if (sender.url !== chrome.runtime.getURL('sidebar.html')) return
+    Promise.resolve().then(() => readDouyinMedia(msg.id)).then(
+      media => sendResponse({ media }),
+      error => sendResponse({ error: error.message }),
+    )
+    return true
+  }
+  // 侧栏自己点话筒时，也先问一句活动标签页上有没有打开着的弹窗（阅读器/代读页里的评论框）；
+  // 有就交给弹窗接，别把话写进侧栏输入框。
+  if (msg?.action === 'coreadVoiceModalStart') {
+    void (async () => {
+      let handled = false
+      try {
+        const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+        handled = routeVoiceToModal(active?.id)
+      } catch {}
+      sendResponse({ handled })
+    })()
+    return true
+  }
   if (msg.action === 'openPanel') {
     openSidePanelForTab(sender.tab?.id).then(sendResponse)
     return true   // 异步回报（调用方要把结果写进日志）
@@ -173,7 +314,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // 重复报到无害：接收端覆盖写同一个文件，ID 没变就不打日志。
 reportExtensionToHost()
 chrome.runtime.onStartup.addListener(() => reportExtensionToHost())
-chrome.runtime.onInstalled.addListener(() => reportExtensionToHost())
+chrome.runtime.onInstalled.addListener(async ({ reason, previousVersion }) => {
+  if (reason === 'install') {
+    const { os } = await chrome.runtime.getPlatformInfo()
+    if (os !== 'win' || !(await checkDesktopConnection())) {
+      await chrome.tabs.create({ url: chrome.runtime.getURL('setup.html') })
+    }
+  } else if (reason === 'update' && previousVersion !== chrome.runtime.getManifest().version) {
+    const url = new URL(chrome.runtime.getURL('setup.html'))
+    if (previousVersion) url.searchParams.set('since', previousVersion)
+    await chrome.tabs.create({ url: url.href })
+  }
+  await reportExtensionToHost()
+})
 
 // ── 教程状态迁移（2026-10-20）───────────────────────────────────────────────
 // 内置的《第一次共读》连同它的课程引导已经**整套删掉**，改成一本真的 PDF
@@ -191,3 +344,7 @@ chrome.runtime.onInstalled.addListener(() => reportExtensionToHost())
 // 逻辑都在 translate-background.js 里，只在这里装配，避免和共读的 SW 逻辑混在一起。
 // 它自带一个 chrome.runtime.onMessage 监听，只接管自己认识的那些 action。
 installTranslateBackground()
+
+// ── 图文笔记的图片文字识别（小红书正文画在图片里的情况）──────────────────────
+// 自己一个监听，只认 action=noteOcr；模型通道沿用上面翻译那套配置。
+installNoteOcrBackground()

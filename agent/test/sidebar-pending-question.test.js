@@ -169,7 +169,11 @@ function loadSidebar({ history = [], guidedReadingVersion = 1, chatStatus = 200,
   class EventSourceStub { constructor() { this.onopen = null; this.onmessage = null; this.onerror = null } close() {} }
   const ctx = {
     document: doc,
-    window: { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
+    window: {
+      addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }),
+      // sidebar.js 顶层会从页面脚本读视频地址规则（video-url.js）；测试里给一条空规则即可
+      CoReadVideoUrl: { xhsId: () => '', isVideoUrl: () => false },
+    },
     chrome: chromeStub,
     fetch: fetchStub,
     EventSource: EventSourceStub,

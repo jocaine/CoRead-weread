@@ -63,13 +63,16 @@ function makeOldInstall(dir) {
 }
 
 /** 造一个"新版本便携包"的 zip */
-function makeNewZip(srcDir, zipPath) {
+function makeNewZip(srcDir, zipPath, desktopVersion) {
   w(path.join(srcDir, 'internal', 'tray.ps1'), '# new tray')
   w(path.join(srcDir, 'internal', 'stop.bat'), '@echo off\r\nrem new stop\r\n')
   w(path.join(srcDir, 'internal', 'update.ps1'), '# new update script')
   w(path.join(srcDir, 'internal', 'node.exe'), 'FAKE-NODE-NEW')
   w(path.join(srcDir, 'internal', 'agent', 'index.js'), '// new agent')
   w(path.join(srcDir, 'internal', 'receiver', 'index.js'), '// new receiver')
+  if (desktopVersion) {
+    w(path.join(srcDir, 'internal', 'receiver', 'package.json'), JSON.stringify({ version: desktopVersion }))
+  }
   w(path.join(srcDir, 'internal', 'agent', 'models', 'local-training', 'python', 'python.exe'), 'NEW-TRAINING-RUNTIME')
   w(path.join(srcDir, 'internal', 'agent', 'models', 'local-training', 'model', 'model.safetensors'), 'NEW-GENERIC-BASE')
   w(path.join(srcDir, 'extension', 'manifest.json'), JSON.stringify({ manifest_version: 3, name: 'CoRead — AI 共读', version: '1.0.1', description: '微信读书划线共读、框选与划词翻译' }))
@@ -111,12 +114,12 @@ test('升级脚本：保留全部个人模型文件，新运行组件继续使�
     const filesOf = dir => Object.fromEntries(fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter(e => e.isFile())
       .map(e => { const file = path.join(e.parentPath, e.name); return [path.relative(dir, file), fs.readFileSync(file)] }))
     const savedTraining = filesOf(trainingDir)
-    makeNewZip(src, zip)
+    makeNewZip(src, zip, '1.0.2')
 
     const r = ps(['-File', UPDATE_PS1, '-Root', install, '-Zip', zip])
     const out = (r.stdout || '') + (r.stderr || '')
     assert.equal(r.status, 0, '升级脚本应当成功退出，实际输出：\n' + out)
-    assert.match(out, /已更新：1\.0\.0 → 1\.0\.1/, '应报告版本变化')
+    assert.match(out, /已更新：1\.0\.0 → 1\.0\.2/, '应报告后台版本变化')
 
     // ① 残留必须被清掉
     assert.equal(fs.existsSync(path.join(install, 'builtin', 'knowledge-graph-results.json')), false,
@@ -147,7 +150,7 @@ test('升级脚本：保留全部个人模型文件，新运行组件继续使�
 
     // ④ 留痕：升级日志要写上（出问题时有据可查）
     const log = fs.readFileSync(path.join(install, 'logs', 'update.log'), 'utf8')
-    assert.match(log, /update 1\.0\.0 -> 1\.0\.1/, '升级日志应记下版本变化')
+    assert.match(log, /update 1\.0\.0 -> 1\.0\.2/, '升级日志应记下后台版本变化')
 
     assert.deepEqual(filesOf(trainingDir), savedTraining, '全部模型、浮点权重、配置、反馈和登记必须逐字节保留')
     const runtimeDir = path.join(install, 'internal', 'agent', 'models', 'local-training')
@@ -211,6 +214,53 @@ test('升级脚本：递进来一个不是 CoRead 包的 zip —— 拒绝，且
   } finally {
     fs.rmSync(work, { recursive: true, force: true })
   }
+})
+
+test('同版本覆盖：明确报告已重新安装、完成时间、文件核对和浏览器生效步骤', () => {
+  const scratch = path.join(ROOT, 'test', 'scratch')
+  fs.mkdirSync(scratch, { recursive: true })
+  const work = fs.mkdtempSync(path.join(scratch, 'update-same-version-'))
+  const install = path.join(work, 'CoRead'), src = path.join(work, 'newpkg'), zip = path.join(work, 'new.zip')
+  try {
+    makeOldInstall(install)
+    w(path.join(install, 'extension', 'manifest.json'), JSON.stringify({ version: '1.0.1' }))
+    makeNewZip(src, zip)
+    const r = ps(['-File', UPDATE_PS1, '-Root', install, '-Zip', zip])
+    const out = (r.stdout || '') + (r.stderr || '')
+    assert.equal(r.status, 0, out)
+    assert.match(out, /同版本重新安装完成/)
+    assert.match(out, /版本号仍为 1\.0\.1；程序文件已重新替换并核对/)
+    assert.match(out, /完成时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/)
+    assert.match(out, /校验结果：\d+ 个程序文件与所选更新包一致/)
+    assert.match(out, /浏览器扩展还需手动生效/)
+    assert.match(out, /重新打开阅读器/)
+    assert.ok(out.indexOf('[6/6]') < out.indexOf('同版本重新安装完成'))
+    assert.equal(fs.readFileSync(path.join(install, 'internal', 'agent', 'index.js'), 'utf8'), '// new agent')
+    assert.equal(fs.readFileSync(path.join(install, 'data', 'sessions', 'chat.db'), 'utf8'), 'USER-CHAT-DB-BYTES')
+  } finally { fs.rmSync(work, { recursive: true, force: true }) }
+})
+
+test('文件存在但内容不一致：不能报告更新完成', () => {
+  const scratch = path.join(ROOT, 'test', 'scratch')
+  fs.mkdirSync(scratch, { recursive: true })
+  const work = fs.mkdtempSync(path.join(scratch, 'update-verify-'))
+  const install = path.join(work, 'CoRead'), src = path.join(work, 'newpkg'), zip = path.join(work, 'new.zip')
+  try {
+    makeOldInstall(install)
+    makeNewZip(src, zip)
+    const altered = fs.readFileSync(UPDATE_PS1, 'utf8').replace("Step '程序文件已替换'",
+      "Step '程序文件已替换'\n[System.IO.File]::WriteAllText((Join-Path $root 'internal\\agent\\index.js'), '// bad agent')")
+    const script = path.join(work, 'corrupt-copy.ps1')
+    w(script, altered)
+    assert.ok(fs.readFileSync(script).subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])))
+    const r = ps(['-File', script, '-Root', install, '-Zip', zip])
+    const out = (r.stdout || '') + (r.stderr || '')
+    assert.notEqual(r.status, 0, out)
+    assert.match(out, /更新未完成/)
+    assert.match(out, /文件不一致或缺失：internal\\agent\\index.js/)
+    assert.doesNotMatch(out, /当前已安装版本：|同版本重新安装完成|已更新：/)
+    assert.equal(fs.readFileSync(path.join(install, 'data', 'sessions', 'chat.db'), 'utf8'), 'USER-CHAT-DB-BYTES')
+  } finally { fs.rmSync(work, { recursive: true, force: true }) }
 })
 
 test('升级脚本：agent 已退出但随包 Python 仍运行时，中止替换并保留个人权重', async () => {

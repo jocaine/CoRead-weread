@@ -973,21 +973,11 @@ test('本轮作答范围同时交给草稿、正文和脑图，不增加调用',
   for (const call of model.calls) assert.ok(call.text.endsWith(instruction))
 })
 
-test('流水线：相处规则只进终稿、不进 R1（2026-10-27 用户定）', async () => {
-  const model = fakeModel({ draft: '1. 判断甲\n   验：无', reports: { 'K-1': REP() }, answer: '终稿正文' })
-  const it = runTasksPipeline({
-    hist: [], persona: '【背景档案】P', agreement: '【相处规则】1. 直接给判断',
-    anchored: '【本轮消息】A', question: 'q',
-    hits: ['A'], ...graphDeps(), complete: model.complete, stream: model.stream, log: () => {},
-  })
-  let r = await it.next()
-  while (!r.done) r = await it.next()
-  assert.equal(r.value, '终稿正文')
-  assert.doesNotMatch(model.calls[0].text, /相处规则/, 'R1 只负责列判断，不看相处规则')
-  const msgs = model.calls.at(-1).messages
-  assert.equal(msgs.at(-1).content, '【本轮消息】A', '问题永远是最后一条')
-  assert.match(msgs.at(-2).content, /相处规则/, '相处规则紧贴提问——它要的是"照这个说"')
-  assert.match(msgs.at(-3).content, /【这次要写的是回答/, '再往前才是材料与写法规矩')
+test('源码：相处规则放进 system（R1/R4 默认 system 带上），_meta 不带', () => {
+  assert.match(SRC, /function currentSystem\(/, '有统一的 system 拼装函数')
+  assert.match(SRC, /if \(opts\.conv === '_meta'\) return BASE_SYSTEM/, '_meta 不带相处规则')
+  assert.match(SRC, /opts\.system !== undefined \? opts\.system : currentSystem\(opts\)/, '默认 system 走 currentSystem（涵盖 R1/R4）')
+  assert.doesNotMatch(LIB_SRC, /const agree = String\(agreement/, 'R4 不再把相处规则单列为 user 消息')
 })
 
 test('流水线：没有命中 → 不派题，但照样列大纲、照样联网（2026-10-27 用户定）', async () => {
@@ -1038,7 +1028,9 @@ test('草稿漏待查时重写并执行补回的查询，规划身份与深度�
   })
   for await (const _ of it) {}
   assert.equal(requests.length, 2)
-  assert.match(requests[0].system, /内部作答规划/)
+  assert.equal(requests[0].system, undefined, 'R1 不再单独传 system，和 R4 共用默认系统提示词')
+  const r1Messages = requests[0].messages.map((m) => m.content).join('\n')
+  assert.match(r1Messages, /内部作答规划/, '草稿的角色与格式要求移到 user 消息')
   assert.equal(requests[0].thinking, true)
   assert.deepEqual(queries, ['2019年文件中的原文'])
   assert.ok(events.some(e => e.type === 'note' && e.text.includes('缺少待查块')))

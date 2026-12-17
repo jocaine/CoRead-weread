@@ -45,6 +45,11 @@ test('封面与已读状态在清空浏览器副本后仍从本机恢复，旧�
     assert.deepEqual(syncVideoViewed(db, [8, -1, 'bad']), [7], '不能把书籍结果误标成视频已读')
     const xhs = 'xhs_' + 'a'.repeat(24)
     assert.equal(syncVideoMeta(db, { [xhs]: { cover: 'https://example.com/xhs.jpg' } })[xhs].cover, 'https://example.com/xhs.jpg')
+    const dy = 'dy_7711364305454730530'
+    const dyFeed = 'dy_feed_' + 'b'.repeat(24)
+    assert.equal(syncVideoMeta(db, { [dy]: { cover: 'https://example.com/dy.jpg' } })[dy].cover, 'https://example.com/dy.jpg')
+    assert.equal(syncVideoMeta(db, { [dyFeed]: { cover: 'https://example.com/dy-feed.jpg' } })[dyFeed].cover,
+      'https://example.com/dy-feed.jpg')
     assert.equal(syncVideoMeta(db, { BV123: { cover: '', owner: '' } }).BV123.owner, '作者')
   } finally { db.close() }
 })

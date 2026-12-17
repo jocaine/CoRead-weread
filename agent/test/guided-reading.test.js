@@ -14,6 +14,20 @@ test('视频断句收到余额不足时直接退出，不再换步骤重试', as
   assert.deepEqual(calls, ['视频字幕断句'])
 })
 import { readingBlocks } from '../../extension/guided-reading-model.js'
+test('视频断句遇到网络故障就停止，不降级到归属标注和分段再连失败多次', async () => {
+  const calls = []
+  const flow = runGuidedReading({
+    request: { scope: 'video', text: '字幕内容'.repeat(60) + '\n' + '第二段字幕'.repeat(60) },
+    message: {},
+    complete: async ({ kind }) => { calls.push(kind); throw new Error('连不上模型 API（ENOTFOUND）：本次连接失败。') },
+  })
+  await assert.rejects(flow.next(), error => {
+    assert.equal(error.code, 'COREAD_READING_NETWORK')
+    assert.match(error.message, /网络问题.*无法查到模型服务器地址/)
+    return true
+  })
+  assert.deepEqual(calls, ['视频字幕断句'])
+})
 import { renderTraceEvent } from '../lib/l3-trace.js'
 
 // 这些用例验证段落编排；节点派题和报告的真实接线在 reading-discussion-reports.test.js 单独验证。
@@ -81,6 +95,22 @@ test('整篇链接用正文，不把链接当正文；长文明确拒绝而非�
   })
   assert.equal(source.text, '真实正文。')
   await assert.rejects(resolveReadingSource({ input: '字'.repeat(80001) }, {}), /未截断/)
+})
+
+test('B站图文整篇代读：article scope 输入链接时按文章加载，结果归入指定文章', async () => {
+  let requested = ''
+  const source = await resolveReadingSource({
+    version: 1, scope: 'article', input: 'https://www.bilibili.com/opus/966723264948731941',
+  }, {}, {
+    loadUrl: async (url) => {
+      requested = url
+      return { title: '怎么发图文', text: '真实图文正文。', url }
+    },
+  })
+  assert.equal(requested, 'https://www.bilibili.com/opus/966723264948731941')
+  assert.equal(source.text, '真实图文正文。')
+  assert.equal(source.title, '怎么发图文')
+  assert.equal(source.scope, '指定文章')
 })
 
 test('整个视频：用扩展传来的字幕当正文，不去抓网页', async () => {
@@ -188,6 +218,7 @@ test('视频错字修正档：每一处改动独自核对（替换不设整行�
   const polished = await polishOnly(call, raw)
   assert.equal(calls.length, 2, '第一档拒了才进第二档：' + calls.join(','))
   assert.match(loosePrompt, /明显的识别错字/, '第二档要用允许改错字的提示词')
+  assert.match(loosePrompt, /于、之、而、其、所、以、就、都、也、还、又、便、即、的、着、地、得/, '第二档要把完整白名单写给模型')
   const out = polished.split('\n')
   assert.equal(out.length, 2, '行数不变')
   assert.match(out[1], /^这一步它印证了列宁/, '明显的识别错字应被修正：' + out[1])
@@ -310,6 +341,33 @@ test('视频错字修正档：第一版没对齐的行重试一次，重试对�
   assert.match(polished.split('\n')[1], /^这一步它印证了列宁/, '重试对齐后应被收下：' + polished.split('\n')[1])
 })
 
+test('视频字幕纯标点兜底：改错字两档都失败后，再试一次只补标点（不改字）', async () => {
+  const filler = '我们接着把这件事的来龙去脉讲清楚因为很多人一直误解了这一层意思'
+  const tail = filler.repeat(3)
+  const clean = '第一行没有标点今天我们来聊一个话题' + tail
+  const typo = '这一步他印证了列宁的另一层判断' + tail
+  const raw = [clean, typo].join('\n')
+  const calls = []
+  let fallbackPrompt = ''
+  const polished = await polishOnly(async (kind, prompt) => {
+    calls.push(kind)
+    if (kind === '视频字幕纯标点兜底') {
+      fallbackPrompt = prompt
+      return `[1] 这一步他印证了列宁的另一层判断，${tail}。`
+    }
+    if (!prompt.includes('明显的识别错字')) {
+      return `[1] 第一行没有标点。今天我们来聊一个话题，${tail}。\n[2] 这一步它印证了列宁的另一层判断，${tail}。`
+    }
+    // 宽松档和重试档都多插了字 → 两次都拒
+    return `[1] 这一步它印证了列宁的另一层判断，另外还有别的意思，${tail}。`
+  }, raw)
+  assert.deepEqual(calls, ['视频字幕断句', '视频字幕错字修正', '视频字幕错字修正重试', '视频字幕纯标点兜底'],
+    '两档都失败才进纯标点兜底：' + calls.join(','))
+  assert.match(fallbackPrompt, /一个字都不许改/, '兜底提示要明确禁止改字')
+  assert.doesNotMatch(fallbackPrompt, /明显的识别错字/, '兜底只能给严格提示词')
+  assert.match(polished.split('\n')[1], /^这一步他印证了列宁/, '兜底收下标点版本（保留原字"他"）')
+})
+
 
 test('视频润色改动台账：收下的替换/删字与被拒的改动都记下来（原始行 + 操作明细）', async () => {
   const filler = '我们接着把这件事的来龙去脉讲清楚因为很多人一直误解了这一层意思'
@@ -399,12 +457,39 @@ test('接收端落库不许丢掉视频代读的 scope/text/title', async () => 
   const { fileURLToPath } = await import('node:url')
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
   const src = fs.readFileSync(path.join(root, 'receiver', 'index.js'), 'utf8')
-  assert.match(src, /'selection', 'chapter', 'article', 'onward', 'video'/, 'scope 白名单必须认 video')
-  assert.match(src, /data\.guidedReading\.scope === 'video'[\s\S]{0,200}text:/, 'video 的正文必须原样落库')
-  assert.match(src, /data\.guidedReading\.scope === 'video'[\s\S]{0,300}title:/, 'video 的标题必须原样落库')
+  assert.match(src, /'selection', 'chapter', 'article', 'onward', 'video', 'note'/, '必须识别视频和笔记范围')
+  assert.match(src, /\['video', 'note'\]\.includes\(data\.guidedReading\.scope\)[\s\S]{0,200}text:[\s\S]{0,100}title:/,
+    '视频和笔记的正文和标题必须保留')
   // 视频对话不是书：/books 列表必须排除 video_ 前缀（2026-12 用户实报"视频被归到书籍列表下面"）
   assert.match(src, /!\/\^video_\/\.test\(b\.base\)/, '/books 不许把视频代读对话当书列出来')
   assert.match(src, /'\/video-conversations'/, '视频代读要有自己的列表入口')
+})
+
+test('B站图文代读也进视频代读队列：待进行情、入队和旧稿替换都认 article', async () => {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+  const receiver = fs.readFileSync(path.join(root, 'receiver', 'index.js'), 'utf8')
+  const store = fs.readFileSync(path.join(root, 'agent', 'lib', 'chat-store.js'), 'utf8')
+  assert.match(receiver, /\.guidedReading\.scope'\) IN \('video', 'note', 'article'\)/,
+    '侧栏列表等待办状态时必须把 article 算进去')
+  assert.match(receiver, /\['video', 'note', 'article'\]\.includes\(guidedReading\?\.scope\)/,
+    'article 请求要进视频代读队列，重读时才不会叠出多份挂起')
+  assert.match(store, /\.guidedReading\.scope'\) IN \('video', 'note', 'article'\)/, '队列去重要认 article')
+  assert.match(store, /IN \('整个视频', '整条笔记', '指定文章'\)/, '重读时要替换上一版图文结果')
+})
+
+test('整条笔记：保留小红书正文和原出处，使用图文代读范围', async () => {
+  const sourceUrl = 'https://www.xiaohongshu.com/explore/aaaaaaaaaaaaaaaaaaaaaaaa'
+  const request = { scope: 'note', title: '笔记标题', text: '第一段正文。\n\n第二段正文。', sourceUrl }
+  const source = await resolveReadingSource(request, {}, {
+    loadUrl: () => assert.fail('正文已经由扩展读取'),
+  })
+  assert.equal(source.scope, '整条笔记')
+  assert.equal(source.text, request.text)
+  assert.equal(source.url, sourceUrl)
+  await assert.rejects(resolveReadingSource({ ...request, text: '' }, {}), /正文还没有取到/)
 })
 
 test('旧讨论回读只交原始问答和出处，不交模型生成的目录表述', () => {
@@ -910,8 +995,9 @@ test('带过段替读者讲内容、亲读段不重讲原文：两套规则按 k
   for await (const _chunk of gen) { /* 跑完整条流水线 */ }
   const rules = prompts[0].slice(0, prompts[0].lastIndexOf(MATERIAL_LABEL))
   assert.match(rules, /body 本身就是取舍说明/)
-  assert.match(rules, /核心意思与概括足够的具体依据/)
-  assert.match(rules, /概括替代不了的理解/)
+  assert.match(rules, /正文先直接说为什么不必亲读/)
+  assert.match(rules, /亲读（read）：正文以讲解为主/)
+  assert.match(rules, /不是只说“值得看”“留意这里”/)
   assert.match(rules, /不另设 reason 字段/)
   assert.doesNotMatch(rules, /取舍理由只写在 reason|不要重复reason/)
   assert.match(rules, /正文里用 \[原文\] 按顺序逐个对上/)
@@ -919,7 +1005,8 @@ test('带过段替读者讲内容、亲读段不重讲原文：两套规则按 k
   assert.match(rules, /数据和清单留在原文供核对/)
   assert.match(rules, /"highlights":\[/)
   // 起草调用的 system 与上面的规则一致，避免两条指令互相打架
-  assert.match(systems[0], /普通带过段只用一两句话交代核心意思/)
+  assert.match(systems[0], /pass以不必亲读的具体理由为主/)
+  assert.match(systems[0], /read以帮助读懂原文的讲解为主/)
 })
 
 /**
@@ -1279,6 +1366,27 @@ test('同一场旧讨论在哪段命中就在哪段出现（不做跨段去重�
   assert.match(prompts[1], /旧问题/)
 })
 
+test('模型网络失败立即报网络问题，不作为内容失败重试或吞掉', async () => {
+  for (const original of [
+    new TypeError('fetch failed', { cause: Object.assign(new Error('lookup failed'), { code: 'ENOTFOUND' }) }),
+    new Error('连不上模型 API（ENOTFOUND）：本次连接失败，已停止等待。'),
+    new Error('连不上模型 API：本次连接失败，已停止等待。'),
+  ]) {
+    let calls = 0
+    const gen = runGuidedReading({ request: { input: '第一段。\n\n第二段。' }, message: {},
+      complete: async () => { calls++; throw original },
+    })
+    await assert.rejects(gen.next(), error => {
+      assert.equal(error.code, 'COREAD_READING_NETWORK')
+      assert.match(error.message, /^网络问题：无法连接模型服务/)
+      assert.doesNotMatch(error.message, /内容核对|结果格式/)
+      assert.equal(error.cause, original)
+      return true
+    })
+    assert.equal(calls, 1)
+  }
+})
+
 test('分段两版都分不成时明确失败，不带着错误范围开始读', async () => {
   let calls = 0
   const gen = runGuidedReading({ request: { input: '第一段。\n\n第二段。' }, message: {},
@@ -1337,6 +1445,19 @@ test('代读进度通道接好：agent 写状态行 → 接收端留下来 → �
   assert.match(receiver, /progress: [^\n]*progress\.turnTs === Number\(pend\.since\)/, '视频列表只显示当前这一轮的进度')
   assert.match(sidebar, /function readingProgressLabel/, '侧栏要有"5/19 · 段标题"的文案函数')
   assert.match(sidebar, /step === 'reading' \? readingProgressLabel/, '思考气泡要显示它')
+})
+
+test('代读不写流式结束标记：没有开头的 -1 会把侧栏发送按钮卡在「停止」', async () => {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+  const agent = fs.readFileSync(path.join(root, 'agent', 'index.js'), 'utf8')
+  // 2026-12 用户实报：视频代读完、打开结果页，侧栏发送按钮显示「停止」。
+  // 代读不写流式分片（写分片的条件里有 !options.guidedReading），却仍补了一条只有
+  // _stream=-1 的结束标记；侧栏收到后会置 _streamDone，而视频结果分支不复位它。
+  assert.match(agent, /if \(!options\.guidedReading\) appendChatOutputStreamEnd\(key, options\.replyToTs\)/,
+    '没有流式分片的代读不能写流式结束标记')
 })
 
 test('重启后视频列表拉取失败不许当成"没读过"；重读期间不能打开旧稿', async () => {
@@ -1560,6 +1681,33 @@ test('正文同时生成，后段只读已有claim；乱序完成仍按原文排
   assert.equal(sections[1].highlights, undefined)
   assert.equal(sections[2].highlights, undefined)
   assert.deepEqual(progress.map(p => p.done), [0, 1, 2, 3])
+})
+
+test('视频与选段都保留带过重理由、亲读重讲解的要求，视频不再覆盖为一律展开', async () => {
+  const source = '第一段原文。\n\n第二段原文。'
+  for (const scope of ['selection', 'video']) {
+    const systems = []
+    for await (const _ of runGuidedReading({ request: { scope, text: source, input: source }, message: {},
+      complete: async ({ kind, system, messages }) => {
+        if (kind.startsWith('视频')) throw Error('保留输入字幕')
+        if (kind === '代读分段') return { mode: 'guided', reason: '有独立论证', overall: '两个观点', structure: '按原文顺序',
+          points: [{ cut: 1, claim: '重复前文' }, { cut: 2, claim: '解释关键区别' }] }
+        assert.equal(kind, '代读段落观点')
+        systems.push(system)
+        assert.match(system, /pass以不必亲读的具体理由为主/)
+        assert.match(system, /read以帮助读懂原文的讲解为主/)
+        const prompt = messages[0].content
+        assert.match(prompt, /正文先直接说为什么不必亲读/)
+        assert.match(prompt, /亲读（read）：正文以讲解为主/)
+        assert.doesNotMatch(prompt, /带过段先讲清内容|亲读段只给简短阅读指引|body 本身就是推荐亲读的具体理由/)
+        if (scope === 'video') assert.match(prompt, /视频有值得展开的内容，不等于每段都要展开/)
+        const pass = materialOf(prompt).claim === '重复前文'
+        return { kind: pass ? 'pass' : 'read', title: pass ? '重复' : '区别',
+          body: pass ? '这里只重申前面的结论，没有增加依据，不必细读。' : '这里要分清先后发生和因果关系，后者还需要排除其他解释。', usedDiscussionIds: [] }
+      },
+    })) {}
+    assert.equal(systems.length, 2, scope)
+  }
 })
 
 test('视频只兑现标题噱头时：整篇只检索一次，用真实旧讨论写一个总体判断', async () => {

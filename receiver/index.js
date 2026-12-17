@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readerFormat, READER_MIME } from '../extension/reader-format.js'
 import { validOnwardHandoff } from '../extension/onward-handoff-model.js'
 /**
  * CoRead 本地接收端
@@ -8,12 +9,20 @@ import { validOnwardHandoff } from '../extension/onward-handoff-model.js'
 
 import http from 'http'
 import { randomUUID } from 'node:crypto'
+import { pipeline } from 'node:stream/promises'
 import fs from 'fs'
 import path from 'path'
 import { execSync } from 'child_process'
 import { fileURLToPath } from 'url'
+import desktopPackage from './package.json' with { type: 'json' }
 import { GRAPH_FILE, readGraphFile, buildDemoGraph } from './graph-data.js'  // AI-020：会意图图数据
-import { writeApiConfig, validateApiConfigInput, resolveApiConfig, isConfigured } from '../agent/lib/api-config.js'  // 模型 API 配置（侧栏「⋯」入口的读写端）
+import {
+  writeApiConfig, validateApiConfigInput, resolveApiConfig, isConfigured,
+  writeVisionConfig, validateVisionConfigInput, resolveVisionConfig,
+  writeTtsConfig, validateTtsConfigInput, resolveTtsConfig,
+} from '../agent/lib/api-config.js'  // 模型 API 配置（侧栏「⋯」入口的读写端）
+import { completionOnce } from '../agent/lib/llm-api.js'
+import { readRules, writeRules, MAX_RULES, handleCommand as handleAgreement, isLegacyProse } from '../agent/lib/agreement.js'
 import { localEmbeddingStatus } from '../agent/lib/local-embedding.js'
 import { MAX_CANDIDATES } from '../agent/lib/graph-vector-search.js'
 // 自由模式多对话（2026-11 用户定调）：对话注册表（新建 / 列表 / 重命名 / 删除 + 消息计数）。
@@ -29,6 +38,11 @@ import { writeFileAtomic } from '../agent/lib/atomic-write.js'
 // 聊天存储（2026-10-02 方案 B）：消息改存 SQLite（agent 与 receiver 共用同一个库，
 // WAL 下可同时读写）。旧 chat_input/chat_output.jsonl 迁移后只作备份，不再读写。
 import { openChatStore, visibleHistoryRows } from '../agent/lib/chat-store.js'
+import {
+  MAX_SPEECH_BYTES, speechStatus, startSpeechDownload, transcribeSpeech, removeLocalSpeechModel,
+  setSpeechProvider, setTtsVoice, streamSpeech, synthesizeSpeech,
+} from '../agent/lib/local-speech.js'
+import { readVideoTranscript, saveVideoTranscript } from '../agent/lib/video-transcripts.js'
 import { normalizeReplyAnnotations } from '../agent/lib/reply-annotations.js'
 import { getReadingDocument, changeReadingNote, listReadingSummaries, manageReading, readingConversationAnnotation } from '../agent/lib/guided-reading-document.js'
 import { normalizeReadingAnchors } from '../extension/guided-reading-model.js'
@@ -62,7 +76,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 import {
   CHAT_DB, STREAM_FILE, AGENT_STATE_FILE, TOPIC_STACK_FILE, TOOLBOX_DIR, TOOL_HISTORY_FILE,
   BOOKS_DIR, ANNOTATIONS_FILE, SESSIONS_DIR, DEBUG_LOG, LOGS_DIR, layoutSummary, ensureDirs,
-  sessionStopFile, EXTENSION_ID_FILE, isExtensionId, BUILTIN_DIR, READING_DIR,
+  sessionStopFile, EXTENSION_ID_FILE, isExtensionId, BUILTIN_DIR, READING_DIR, AGREEMENT_FILE,
 } from '../agent/lib/paths.js'
 // 内置教程书：随包放在 builtin\，第一次启动时拷进书库（2026-10-21，规矩见该文件头部）
 import { seedGuideBook, seedGuideConversation } from './guide-book.js'
@@ -510,7 +524,10 @@ function readerBookHash(input) {
 }
 
 function readerDir(hash) { return path.join(BOOKS_DIR, readerBookHash(hash) || String(hash || '')) }
-function readerFilePath(hash) { return path.join(readerDir(hash), 'source.pdf') }
+function readerFilePath(hash, format) {
+  const type = format || readReaderMeta(hash)?.format || 'pdf'
+  return path.join(readerDir(hash), 'source.' + (Object.hasOwn(READER_MIME, type) ? type : 'pdf'))
+}
 
 /**
  * 这个名字是**真书名**，还是"磁盘上的兜底文件名"？（2026-11 加，用户实测踩到）
@@ -533,7 +550,7 @@ function readerFilePath(hash) { return path.join(readerDir(hash), 'source.pdf') 
  * ⚠️ 只在**已经有真名**时才拿它做判据（见 writeReaderMeta）：首次存书时哪怕名字是
  * `source.pdf` 也照存——空着比存个兜底名更糟，而且用户能自己改。
  */
-const GENERIC_READER_NAMES = new Set(['source.pdf', '未命名.pdf'])
+const GENERIC_READER_NAMES = new Set(['source.pdf', '未命名.pdf', 'source.epub', '未命名.epub', 'source.mobi', '未命名.mobi'])
 function isRealBookName(name) {
   const n = String(name == null ? '' : name).trim()
   if (!n) return false
@@ -877,6 +894,34 @@ function triggerInject(message) {
   }
 }
 
+// 相处规则面板（2026-12）：设置菜单「⋯ → 相处规则」的数据端。
+// 增删是机械操作（不调模型）；整理走 agreement.js 的同一套提示词与校验，
+// 模型调用从 receiver 发（不需要正在进行的对话，规则是全局的）。
+const AGREEMENT_JUDGE_SYSTEM = '你只负责按用户的指令输出要求格式的结果，不附加任何解释。'
+
+async function agreementLLM(prompt, maxTokens) {
+  const cfg = resolveApiConfig()
+  if (!isConfigured(cfg)) {
+    throw new Error('模型 API 未配置：请在侧栏右上角「⋯ → 模型 API 配置」里填写 API 地址与 Key')
+  }
+  const out = await completionOnce({
+    apiBase: cfg.apiBase,
+    apiKey: cfg.apiKey,
+    model: cfg.model,
+    system: AGREEMENT_JUDGE_SYSTEM,
+    prompt,
+    maxTokens: maxTokens || 2048,
+    temperature: 0,
+  })
+  if (!out.ok) throw new Error('模型输出被截断，请稍后重试')
+  return out.text
+}
+
+function agreementPayload(extra = {}) {
+  const { raw, rules } = readRules(AGREEMENT_FILE)
+  return { rules, max: MAX_RULES, invalid: isLegacyProse(raw), ...extra }
+}
+
 const server = http.createServer(async (req, res) => {
   const origin = req.headers.origin || ''
   res.setHeader('Access-Control-Allow-Origin', origin || '*')
@@ -886,6 +931,108 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
     res.writeHead(204); res.end(); return
+  }
+
+  if (req.url.split('?')[0] === '/video-transcript') {
+    if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8')
+    res.setHeader('Cache-Control', 'no-store')
+    try {
+      const key = new URL(req.url, 'http://localhost').searchParams.get('key') || ''
+      if (req.method === 'GET') res.end(JSON.stringify({ transcript: readVideoTranscript(key) }))
+      else if (req.method === 'POST') {
+        const input = JSON.parse(await readRawBody(req, 4 * 1024 * 1024))
+        res.end(JSON.stringify({ transcript: saveVideoTranscript(key, input) }))
+      } else { res.writeHead(405); res.end('{}') }
+    } catch (error) { res.statusCode = 400; res.end(JSON.stringify({ error: error.message })) }
+    return
+  }
+
+  if (req.url === '/speech/tts') {
+    if (!isExtensionOnly(origin, req) || req.method !== 'POST') {
+      res.writeHead(403); res.end('{}'); return
+    }
+    try {
+      const body = JSON.parse(await readRawBody(req, 128 * 1024))
+      const audio = await synthesizeSpeech(body?.text, body?.voice ? { voice: body.voice } : {})
+      res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': audio.length, 'Cache-Control': 'no-store' })
+      res.end(audio)
+    } catch (error) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ error: error.message }))
+    }
+    return
+  }
+
+  // 流式朗读：把 DeepSeek 的 PCM 响应原样转给扩展，不在这里攒整段。
+  if (req.url === '/speech/tts-stream') {
+    if (!isExtensionOnly(origin, req) || req.method !== 'POST') {
+      res.writeHead(403); res.end('{}'); return
+    }
+    const abort = new AbortController()
+    const onClose = () => { if (!res.writableEnded) abort.abort() }
+    res.on('close', onClose)
+    try {
+      const body = JSON.parse(await readRawBody(req, 128 * 1024))
+      const stream = await streamSpeech(body?.text, {
+        ...(body?.voice ? { voice: body.voice } : {}),
+        signal: abort.signal,
+      })
+      res.writeHead(200, {
+        'Content-Type': 'audio/pcm',
+        'Cache-Control': 'no-store',
+        'X-Audio-Sample-Rate': '24000',
+        'X-Audio-Channels': '1',
+        'X-Audio-Bits': '16',
+      })
+      if (typeof res.flushHeaders === 'function') res.flushHeaders()
+      await pipeline(stream, res)
+    } catch (error) {
+      if (!res.headersSent && !res.destroyed) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ error: error.message }))
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.destroy()
+      }
+    } finally {
+      res.off('close', onClose)
+    }
+    return
+  }
+
+  if (['/speech/status', '/speech/download', '/speech/provider', '/speech/tts-voice', '/speech/transcribe', '/speech/remove'].includes(req.url)) {
+    const method = req.url === '/speech/status' ? 'GET' : 'POST'
+    if (!isExtensionOnly(origin, req) || req.method !== method) {
+      res.writeHead(403); res.end('{}'); return
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8')
+    res.setHeader('Cache-Control', 'no-store')
+    try {
+      let result
+      if (req.url === '/speech/transcribe') {
+        result = await transcribeSpeech(await readRawBody(req, MAX_SPEECH_BYTES))
+      } else if (req.url === '/speech/remove') {
+        result = await removeLocalSpeechModel()
+      } else {
+        if (req.url === '/speech/download') {
+          startSpeechDownload()
+        }
+        if (req.url === '/speech/provider') {
+          const { provider } = JSON.parse(await readRawBody(req, 8192))
+          await setSpeechProvider(provider)
+        }
+        if (req.url === '/speech/tts-voice') {
+          const { voice } = JSON.parse(await readRawBody(req, 8192))
+          await setTtsVoice(voice)
+        }
+        result = await speechStatus()
+      }
+      res.end(JSON.stringify(result))
+    } catch (error) {
+      res.statusCode = 400
+      res.end(JSON.stringify({ error: error.code === 'TOO_LARGE' ? '音频超过 30 分钟。' : error.message }))
+    }
+    return
   }
 
   if (req.url === '/tray/video-completions' && req.method === 'POST') {
@@ -1006,7 +1153,7 @@ const server = http.createServer(async (req, res) => {
   // 而插件侧栏必须在任何情况下都能拿到明确答案。
   if (req.method === 'GET' && req.url.split('?')[0] === '/ping') {
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ ok: true, t: Date.now(), replyAnnotationsVersion: 1, guidedReadingVersion: 1, onwardReadingVersion: 1 }))
+    res.end(JSON.stringify({ ok: true, t: Date.now(), desktopVersion: desktopPackage.version, replyAnnotationsVersion: 2, guidedReadingVersion: 1, onwardReadingVersion: 1, noteReadingVersion: 1 }))
     return
   }
 
@@ -1183,6 +1330,8 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && req.url.split('?')[0] === '/api-config') {
     if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
     const cfg = resolveApiConfig()
+    const vision = resolveVisionConfig()
+    const tts = resolveTtsConfig()
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({
       apiBase: cfg.apiBase,
@@ -1190,7 +1339,29 @@ const server = http.createServer(async (req, res) => {
       model: cfg.model,
       configured: isConfigured(cfg),
       source: cfg.source,
+      // 翻译 / 识图模型（2026-12）：custom 是用户自己填的覆盖项，effective 是
+      // 与对话模型合并后的生效值（空项沿用对话模型）。两套都给，面板才能既显示
+      // 「我填了什么」又显示「实际会打到哪里」。
+      vision: {
+        custom: { apiBase: vision.visionBase, apiKey: vision.visionKey, model: vision.visionModel },
+        effective: vision.effective,
+        configured: vision.configured,
+      },
+      tts: {
+        custom: { apiBase: tts.ttsBase, apiKey: tts.ttsKey, model: tts.ttsModel },
+        effective: tts.effective,
+        configured: tts.configured,
+      },
     }))
+    return
+  }
+
+  // 相处规则清单（GET /agreement）——「⋯ → 相处规则」面板的数据源。
+  // 规则是全局的，不需要先打开书或进入任何对话。
+  if (req.method === 'GET' && req.url.split('?')[0] === '/agreement') {
+    if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+    res.end(JSON.stringify(agreementPayload()))
     return
   }
 
@@ -1289,7 +1460,7 @@ const server = http.createServer(async (req, res) => {
       // 侧栏靠它显示「正在代读…」，并在面板重开、切标签页之后仍然看得到进度——
       // 这是服务端事实，不依赖侧栏内存（2026-12 用户实报"过一会儿就不知道有没有在工作"）。
       const pendingStmt = store.db.prepare(
-        "SELECT COUNT(*) AS n, MIN(ts) AS since FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND json_extract(payload, '$.guidedReading.scope') = 'video'",
+        "SELECT COUNT(*) AS n, MIN(ts) AS since FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND json_extract(payload, '$.guidedReading.scope') IN ('video', 'note', 'article')",
       )
       for (const r of rows) {
         const pend = pendingStmt.get(r.conv) || {}
@@ -1506,7 +1677,7 @@ const server = http.createServer(async (req, res) => {
     if (!hash) { res.writeHead(400); res.end('bad hash'); return }
     let buf
     try { buf = fs.readFileSync(readerFilePath(hash)) } catch { res.writeHead(404); res.end('not found'); return }    res.writeHead(200, {
-      'Content-Type': 'application/pdf',
+      'Content-Type': READER_MIME[readReaderMeta(hash)?.format || 'pdf'] || READER_MIME.pdf,
       'Content-Length': buf.length,
       'Cache-Control': 'no-store',
     })
@@ -1566,6 +1737,28 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
+  // LangBot 本机桥接只按提问 ID 取回对应回答，不开放聊天历史或全局事件流。
+  if (req.method === 'GET' && req.url.split('?')[0] === '/bridge/result') {
+    if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+    const u = new URL(req.url, 'http://localhost')
+    const questionId = Number(u.searchParams.get('id'))
+    if (!Number.isSafeInteger(questionId) || questionId <= 0) {
+      res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'bad id' })); return
+    }
+    const question = chatStore().getMessage(questionId)
+    if (!question || question.role !== 'user' || question.conv !== '_common') {
+      res.writeHead(404, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'question not found' })); return
+    }
+    const reply = chatStore().getReply(questionId)
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+    res.end(JSON.stringify({
+      ok: true,
+      done: Boolean(reply),
+      ...(reply ? { reply: { content: reply.content, status: reply.status } } : {}),
+    }))
+    return
+  }
+
   // SSE 订阅（GET /events[?lastId=..]）
   if (req.method === 'GET' && req.url.split('?')[0] === '/events') {
     // 来源限制：只允许扩展订阅事件流，任意网页不可偷听聊天推送（评审 P1）
@@ -1617,17 +1810,18 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ ok: false, error: tooLarge ? '文件超过 300MB，未存入书库' : '读取请求体失败' }))
       return
     }
-    if (!buf.length || buf.slice(0, 5).toString('latin1') !== '%PDF-') {
+    let format
+    try { format = readerFormat(buf) } catch {
       res.writeHead(400, { 'Content-Type': 'application/json' })
-      res.end('{"ok":false,"error":"不是 PDF 文件"}')
+      res.end('{"ok":false,"error":"请选择 PDF、EPUB 或 MOBI 文件"}')
       return
     }
     try {
       const dir = readerDir(hash)
       fs.mkdirSync(dir, { recursive: true })
-      fs.writeFileSync(readerFilePath(hash), buf)
-      const name = decodeURIComponent(u.searchParams.get('name') || '')
-      const meta = writeReaderMeta(hash, { name, size: buf.length, lastOpenedAt: Date.now() })
+      fs.writeFileSync(readerFilePath(hash, format), buf)
+      const name = u.searchParams.get('name') || ''
+      const meta = writeReaderMeta(hash, { name, format, size: buf.length, lastOpenedAt: Date.now() })
       // 存原件的同时登记共读侧（此时书名一定拿得到——浏览器给的文件名）
       registerReaderBook({ bookId: READER_BOOK_PREFIX + hash, name })
       console.log(`[reader] 存入书库 ${hash.slice(0, 12)}… ${name || '(未命名)'} ${(buf.length / 1048576).toFixed(1)}MB`)
@@ -1739,6 +1933,118 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({
         ok: true, apiBase: v.value.apiBase, model: v.value.model, configured: true, source: 'plugin',
       }))
+      return
+
+    } else if (url === '/api-config/vision') {
+      // 保存「翻译与识图」模型配置（模型 API 配置里的同名页签）。
+      // 与 /api-config 同一份文件、同样只认扩展页；三项都可留空 = 沿用对话模型。
+      if (!isExtensionOnly(origin, req)) {
+        res.writeHead(403); res.end(JSON.stringify({ ok: false, error: 'forbidden' })); return
+      }
+      const v = validateVisionConfigInput(data)
+      if (!v.ok) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: v.error }))
+        return
+      }
+      try {
+        writeVisionConfig(v.value)
+      } catch (e) {
+        console.error('[api-config] 翻译与识图配置写入失败：', e.message)
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: '写入配置失败：' + e.message }))
+        return
+      }
+      console.log(`[api-config] 已更新翻译与识图 base=${v.value.visionBase || '沿用对话模型'} model=${v.value.visionModel || '沿用对话模型'}`)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, vision: {
+        custom: { apiBase: v.value.visionBase, apiKey: v.value.visionKey, model: v.value.visionModel },
+      } }))
+      return
+
+    } else if (url === '/api-config/tts') {
+      if (!isExtensionOnly(origin, req)) {
+        res.writeHead(403); res.end(JSON.stringify({ ok: false, error: 'forbidden' })); return
+      }
+      const v = validateTtsConfigInput(data)
+      if (!v.ok) { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: v.error })); return }
+      try { writeTtsConfig(v.value) } catch (e) {
+        res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: '写入配置失败：' + e.message })); return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, tts: { custom: { apiBase: v.value.ttsBase, apiKey: v.value.ttsKey, model: v.value.ttsModel } } }))
+      return
+
+    } else if (url === '/agreement/organize') {
+      // 相处规则：用户说原始要求 → AI 整理 → 写盘。与 agent 里的 /相处 共用
+      // agreement.js 的提示词、校验与回执（不要求有正在进行的对话）。
+      if (!isExtensionOnly(origin, req)) {
+        res.writeHead(403); res.end(JSON.stringify({ ok: false, error: 'forbidden' })); return
+      }
+      const text = String(data && data.text || '').trim()
+      if (!text) {
+        res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: '请先输入你的要求' })); return
+      }
+      const sr = await handleAgreement(text, AGREEMENT_FILE, {
+        callLLM: agreementLLM,
+        maxTokens: 8192,
+        log: (m) => console.log(`  [相处] ${m}`),
+      })
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+      res.end(JSON.stringify(agreementPayload({ ok: true, reply: sr.reply })))
+      return
+
+    } else if (url === '/agreement/update') {
+      // 手动改一条（不调模型）：添加只能走 AI 整理（防重复/冲突/说不清），
+      // 但已整理好的条目允许用户直接改措辞。按条目原文匹配，避免序号错位。
+      if (!isExtensionOnly(origin, req)) {
+        res.writeHead(403); res.end(JSON.stringify({ ok: false, error: 'forbidden' })); return
+      }
+      const { raw, rules } = readRules(AGREEMENT_FILE)
+      if (isLegacyProse(raw)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: '现有 agreement.md 不是条目清单（旧版散文格式），未改动。' })); return
+      }
+      const from = String(data && data.from || '').trim()
+      const to = String(data && data.to || '').replace(/\s*\n\s*/g, ' ').trim()
+      const at = rules.indexOf(from)
+      if (!from || at < 0) {
+        res.writeHead(404, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: '这条规则已不存在，请刷新列表' })); return
+      }
+      if (!to) {
+        res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: '内容不能为空' })); return
+      }
+      if (to !== from && rules.includes(to)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: '清单里已经有一条一模一样的内容' })); return
+      }
+      const next = rules.slice()
+      next[at] = to
+      if (!writeRules(AGREEMENT_FILE, next)) {
+        res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: '写入失败（文件被占用？），未改动。' })); return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+      res.end(JSON.stringify(agreementPayload({ ok: true })))
+      return
+
+    } else if (url === '/agreement/delete') {
+      // 手动删一条（不调模型）：按条目原文匹配，避免列表刷新导致序号错位。
+      if (!isExtensionOnly(origin, req)) {
+        res.writeHead(403); res.end(JSON.stringify({ ok: false, error: 'forbidden' })); return
+      }
+      const { raw, rules } = readRules(AGREEMENT_FILE)
+      if (isLegacyProse(raw)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: '现有 agreement.md 不是条目清单（旧版散文格式），未改动。' })); return
+      }
+      const target = String(data && data.text || '').trim()
+      const at = rules.indexOf(target)
+      if (!target || at < 0) {
+        res.writeHead(404, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: '这条规则已不存在，请刷新列表' })); return
+      }
+      const next = rules.slice(0, at).concat(rules.slice(at + 1))
+      if (!writeRules(AGREEMENT_FILE, next)) {
+        res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: '写入失败（文件被占用？），未改动。' })); return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+      res.end(JSON.stringify(agreementPayload({ ok: true })))
       return
 
     } else if (url === '/annotation') {
@@ -1960,19 +2266,19 @@ const server = http.createServer(async (req, res) => {
         ? { version: 1, input: data.guidedReading.input,
           ...(data.guidedReading.scope === 'onward' && Number.isSafeInteger(data.guidedReading.chapterUidInt)
             ? { chapterUidInt: data.guidedReading.chapterUidInt } : {}),
-          ...(['selection', 'chapter', 'article', 'onward', 'video'].includes(data.guidedReading.scope) ? { scope: data.guidedReading.scope } : {}),
+          ...(['selection', 'chapter', 'article', 'onward', 'video', 'note'].includes(data.guidedReading.scope) ? { scope: data.guidedReading.scope } : {}),
           ...(typeof data.guidedReading.sourceUrl === 'string' && /^https?:\/\//i.test(data.guidedReading.sourceUrl) ? { sourceUrl: data.guidedReading.sourceUrl } : {}),
           /**
            * 视频代读的正文与标题：**必须原样落库**。
            *
-           * 视频字幕只能在浏览器里取（页面上下文才带 B 站登录 cookie），agent 读的是
+          * 视频文字只能在浏览器里取（B 站 / 小红书的站点字幕、抖音的语音转写），agent 读的是
            * 库里这条 payload；这里少写一个字段，agent 那边就是"没有可读正文"。
            * 2026-12 实测踩过：白名单只放 version/input/scope/sourceUrl，scope 也不认
            * video，于是整次代读当场失败，报的却是"请选择正文"（见 guided-reading.js 的
            * resolveReadingSource）。正文按 20 万字兜底，真正的上限由 agent 的
            * MAX_READING_CHARS（8 万）把关，那里报错更清楚，不要在这里静默截断。
            */
-          ...(data.guidedReading.scope === 'video'
+          ...(['video', 'note'].includes(data.guidedReading.scope)
             ? { text: String(data.guidedReading.text || '').slice(0, 200000),
               title: String(data.guidedReading.title || '').slice(0, 300) }
             : {}),
@@ -2013,7 +2319,7 @@ const server = http.createServer(async (req, res) => {
             bookId, bookTitle: bookTitle || '', chapter: chapter || '', chapterUid: chapterUid || '',
             selectedText: selectedText || '', refs: Array.isArray(refs) ? refs : undefined,
           }
-          return guidedReading?.scope === 'video'
+          return ['video', 'note', 'article'].includes(guidedReading?.scope)
             ? chatStore().queueVideoReading(message)
             : { id: chatStore().insertMessage(message), ts: entry.timestamp, deletedIds: [] }
         } catch (e) { console.log('[chat] 写库失败: ' + e.message); return null }
@@ -2268,7 +2574,7 @@ const server = http.createServer(async (req, res) => {
       }
       const dir = readerDir(hash)
       const removedFiles = []
-      for (const name of ['source.pdf', READER_META]) {
+      for (const name of ['source.pdf', 'source.epub', 'source.mobi', READER_META]) {
         try { fs.rmSync(path.join(dir, name), { force: true }); removedFiles.push(name) } catch {}
       }
       // 书库侧两件都清掉了、目录里也没别的东西（没有 meta.json 等共读侧残留）→ 收掉空目录

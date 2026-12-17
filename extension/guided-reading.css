@@ -67,7 +67,7 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
   transition: background 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
 }
 .topbar.scrolled {
-  background: rgba(251, 251, 253, .78);
+  background: var(--canvas);
   -webkit-backdrop-filter: saturate(180%) blur(30px);
   backdrop-filter: saturate(180%) blur(30px);
   border-bottom-color: var(--hairline);
@@ -137,7 +137,7 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
   min-width: 132px;
   padding: 6px;
   border-radius: 12px;
-  background: rgba(255, 255, 255, .98);
+  background: var(--canvas);
   -webkit-backdrop-filter: saturate(180%) blur(30px);
   backdrop-filter: saturate(180%) blur(30px);
   box-shadow: 0 6px 24px rgba(0, 0, 0, .16), 0 0 0 .5px rgba(0, 0, 0, .06);
@@ -176,7 +176,7 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
   max-height: min(64dvh, 560px);
   padding: 6px;
   border-radius: 12px;
-  background: rgba(255, 255, 255, .98);
+  background: var(--canvas);
   -webkit-backdrop-filter: saturate(180%) blur(30px);
   backdrop-filter: saturate(180%) blur(30px);
   box-shadow: 0 6px 24px rgba(0, 0, 0, .16), 0 0 0 .5px rgba(0, 0, 0, .06);
@@ -219,13 +219,13 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
 }
 /* 只有"建议亲读"的段才标出来 */
 .toc-mode { flex: none; font-size: 11px; color: var(--accent-text); }
-/* 目录的第二种入口：嵌入阅读器时没有顶栏，用它；独立页始终不出现 */
-.toc-fab { display: none; }
+/* 目录与外观的第二种入口：嵌入阅读器时没有顶栏，用它；独立页始终不出现。 */
+.result-fabs { display: none; }
 
 /* HIG › Feedback：可点元素要有明确的按下反馈 */
 .view-switch button:active,
 .icon-btn:active,
-.toc-fab:active,
+.result-fabs button:active,
 .jump-back:active,
 .toc-list button:active,
 .doc-menu button:active,
@@ -238,7 +238,7 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
 @media (pointer: coarse) {
   .icon-btn { width: 44px; height: 44px; }
   .toc-btn { width: auto; padding: 0 12px; }
-  .toc-fab { height: 44px; padding: 0 16px; font-size: 13px; }
+  .result-fabs button { height: 44px; padding: 0 16px; font-size: 13px; }
   .jump-back { min-height: 44px; padding: 0 18px; font-size: 13px; }
   .view-switch button { min-height: 44px; padding: 12px 14px; }
   .doc-menu button { min-height: 44px; }
@@ -505,7 +505,7 @@ h2 {
   padding: 6px 10px;
   border: 1px solid var(--hairline);
   border-radius: 8px;
-  background: rgba(251, 251, 253, .92);
+  background: var(--canvas);
   -webkit-backdrop-filter: saturate(180%) blur(20px);
   backdrop-filter: saturate(180%) blur(20px);
   box-shadow: 0 2px 10px rgba(0, 0, 0, .10);
@@ -610,7 +610,7 @@ mark:hover { background: rgba(255, 214, 10, .45); }
   padding: 7px 13px;
   border: 0;
   border-radius: 999px;
-  background: rgba(255, 255, 255, .92);
+  background: var(--canvas);
   -webkit-backdrop-filter: blur(20px);
   backdrop-filter: blur(20px);
   color: var(--ink-1);
@@ -633,7 +633,7 @@ mark:hover { background: rgba(255, 214, 10, .45); }
   border: 0;
   border-radius: 999px;
   padding: 8px 14px;
-  background: rgba(255, 255, 255, .92);
+  background: var(--canvas);
   -webkit-backdrop-filter: blur(20px);
   backdrop-filter: blur(20px);
   box-shadow: 0 2px 10px rgba(0, 0, 0, .10), 0 0 0 .5px rgba(0, 0, 0, .06);
@@ -669,11 +669,12 @@ dialog h2 { font-size: 17px; font-weight: 600; margin: 0 0 14px; }
   padding: 2px 0 2px 14px;
   color: var(--ink-2);
 }
+.note-comment-field { position: relative; }
 #note-comment {
   display: block;
   width: 100%;
   resize: vertical;
-  padding: 10px 12px;
+  padding: 10px 46px 10px 12px;
   border: 0;
   border-radius: 10px;
   line-height: 1.7;
@@ -682,6 +683,8 @@ dialog h2 { font-size: 17px; font-weight: 600; margin: 0 0 14px; }
   font-size: 13px;
 }
 #note-comment::placeholder { color: var(--ink-4); }
+.note-voice-status { display: block; margin-top: 6px; color: var(--ink-2); font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; }
+.note-voice-status[hidden] { display: none; }
 .note-actions { display: flex; align-items: center; gap: 8px; margin-top: 16px; }
 .note-actions span { flex: 1; }
 .note-actions button { cursor: pointer; }
@@ -690,15 +693,77 @@ dialog h2 { font-size: 17px; font-weight: 600; margin: 0 0 14px; }
 .note-actions .plain.danger { color: var(--danger); }
 .note-actions .primary {
   border: 0;
-  background: var(--accent);
+  background: var(--rd-primary-bg, var(--accent));
   color: #fff;
   font-size: 13px;
   font-weight: 500;
   padding: 8px 18px;
   border-radius: 999px;
 }
-.note-actions .primary:hover { background: #06ad56; }
+.note-actions .primary:hover { background: var(--rd-primary-hover, #06ad56); }
+#note-mic {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  display: inline-grid;
+  place-items: center;
+  inline-size: 32px;
+  block-size: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-3);
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+#note-mic svg { inline-size: 16px; block-size: 16px; }
+#note-mic:hover:not(:disabled) { background: var(--fill-1); color: var(--ink-1); }
+#note-mic:active:not(:disabled) { background: var(--hairline); }
+#note-mic:disabled { opacity: .55; cursor: default; }
+#note-mic[data-state="recording"] { background: var(--accent-soft); color: var(--accent-text); }
 #note-error { color: var(--danger); font-size: 12px; min-height: 18px; margin: 8px 0 0; }
+
+#voice-indicator {
+  position: fixed;
+  top: 60px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  background: var(--canvas);
+  background: color-mix(in srgb, var(--canvas) 82%, transparent);
+  color: var(--ink-1);
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .10);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  backdrop-filter: blur(20px) saturate(1.4);
+  pointer-events: none;
+  user-select: none;
+}
+#voice-indicator[hidden] { display: none; }
+#voice-indicator .vi-bars { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 2px; height: 14px; }
+#voice-indicator .vi-bars span { display: block; width: 2px; border-radius: 2px; background: var(--accent-text); animation: coread-voice-bar 900ms ease-in-out infinite; }
+#voice-indicator .vi-bars span:nth-child(1) { height: 8px; animation-delay: -600ms; }
+#voice-indicator .vi-bars span:nth-child(2) { height: 12px; animation-delay: -200ms; }
+#voice-indicator .vi-bars span:nth-child(3) { height: 14px; animation-delay: -400ms; }
+#voice-indicator .vi-bars span:nth-child(4) { height: 10px; animation-delay: -300ms; }
+#voice-indicator .vi-bars span:nth-child(5) { height: 7px; animation-delay: -500ms; }
+#voice-indicator #voice-indicator-text { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+#voice-indicator .vi-time { flex: 0 0 auto; min-width: 32px; font-size: 11px; color: var(--ink-3); font-variant-numeric: tabular-nums; text-align: right; }
+#voice-indicator .vi-time:empty { display: none; }
+@keyframes coread-voice-bar { 0%, 100% { transform: scaleY(.35); opacity: .55; } 50% { transform: scaleY(1); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  #voice-indicator .vi-bars span { animation: none; transform: none; opacity: 1; }
+}
 
 #page-notice {
   position: fixed;
@@ -717,22 +782,66 @@ dialog h2 { font-size: 17px; font-weight: 600; margin: 0 0 14px; }
   max-width: calc(100vw - 32px);
 }
 
+/* ── 阅读外观：和阅读器同一套纸面，面板同「⋯」菜单一档弹层 ───────────────── */
+/* 面板是 popover：位置不用 JS 摆——独立页顶栏 52px 高，嵌入页浮钮在 8px + 28px，
+   两处都是固定落点，直接给两套 inset（嵌入那套在下面的「嵌入阅读器内」一段）。 */
+#appearance-panel {
+  position: fixed;
+  inset: 60px 20px auto auto;
+  width: min(340px, calc(100vw - 32px));
+  max-height: calc(100dvh - 76px);
+  overflow: auto;
+  margin: 0;
+  padding: 16px;
+  border: 0;
+  border-radius: 12px;
+  color: var(--ink-1);
+  background: var(--canvas);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .16), 0 0 0 .5px rgba(0, 0, 0, .06);
+  font-size: 13px;
+  line-height: 1.6;
+}
+#appearance-panel strong { display: block; font-size: 13px; font-weight: 600; }
+.appearance-options { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+#appearance-panel label { display: flex; flex-direction: column; align-items: center; gap: 6px; cursor: pointer; }
+#appearance-panel input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.appearance-preview {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 52px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  font: 20px Georgia, serif;
+}
+.appearance-name { font-size: 12px; color: var(--ink-2); }
+#appearance-panel input:checked + .appearance-preview { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+#appearance-panel input:focus-visible + .appearance-preview { outline: 3px solid var(--accent-text); outline-offset: 3px; }
+#appearance-panel input:checked ~ .appearance-name { color: var(--ink-1); font-weight: 600; }
+#appearance-panel label:hover .appearance-preview { box-shadow: 0 0 0 1px var(--accent-text); }
+.appearance-note { margin: 12px 0 0; font-size: 12px; line-height: 1.6; color: var(--ink-3); }
+
 /* ── 嵌入阅读器内 ─────────────────────────────────────────────────────── */
 .in-place-result .topbar { display: none; }
-/* 嵌入时没有顶栏：目录换成右上角一颗浮钮（点开的面板还是同一个）。
-   位置贴着面板顶边，正文的 40px 上留白够它站，不会压到第一行字。 */
-.in-place-result .toc-fab {
+/* 嵌入时没有顶栏：目录与外观换成右上角两颗浮钮（点开的还是同一份面板）。
+   位置贴着面板顶边，正文的 40px 上留白够它们站，不会压到第一行字。 */
+.in-place-result .result-fabs {
   position: fixed;
   top: 8px;
   right: 10px;
   z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.in-place-result .result-fabs button {
   display: inline-flex;
   align-items: center;
   height: 28px;
   padding: 0 12px;
   border: 0;
   border-radius: 999px;
-  background: rgba(255, 255, 255, .9);
+  background: var(--canvas);
   -webkit-backdrop-filter: blur(20px);
   backdrop-filter: blur(20px);
   box-shadow: 0 2px 10px rgba(0, 0, 0, .10), 0 0 0 .5px rgba(0, 0, 0, .06);
@@ -740,7 +849,10 @@ dialog h2 { font-size: 17px; font-weight: 600; margin: 0 0 14px; }
   font-size: 12px;
   cursor: pointer;
 }
-.in-place-result .toc-fab:hover { background: var(--canvas); color: var(--ink-1); }
+.in-place-result .result-fabs button:hover { background: var(--canvas); color: var(--ink-1); }
+/* 面板贴在浮钮下面（浮钮 8 + 28 高，再留 8）；触屏浮钮高 44，往下让开。 */
+.in-place-result #appearance-panel { top: 44px; right: 10px; }
+@media (pointer: coarse) { .in-place-result #appearance-panel { top: 60px; } }
 /* 嵌入阅读器时贴边收紧一点，别压住正文第一行 */
 .in-place-result .jump-back { left: 12px; bottom: 12px; }
 .in-place-result #workspace { height: 100dvh; }
@@ -767,3 +879,13 @@ dialog h2 { font-size: 17px; font-weight: 600; margin: 0 0 14px; }
   #read-progress, .topbar, .icon-btn, .toc-list button, .reading-copy .cite, .sources li, .jump-back { transition: none; }
   .doc-menu, .toc-panel { animation: none; }
 }
+
+/* 深色阅读时，灰色轨道与引用提示也保持可辨识。 */
+:root[data-appearance="night"] { --source-band: rgba(230,196,72,.22); --source-band-active: rgba(230,196,72,.34); }
+:root[data-appearance="night"] .view-switch,
+:root[data-appearance="night"] .icon-btn:hover,
+:root[data-appearance="night"] .icon-btn[aria-expanded="true"] { background: var(--fill-1); }
+:root[data-appearance="night"] #reading-scroll::-webkit-scrollbar-thumb,
+:root[data-appearance="night"] #source-reader-scroll::-webkit-scrollbar-thumb { background-color: var(--ink-3); }
+:root[data-appearance="night"] .source-cite { --cite-band: rgba(255,255,255,.08); }
+:root[data-appearance="night"] .source-cite:is(:hover, :focus-visible) { --cite-band: rgba(255,255,255,.14); }

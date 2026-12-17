@@ -6,7 +6,7 @@ export function syncVideoMeta(db, entries = {}, { onlyMissing = false } = {}) {
   db.exec('BEGIN IMMEDIATE')
   try {
     for (const [key, value] of Object.entries(entries || {})) {
-      if (!/^(BV[0-9A-Za-z]+|xhs_[0-9a-f]{24})$/.test(key) || !value || typeof value !== 'object') continue
+      if (!/^(BV[0-9A-Za-z]+|xhs_[0-9a-f]{24}|dy_(?:\d{15,25}|feed_[a-f0-9]{24}))$/.test(key) || !value || typeof value !== 'object') continue
       const prev = JSON.parse(read.get(key)?.payload || '{}')
       const next = { ...prev }
       const cover = typeof value.cover === 'string' && value.cover.length <= 8192 && /^https?:\/\//.test(value.cover) ? value.cover : ''

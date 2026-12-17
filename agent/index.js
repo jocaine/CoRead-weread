@@ -23,9 +23,10 @@ import { consolidateThreadQuestion } from './lib/thread-question.js'
 import { consolidateDiscussion, addDerivedEdge, addCitationEdges, pruneRedundantCitationEdges, groupExcerpts, segmentBook } from './lib/graph-consolidate.js'
 import { segmentStack } from './lib/segment-stack.js'
 import { l3Block } from './lib/l3-context.js'  // L3 上下文渲染（2026-10 定调：来源见模块头）
-// 相处规则（2026-10 定调）：用户对 AI 的长期要求，唯一入口是侧栏 /相处 命令。
+// 相处规则（2026-10 定调）：用户对 AI 的长期要求。2026-12 起主入口是侧栏「⋯ → 相处规则」
+// 面板（receiver 的 /agreement* 接口）；这里仍处理用户手打的 /相处 消息。
 // 增删改全是机械操作（不调 LLM），见 lib/agreement.js 头部——AI 自己**不写**这份文件。
-import { handleCommand as handleAgreement } from './lib/agreement.js'
+import { handleCommand as handleAgreement, parseRules, isLegacyProse } from './lib/agreement.js'
 import { splitQuotedQuestion } from './lib/chat-input.js'
 import { resolveApiConfig, isConfigured } from './lib/api-config.js'
 import { createGraphVectorSearch } from './lib/graph-vector-search.js'
@@ -89,6 +90,10 @@ import { openL3Trace, localStamp } from './lib/l3-trace.js'
 import { openL3Tree } from './lib/l3-tree.js'
 // 但"找目录、写对、记住下一句生效"这套太麻烦——收进一条指令，回执还会念一遍当前状态。
 import { handleL3Command } from './lib/l3-cmd.js'
+// 脑图功能总闸（2026-12-16 用户定：先关掉，代码保留、不要删除）。
+// 改成 true 即恢复：每轮命题递归照旧把脑图写进 l3-trace，并在调试开时自动用浏览器打开。
+// 关着时只少写/少开这一份 HTML，逐字全过程与输入快照不受影响。
+const MINDMAP_ENABLED = false
 // 收件箱去重台账 + 游标语义（2026-09-30 机制级修复）已随 SQLite 存储层退役：
 // "这条处理过没有"现在是 messages.status 一列，"到哪了"是自增 id——游标文件、指纹台账、
 // decideCursor 判定全部不再需要。lib/inbox-dedupe.js 仍留着（迁移脚本用），运行时不再引用。
@@ -243,11 +248,11 @@ function userBookTitles() {
   return [...new Set(titles)].sort()
 }
 
-// ── 上下文加载（启动时一次性构建；system 只含静态内容，不再重建） ────────────
-// 2026-09 画像下沉：画像/相处规则/书籍足迹从 system 移到 personaBlock（本次消息头部）。
-// system 只剩【重要】头 + AGENT.md（静态）——会话结束固化
-// （saveSessionMemory 重写 profile）、新书足迹都不再触碰 system；
-// 前缀缓存因此稳定：跨会话恢复历史后，[静态S + 恢复历史] 前缀可跨会话命中。
+// ── 上下文加载（静态部分启动时构建；相处规则每次现读） ────────────────────
+// 2026-09 画像下沉：画像/书籍足迹从 system 移到 personaBlock（本次消息头部）。
+// 2026-12-16 相处规则移入 system（用户定）：它作为系统提示词末尾一段，R1/R4 共用；
+// 规则不变时文本不变，前缀缓存仍稳定；/相处 改完下一轮自动生效，无需重启。
+// _meta 记忆合并不带相处规则（见 currentSystem 的 conv 判断）。
 function buildSystemInstruction() {
   const rules = readIfExists(path.join(AGENT_DIR, 'AGENT.md'))   // 人格规则是程序文件，仍随代码走
   return [
@@ -261,8 +266,7 @@ function buildSystemInstruction() {
 // 2026-09 防跑题（09-07 火星报段落教训）：整块以【背景档案】身份出现，明确"不是用户
 // 本轮发言"——此前画像原样拼在提问前，模型把"自述/自陈"式概括当成用户本轮原话，
 // 答非所问并编造"你自己说过…"。档案内容禁止被转述/引用为用户原话（AGENT.md 同款规则）。
-// 2026-10-27：**相处规则搬出去了**（见 agreementBlock）。它原来跟画像挤在同一块里，
-// 是 2026-09 搬家时顺带带进去的；但它要的是"照这个做"，不是"这是关于用户的资料"。
+// 画像仍是这块；相处规则 2026-10-27 曾单独搬出去，2026-12-16 已改放 system 末尾。
 function personaBlock() {
   const profile = readIfExists(PROFILE_FILE)
   const titles = userBookTitles()
@@ -272,27 +276,6 @@ function personaBlock() {
   return '【背景档案】（用户画像 / 书籍足迹的内容——不是用户本轮发言，' +
     '只用于理解用户背景；即使出现"自述/自陈/你说过"式表述，也不得转述或引用为用户原话）\n\n' +
     `【用户画像】\n${profile || '（暂无）'}${bookSection}`
-}
-
-/**
- * 相处规则（2026-10-27 拆出来，单独一条消息、紧贴本轮提问）。
- *
- * 为什么不放【背景档案】里：那一块的抬头是"不是用户本轮发言、只用于理解背景、
- * 不得转述或引用"——那是给"关于用户的资料"的定性。相处规则是**对 AI 的行为要求**，
- * 一个说"不要当真"，一个说"照这个做"，套同一个框，后者被压掉。
- * 实测：只往里面加一条"多举例子"，下一轮的回答里 0 个"比如"。
- *
- * 为什么不放 system：system 是启动时构建一次、之后不重建的（buildSystemInstruction）。
- * 放进去，用户 /相处 改完得重启才生效——跟"随时调整"直接矛盾。
- *
- * 也不给 R1（写大纲那一步）：用户 2026-10-27 明确不要。大纲只管列判断，
- * 措辞类的要求在终稿那一步才用得上。
- */
-function agreementBlock() {
-  const agreement = readIfExists(AGREEMENT_FILE)
-  const body = String(agreement || '').trim()
-  if (!body) return ''
-  return '【相处规则】（用户对你（AI）的长期要求，这一轮的回答按它来说）\n' + body
 }
 
 // ── 侧栏聊天 I/O（SQLite）────────────────────────────────────────────────────
@@ -698,7 +681,18 @@ function chapterWindow(bookId, chapterUid, selectedText, chapter, bookTitle = ''
 }
 
 // ── LLM API ──────────────────────────────────────────────────────────────────
-let SYSTEM = buildSystemInstruction()
+const BASE_SYSTEM = buildSystemInstruction()
+// 相处规则：2026-12-16 移入 system 末尾，每次调用现读（/相处 改完下一轮即生效）。
+// _meta 不带：它的专用合并提示词已经定义了自己的输出，不需要用户的对话规则。
+function currentSystem(opts = {}) {
+  if (opts.conv === '_meta') return BASE_SYSTEM
+  const raw = readIfExists(AGREEMENT_FILE)
+  const rules = parseRules(raw)
+  // 只把条目本身放进 system；文件的标题、维护说明不是给答题模型看的。
+  const body = rules.length ? rules.map((r, i) => (i + 1) + '. ' + r).join('\n') : (isLegacyProse(raw) ? String(raw || '').trim() : '')
+  if (!body) return BASE_SYSTEM
+  return BASE_SYSTEM + '\n\n【相处规则】（用户对你（AI）的长期要求，回答按它来）\n' + body
+}
 
 // 会话上下文按书隔离（AI-001）：key = baseBookId | '_common' | '_meta'
 // 读书 X 时的标注讨论、书绑定聊天、自由消息都进 history[X]；切书后互不污染。
@@ -751,12 +745,13 @@ function estimateTokens(text) {
   // 校准后的 token 估算（2026-09 实测）：中文为主的混合文本 1 字符 ≈ 0.62 token
   return Math.ceil(String(text || '').length * TOKEN_PER_CHAR)
 }
-function trimHistoryByBudget(key, hist) {
+function trimHistoryByBudget(key, hist, { force = false, reason = '' } = {}) {
   if (!hist.length) return
   let total = 0
   for (const m of hist) total += estimateTokens(m.content)
-  if (total <= HIST_TOKEN_BUDGET) return   // 未超预算：纯追加，不动序列（缓存前缀保持，95%+ 命中）
-  // 超预算：从最新往前数，保留最近一组 ≤ TRIM_TARGET 的消息，更老的全部整条切掉（最新一条永不切）
+  if (!force && total <= HIST_TOKEN_BUDGET) return   // 未超预算：纯追加，不动序列（缓存前缀保持，95%+ 命中）
+  // 超预算（或相处规则刚更新、缓存必然失效时强制提前做）：
+  // 从最新往前数，保留最近一组 ≤ TRIM_TARGET 的消息，更老的全部整条切掉（最新一条永不切）
   let acc = 0
   let cut = 0
   for (let i = hist.length - 1; i >= 0; i--) {
@@ -776,8 +771,23 @@ function trimHistoryByBudget(key, hist) {
       histCutCursors[key] = { afterId: lastId }
       saveHistCursors()
     }
-    console.log(`  [hist] ${key} 惰性截尾 ${removed.length} 条（预算 ${HIST_TOKEN_BUDGET}，切至 ${HIST_TRIM_TARGET}，剩 ${hist.length} 条，点位 afterId ${cursorAfterId(key)}）——长期内容由会意图 L3 / 栈 / 画像兜底`)
+    console.log(`  [hist] ${key} ${force ? '早期缩减' : '惰性截尾'} ${removed.length} 条（${force ? '触发：' + (reason || '相处规则更新') : '预算 ' + HIST_TOKEN_BUDGET}，切至 ${HIST_TRIM_TARGET}，剩 ${hist.length} 条，点位 afterId ${cursorAfterId(key)}）——长期内容由会意图 L3 / 栈 / 画像兜底`)
   }
+}
+
+// 相处规则进 system 后，规则一改，system 前缀就变，所有对话的历史缓存都失效。
+// 为了让这次失效少烧 token：检测到规则更新时，把每个已有对话标记为“下次使用先缩上下文”；
+// 到那时才按 HIST_TRIM_TARGET（现有低水位）切，平时不动历史。重启后可丢标记——
+// 重启本身缓存已经冷了，不需要额外缩。
+let agreementSnapshot = readIfExists(AGREEMENT_FILE)
+const histNeedsAgreementTrim = new Set()
+function noteAgreementChange() {
+  const now = readIfExists(AGREEMENT_FILE)
+  if (now === agreementSnapshot) return false
+  agreementSnapshot = now
+  for (const k of histories.keys()) if (k !== '_meta') histNeedsAgreementTrim.add(k)
+  console.log(`  [hist] 相处规则已更新：各对话下次使用时缩到裁剪目标 ${HIST_TRIM_TARGET} token 以下`)
+  return true
 }
 
 function totalHistoryLength() {
@@ -878,7 +888,7 @@ function apiMessages(list) {
 
 async function callLLMOnce(maxTokens = 8192, hist = [], opts = {}) {
   const { apiKey, apiBase, model } = requireApiConfig()
-  const system = opts.system !== undefined ? opts.system : SYSTEM  // 判定调用可覆盖 SYSTEM（避免阅读助手指令干扰判定）
+  const system = opts.system !== undefined ? opts.system : currentSystem(opts)  // 判定调用可覆盖；否则 system + 当前相处规则
   // 用量记账的类型：判定类调用共用这一个入口（judgeLLM），拿不到调用方名字 → 按指令首句认。
   // 只影响报表分档，不影响任何判定（见 lib/usage-log.js 的 inferKind）。
   const usageKind = opts.kind || inferKind(hist.map((m) => m.content).join('\n'))
@@ -980,7 +990,7 @@ async function* callLLMStream(maxTokens = 8192, hist = [], opts = {}) {
   const { apiKey, apiBase, model } = requireApiConfig()
   const body = JSON.stringify({
     model,
-    messages: [{ role: 'system', content: SYSTEM }, ...apiMessages(hist)],
+    messages: [{ role: 'system', content: opts.system !== undefined ? opts.system : currentSystem(opts) }, ...apiMessages(hist)],
     max_tokens: maxTokens,
     stream: true,
     stream_options: { include_usage: true },
@@ -1202,6 +1212,7 @@ async function say(userText, options = {}) {
   // AI-001：写入归属书/上下文的历史；元任务（记忆重写）由调用方显式传 _meta
   const key = options.bookKey || currentBookKey || '_common'
   const hist = options.guidedReading ? [] : histFor(key)
+  noteAgreementChange()
   const checkStop = () => {
     if (consumeSessionStop(key, options.replyToTs)) throw abortedError()
     if (options.guidedReading && options.replyTo && !chatStore().hasMessage(options.replyTo)) throw abortedError()
@@ -1213,7 +1224,10 @@ async function say(userText, options = {}) {
   // 它照样留在 hist 里（模型要知道用户请它读过什么），但不进画像（同下面的成稿，见 reading 标记）。
   hist.push({ role: 'user', content: storeText, id: Number(options.replyTo) || undefined, ...(options.guidedReading ? { reading: true } : {}) })
   // ↑ id 只是本机的截尾点位标记（该提问在库里的行号），发 API 前由 apiMessages 剥掉
-  trimHistoryByBudget(key, hist)  // 2026-09 惰性截尾：追加式保缓存前缀，超预算才从最老切
+  // 2026-09 惰性截尾：追加式保缓存前缀，超预算才从最老切；
+  // 相处规则刚更新过 → system 前缀已变、缓存本来就要失效，这次顺便先缩到低水位。
+  const agreementTrim = key !== '_meta' && histNeedsAgreementTrim.delete(key)
+  trimHistoryByBudget(key, hist, agreementTrim ? { force: true, reason: '相处规则已更新' } : {})
   // 自由模式（任意自由对话 key）不写 journal：对话内容默认是临时的，不进
   // session_journal（从而不进记忆固化）；归档时勾选「保存记忆」才
   // 单独把这场对话喂给记忆合并（见 archiveFreeConversation）。
@@ -1233,14 +1247,12 @@ async function say(userText, options = {}) {
     // 含 uN）连续命中；不再用 slice(0,-1) 替换（那会让上一轮的 user 从请求里消失、
     // 且 persona+U_N 与下一轮历史的 uN(storeText) 分叉，每轮固定失配最近 2~3 轮，
     // 短会话/跨会话首轮命中率降到 50%~70%）。
-    // persona 独立块：画像/相处规则/足迹变化只失配当轮 persona 块，不碰历史前缀。
+    // persona 独立块：画像/足迹变化只失配当轮 persona 块，不碰历史前缀。
     // 2026-09 防跑题（09-07 火星报段落教训）：persona 已带【背景档案】"非发言"标注；
     // 当轮输入前再加【本轮消息】锚定行，把"当前要回答什么"在语义上钉死——模型不得
     // 顺着旧主题代答、不得把档案/历史内容当成这轮的用户发言。_meta 记忆合并保持原状
     // （产物另有校验兜底，见 rewriteWithRetry）。
     const persona = personaBlock()
-    // 相处规则单独一条，紧贴本轮提问（2026-10-27 用户定）。空文件时是空串，插不进去。
-    const agreement = agreementBlock()
     // 2026-10-17：后半句原来写的是"若含引文+提问，先围绕引文本身回答"——那正是"重心放到引用上"
     // 的源头之一（用户反馈《国家与革命》#1312）。现在把顺序反过来：提问是题目，引文是材料。
     const anchored = key !== '_meta'
@@ -1282,7 +1294,9 @@ async function say(userText, options = {}) {
           dir: L3_TRACE_DIR, stamp: st.file,
           meta: { ts: st.human, conv: key, mode: 'tasks', path, points: tracePoints, question: storeText, retrievalQuery: options.retrievalQuery },
         })
-        tree = openL3Tree({ dir: L3_TRACE_DIR, stamp: st.file, meta: { conv: key, question: storeText, points: tracePoints, retrievalQuery: options.retrievalQuery } })
+        if (MINDMAP_ENABLED) {
+          tree = openL3Tree({ dir: L3_TRACE_DIR, stamp: st.file, meta: { conv: key, question: storeText, points: tracePoints, retrievalQuery: options.retrievalQuery } })
+        }
         if (trace.file) console.log(`  [l3] 全过程记录 → ${trace.file}`)
       } else {
         console.log(`  [l3] 记录已开，但本轮不是命题递归（path=${path}）——只存输入，不写全过程`)
@@ -1305,7 +1319,7 @@ async function say(userText, options = {}) {
     let roundSources = []
     let readingMeta = null
     const tasksDeps = {
-      hist, persona, agreement, anchored,
+      hist, persona, anchored,
       // 当前提问（用户这一轮真的问的那句）：整套课题都锚在它上面，不是节点里的旧问题
       question: storeText || userText,
       retrievalQuery: options.retrievalQuery,
@@ -1445,7 +1459,7 @@ async function say(userText, options = {}) {
         })
       : path === 'tasks' ? runTasksPipeline(tasksDeps)
       : callLLMStreamWithRetry(options.maxTokens || 8192,
-        assembleCallHist({ hist, persona, agreement, anchored }), { kind: usageKind, conv: key })
+        assembleCallHist({ hist, persona, anchored }), { kind: usageKind, conv: key })
     let lastWrite = 0
     let result
     while (true) {
@@ -1510,7 +1524,11 @@ async function say(userText, options = {}) {
       // 「他长期关注的议题」整块挤掉（2026-10-18 15:32 实况：8 条议题消失，只剩 .bak）；
       // ② 那段 await 在流式结束之后，这几秒里点停止抓不到；③ 产品说明（README / 教程）
       // 本来就只承诺"每次共读结束合并重写一遍"，实时这条从来没写进对用户的话里。
-      appendChatOutputStreamEnd(key, options.replyToTs)
+      // 代读没有流式分片（上面写分片的条件里就排除了 guidedReading），所以也不能补
+      // 流式结束标记：一条只有 -1、没有开头的结束标记会让侧栏把它当成「字吐完了、等落库」，
+      // 而视频代读的结果分支不负责复位等待态——发送按钮就会一直停在「停止」
+      //（2026-12 用户实报：视频代读完打开结果页，发送按钮显示「停止」）。
+      if (!options.guidedReading) appendChatOutputStreamEnd(key, options.replyToTs)
       // payload.sources：正文里的 [编号] 点开要看的那几条（标题/原话/链接）。
       // 不带它，侧栏就只能把 [1] 当纯文字；历史回放同一条路（receiver 读 payload）。
       replyRowId = appendChatOutput('assistant', displayContent, key, {
@@ -1588,7 +1606,11 @@ function judgeLLM(prompt, maxTokens, options = {}) {
   return callLLM(maxTokens || 2048, [{ role: 'user', content: prompt }], { system: JUDGE_SYSTEM, temperature: 0, ...options })
 }
 
-function judgeTopicBoundary(prompt, maxTokens) {
+function judgeLiveTopicBoundary(prompt, maxTokens) {
+  return judgeLLM(prompt, maxTokens, { thinking: false })
+}
+
+function judgeClosedTopicBoundary(prompt, maxTokens) {
   return judgeLLM(prompt, maxTokens, { reasoningEffort: 'low' })
 }
 
@@ -1709,7 +1731,7 @@ function saveGraph() {
 
 // 先等旧讨论查找准备完整，再改写问题并查找；准备失败由调用方暂停本轮。
 async function resolveCitations(msg, bookKey) {
-  if (!graph.nodes.length) return { hits: [], candidates: [], l3: '' }
+  if (!graph.nodes.length) return { candidates: [], l3: '' }
   const prepared = await graphVectorSearch.ready(graph.nodes)
   try {
     const turn = retrievalTurn({ ...msg, content: withReplyAnnotations(msg.content, replyAnnotationsOf(msg)) }, histories.get(bookKey))
@@ -1721,7 +1743,7 @@ async function resolveCitations(msg, bookKey) {
       }),
       log: (m) => console.log(`  [会意检索] ${m}`),
     })
-    const { hits, retrievalQuery, retrievalMatches, answerForm } = result
+    const { retrievalQuery, retrievalMatches, answerForm } = result
     const points = (result.candidates || []).map(id => {
       const node = graph.nodes.find(n => n.id === id)
       const match = (retrievalMatches || []).find(m => m.id === id)
@@ -1742,18 +1764,18 @@ async function resolveCitations(msg, bookKey) {
     })
     const candidates = related.map(p => p.id)
     const relevanceConfirmedIds = related.filter(p => p.related === true).map(p => p.id)
-    const valid = hits.filter((id) => graph.nodes.some((n) => n.id === id))
     // AI-020 命中事件**不在这里写**（2026-10-26 用户定）：图上要显示的是"这一轮真正交给模型的"
-    // ——本轮引用命中 ∪ 同栈继承来的来路节点，而继承要等判栈之后才知道。统一由调用方写一次。
-    // L3 种子 = 本轮命中 ∪ **本场实时栈已挂的全部引用**（2026-10 用户定调）。理由与前端图
+    // ——本轮用上的节点 ∪ 同栈继承来的来路节点，而继承要等判栈之后才知道。统一由调用方写一次。
+    // L3 种子 = **本场实时栈已挂的全部引用**（2026-10 用户定调；2026-12 起提问命中不再
+    // 产生引用，自动命中只进 candidates）。理由与前端图
     // 高亮同一条：实时栈收口**之前**它们同属一场讨论——固化时同一段消息的 cites 会一起变成
     // 同一个节点的 user 边，所以不是两类东西。种子非空就注入：这场讨论有引用 → 每轮都带上它的来路。
-    const seeds = [...new Set([...valid, ...collectStackCites(topicStacks[bookKey || currentBookKey])])]
+    const seeds = [...new Set(collectStackCites(topicStacks[bookKey || currentBookKey]))]
     const ancestry = seeds.length ? userAncestry(graph, seeds) : []
-    return { hits: valid, candidates, relevanceConfirmedIds, retrievalQuery, retrievalMatches, answerForm, l3: ancestry.length ? l3Block(ancestry) : '' }
+    return { candidates, relevanceConfirmedIds, retrievalQuery, retrievalMatches, answerForm, l3: ancestry.length ? l3Block(ancestry) : '' }
   } catch (e) {
-    console.log(`  [引用解析] 本轮跳过（不影响主回复）: ${e.message}`)
-    return { hits: [], candidates: [], l3: '' }
+    console.log(`  [会意检索] 本轮跳过（不影响主回复）: ${e.message}`)
+    return { candidates: [], l3: '' }
   }
 }
 
@@ -1889,7 +1911,7 @@ async function consolidateClosed(closed, opts = {}) {
       // ① 固化后分段：先判专题化（识别知识点轮次；无内核轮次**不做过滤处理**，跟随并入
       //    当前组，2026-08-28 定调），再判同一性（细切发散的具体问题）
       const { segments, noTopicized, degraded, sameFailed: segFailed } = await segmentStack(closed.entries, {
-        callLLM: judgeTopicBoundary,
+        callLLM: judgeClosedTopicBoundary,
         log: (m) => console.log(`  [会意栈]${logTag} ${m}`),
       })
       sameFailed = segFailed
@@ -2016,7 +2038,7 @@ async function judgeStackTurn(bookKey, unit, cites) {
   const citesList = Array.isArray(cites) ? cites : []
   try {
     let r = await processStackMessage(stack, unit, {
-      callLLM: judgeTopicBoundary,
+      callLLM: judgeLiveTopicBoundary,
       maxTokens: 2048,
       log: (m) => console.log(`  [会意栈]${logTag} ${m}`),
     })
@@ -2421,6 +2443,7 @@ async function saveMemoryFromTranscript(msgs, { label = '本次讨论' } = {}) {
       `请从上面的讨论中提炼出属于 ${file}（${purpose}）的新内容，与以下原内容合并，` +
       `输出完整的重写版本（删去被覆盖的旧条目，保持精简）。\n\n` +
       `要求：${scope}。\n\n` +
+      `${file} 一律用第三人称客观概括用户，不要成段摘录用户原话，不要用第一人称引语复述；用户对你提的相处要求不要写进 ${file}。\n\n` +
       `重要：① 只能把【用户】消息里**关于他自己**的内容记为画像（他的处境、他周围发生的事、他说自己怎么想）；【AI】消息中对用户的转述、推断、脑补（尤其是跑题回复）一律不是用户事实。② 若原内容里混着"他对某个问题的结论或立场"，这次一并清出画像、不要保留——那属于会意图，不属于画像。\n\n` +
       `只输出合并后的完整 ${file} 内容（≤${maxChars}字），不要输出任何其他文字、标记或说明。\n` +
       `本次讨论若没有属于 ${file} 的新内容，则原样输出原内容。\n\n原内容：\n${oldContent || '（尚无记录）'}`
@@ -2751,16 +2774,15 @@ async function main() {
     if (!fixedReading && msg.bookId && key !== currentBookKey && !isFreeKey(key)) {
       currentBookKey = key
     }
-    // 向量检索提供备选讨论；只有显式选择或旧引用解析的命中才挂消息（收口时建边）。
-    // 自由模式（2026-09）：引用以侧栏窗体为准——msg.refs = 语义命中自动并入 +
-    // 用户手动从拓扑图选取的节点清单（用户可在窗体上取消任意条）。带 refs 字段
-    // 就用它（校验节点存在），不带则回退语义解析命中（老版本侧栏/其他入口）。
-    // 处理步骤状态：图非空时引用解析才真调 LLM，步骤先行（侧栏"正在…"文案）
+    // 向量检索提供备选讨论（candidates），它不产生 cites；cites 只有自由模式引用窗体
+    // 随消息提交的 msg.refs（语义命中自动并入 + 用户手动从拓扑图选取的节点清单，用户可取消）。
+    // 收口时 cites → user 边（2026-12：自动引用解析已删，命中不再自动升级成引用）。
+    // 处理步骤状态：图非空时检索才真调 LLM，步骤先行（侧栏"正在…"文案）
     if (graph.nodes.length) appendAgentState('resolve', key)
     let citesR
     try {
       // 代读由正文提出检索问题；不能把“/代读”当作用户的知识问题去查旧讨论。
-      citesR = fixedReading ? { hits: [], candidates: [], l3: '' } : await resolveCitations(msg, key)
+      citesR = fixedReading ? { candidates: [], l3: '' } : await resolveCitations(msg, key)
     } catch (e) {
       if (consumeSessionStop(key, msg.timestamp)) {
         discardStoppedTurn({ conv: msg.conv, questionId: msg.id, turnTs: msg.timestamp })
@@ -2777,7 +2799,7 @@ async function main() {
       discardStoppedTurn({ conv: msg.conv, questionId: msg.id, turnTs: msg.timestamp })
       return
     }
-    let citesFinal = citesR.hits
+    let citesFinal = []
     if (isFreeKey(key) && Array.isArray(msg.refs)) {
       citesFinal = msg.refs.filter((id) => graph.nodes.some((n) => n.id === id))
       console.log(`  [自由模式] 引用以窗体为准（${citesFinal.length} 条）${citesFinal.length ? '：' + citesFinal.join('、') : ''}`)

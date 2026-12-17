@@ -1,4 +1,4 @@
-import { renderOnwardHandoff } from './onward-handoff-view.js'
+import { renderOnwardHandoff, selectionWithinOnwardSource } from './onward-handoff-view.js'
 import { readingLineRects, lineBottomAbove, pagePercent, pagePercentOffset, pagePercentClamp, setFlagTop, setFlagLeft, placeAiFlag, alignFlagConnector } from './reading-line-geometry.js'
 
 /**
@@ -62,11 +62,11 @@ function railGroups(anchors, getPage, resolveAnchor) {
  * （起点一个实心点、当前终点一个空心点 + 「正在读」）。它和段落代读的**闭合虚线括号**
  * 靠形状区分：闭合＝范围已定，开口＝终点由 AI 决定。颜色统一为石墨灰。
  */
-export function createOnwardProgress({ container, getBookId, getPage, resolveAnchor, onResume, onJump = () => {}, onMarksChanged = null, onPreview = null, mountResult, onDelete = async () => false, onError = () => {}, onResize = () => {}, onAddToConversation = null, onLayout = () => {}, getActiveRuns, onSelectRun, onStopRun }) {
+export function createOnwardProgress({ container, getBookId, getPage, resolveAnchor, onJump = () => {}, onMarksChanged = null, onPreview = null, mountResult, onDelete = async () => false, onError = () => {}, onResize = () => {}, onAddToConversation = null, onLayout = () => {}, getActiveRuns, onSelectRun, onStopRun }) {
   let disposeHandoff = () => {}
   let current = null
-  let chip = null, chipLabel = null, chipToggle = null, chipSummary = null, chipAdd = null, chipDelete = null, chipResume = null
-  let chipAddTimer = null
+let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipToggle = null, chipSummary = null, chipAdd = null, chipDelete = null
+  let chipAddTimer = null, selectionAdd = null, selectionAddTimer = null
   let marks = []
   let expiry = null
   let sweepKey = ''
@@ -85,11 +85,21 @@ export function createOnwardProgress({ container, getBookId, getPage, resolveAnc
   // 打开历史结果卡之前页边进度代表的那一条；关掉卡后还回去（否则正在读的进度会被顶掉）
   let savedReturn = null
   let stopTimer = null
-  let chipClose = null
   let runPicker = null
   let stopRun = null
   const labels = { reading: '正在读', reviewing: '正在回看', summarizing: '正在整理',
     done: '代读结果', stopped: '已停止', error: '代读中断' }
+
+  /** 取这条代读覆盖范围最前面的一小段原文，用来让页边标签认得出是哪一段。 */
+  function startSnippet(anchors, max = 14) {
+    for (const anchor of anchors || []) {
+      const range = resolveAnchor(anchor)
+      let text = ''
+      try { text = String(range?.toString?.() || '').replace(/\s+/g, '') } catch {}
+      if (text) return text.length > max ? text.slice(0, max) + '…' : text
+    }
+    return ''
+  }
 
   /**
    * 页边轨道/起点小旗被点：读完 → 直接打开结果卡；还在读 → 跳到此刻读到的那一行。
@@ -106,20 +116,124 @@ export function createOnwardProgress({ container, getBookId, getPage, resolveAnc
     if (anchor) onJump(anchor)
   }
 
+  /**
+   * 把结果卡里选中的文字加入侧栏待发送注释。
+   *
+   * 结果卡收起时仍要看得见「添加到对话」（用户 2026-12-15 实报：打开结果卡只看到
+   * 「展开」，根本找不到入口）；没选字时整段交代加进去，选了字就只加选中的那一句，
+   * 黄色原文浮层里的选区优先。
+   */
+  async function addSelection(button, fallbackToSummary = false) {
+    const summary = String(current?.summary || '')
+    if (!summary || !current?.resultId || !onAddToConversation) return
+    const sourcePick = selectionWithinOnwardSource(chipSummary)
+    if (sourcePick?.invalid) { onError('请在同一段对应原文中选择要添加的文字。'); return }
+    const picked = sourcePick || selectionWithin(chipSummary)
+      || (fallbackToSummary ? { text: summary, startOffset: 0, endOffset: summary.length } : null)
+    if (!picked) return
+    button.disabled = true
+    try {
+      const added = await onAddToConversation({ messageId: current.resultId,
+        sourceText: sourcePick ? sourcePick.sourceText : summary, ...picked, anchor: button })
+      if (added === false) return
+      button.textContent = '已加入对话'
+      if (button === chipAdd) {
+        clearTimeout(chipAddTimer)
+        chipAddTimer = setTimeout(() => { if (chipAdd) chipAdd.textContent = '添加到对话' }, 2200)
+      } else {
+        clearTimeout(selectionAddTimer)
+        selectionAddTimer = setTimeout(() => { if (selectionAdd) selectionAdd.textContent = '添加到对话' }, 2200)
+      }
+      hideSelectionAdd()
+    } catch (e) { onError(e.message) }
+    finally { button.disabled = false }
+  }
+
+  function selectedRange() {
+    const selection = globalThis.window?.getSelection?.()
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return null
+    return selection.getRangeAt(0)
+  }
+
+  function hideSelectionAdd() {
+    if (!selectionAdd) return
+    clearTimeout(selectionAddTimer)
+    selectionAdd.hidden = true
+    selectionAdd.textContent = '添加到对话'
+  }
+
+  function placeSelectionAdd(range) {
+    if (!selectionAdd || !range?.getBoundingClientRect) return
+    const rect = range.getBoundingClientRect()
+    const win = globalThis.window
+    const width = Number(selectionAdd.offsetWidth) || 88
+    const height = Number(selectionAdd.offsetHeight) || 32
+    const vw = Number(win?.innerWidth) || 0
+    const vh = Number(win?.innerHeight) || 0
+    const left = vw ? Math.max(8, Math.min(rect.left, vw - width - 8)) : rect.left
+    const above = rect.top - height - 8
+    const top = vh ? Math.max(8, Math.min(above >= 8 ? above : rect.bottom + 8, vh - height - 8)) : (above >= 8 ? above : rect.bottom + 8)
+    selectionAdd.style.left = Math.round(left) + 'px'
+    selectionAdd.style.top = Math.round(top) + 'px'
+  }
+
+  function ensureSelectionAdd() {
+    if (selectionAdd) return selectionAdd
+    const doc = container?.ownerDocument || globalThis.document
+    selectionAdd = (doc || document).createElement('button')
+    selectionAdd.type = 'button'
+    // 沿用 rd-onward-add：onward-handoff-view 的 pointerdown 靠这个类名识别“点的是添加按钮”，
+    // 否则鼠标从黄色原文浮层移到按钮时，浮层会先把自己收掉，选区跟着丢。
+    selectionAdd.className = 'rd-onward-add rd-onward-selection-add'
+    selectionAdd.textContent = '添加到对话'
+    selectionAdd.hidden = true
+    selectionAdd.onmousedown = event => event.preventDefault()
+    selectionAdd.onclick = () => addSelection(selectionAdd)
+    container.appendChild(selectionAdd)
+    return selectionAdd
+  }
+
+  function syncSelectionAdd() {
+    if (!chip || chip.hidden || !chipSummary || !current || current.phase !== 'done'
+      || !current.resultId || !onAddToConversation) { hideSelectionAdd(); return }
+    // 黄色原文浮层里的选区优先（invalid 也要显示，点下去会给出“同一段里选”的提示）。
+    const sourcePick = selectionWithinOnwardSource(chipSummary)
+    if (!sourcePick && !selectionWithin(chipSummary)) { hideSelectionAdd(); return }
+    const range = selectedRange()
+    if (!range) { hideSelectionAdd(); return }
+    const button = ensureSelectionAdd()
+    button.hidden = false
+    placeSelectionAdd(range)
+  }
+
   function render() {
     for (const mark of marks) mark.remove()
     marks = []
     if (!current || current.bookId !== getBookId()) {
       disposeHandoff(); disposeHandoff = () => {}
       if (chip) chip.hidden = true
+      hideSelectionAdd()
       return
     }
     if (!chip) {
       chip = document.createElement('div')
       chip.className = 'rd-onward-status'
       chipLabel = document.createElement('span')
+      chipLabel.className = 'rd-onward-label'
       chipLabel.setAttribute('role', 'status')
       chipLabel.setAttribute('aria-live', 'polite')
+      chipKind = document.createElement('span')
+      chipKind.className = 'rd-onward-kind'
+      chipExcerpt = document.createElement('span')
+      chipExcerpt.className = 'rd-onward-excerpt'
+      chipLabel.append(chipKind, chipExcerpt)
+      // 整行标签也能点开/收起，不必瞄准右下角那个小字按钮。
+      chipLabel.onclick = () => {
+        if (!current || current.phase !== 'done') return
+        expanded = !expanded
+        applyExpanded()
+        onResize()
+      }
       // 默认收成一行。它是覆盖在书页上的，铺开就会盖住正文；
       // 先只占一行，用户点开才铺（2026-12-08 用户定）。
       chipToggle = document.createElement('button')
@@ -132,19 +246,9 @@ export function createOnwardProgress({ container, getBookId, getPage, resolveAnc
       chipAdd = document.createElement('button')
       chipAdd.className = 'rd-onward-add'
       chipAdd.textContent = '添加到对话'
-      chipAdd.onclick = async () => {
-        const summary = String(current?.summary || '')
-        if (!summary || !current?.resultId || !onAddToConversation) return
-        const picked = selectionWithin(chipSummary) || { text: summary, startOffset: 0, endOffset: summary.length }
-        chipAdd.disabled = true
-        try {
-          await onAddToConversation({ messageId: current.resultId, sourceText: summary, ...picked })
-          chipAdd.textContent = '已加入对话'
-          clearTimeout(chipAddTimer)
-          chipAddTimer = setTimeout(() => { if (chipAdd) chipAdd.textContent = '添加到对话' }, 2200)
-        } catch (e) { onError(e.message) }
-        finally { chipAdd.disabled = false }
-      }
+      // 保留原文浮层里的选区，避免按钮取得焦点时把选中的原文清掉。
+      chipAdd.onmousedown = event => event.preventDefault()
+      chipAdd.onclick = () => addSelection(chipAdd, true)
       chipDelete = document.createElement('button')
       chipDelete.className = 'rd-onward-delete'
       chipDelete.textContent = '删除'
@@ -157,30 +261,7 @@ export function createOnwardProgress({ container, getBookId, getPage, resolveAnc
         } catch (e) { onError(e.message) }
         finally { if (current) chipDelete.disabled = !current.resultId }
       }
-      chipResume = document.createElement('button')
-      chipResume.className = 'rd-onward-resume'
-      chipResume.textContent = '接着读'
-      chipResume.onclick = () => onResume(current.resume)
-      chipClose = document.createElement('button')
-      chipClose.className = 'rd-onward-close'
-      chipClose.textContent = '×'
-      chipClose.title = '关闭代读结果（页边小旗还能再打开）'
-      chipClose.setAttribute('aria-label', '关闭代读结果')
-      chipClose.onclick = () => {
-        if (silentMarks) {
-          const back = savedReturn
-          savedReturn = null
-          silentMarks = false
-          resultOpen = false
-          current = back
-          if (onMarksChanged) onMarksChanged()
-          else render()
-          return
-        }
-        if (current?.phase === 'done') { resultOpen = false; render() }
-        else reset()
-      }
-      chip.append(chipLabel, chipToggle, chipSummary, chipAdd, chipDelete, chipResume, chipClose)
+      chip.append(chipLabel, chipToggle, chipSummary, chipAdd, chipDelete)
       if (getActiveRuns) {
         runPicker = document.createElement('select')
         runPicker.setAttribute('aria-label', '切换正在代读的任务')
@@ -199,6 +280,7 @@ export function createOnwardProgress({ container, getBookId, getPage, resolveAnc
     const showChip = phase === 'done' ? resultOpen
       : phase === 'stopped' || phase === 'error' ? false : true
     chip.hidden = !showChip
+    if (!showChip) hideSelectionAdd()
     if (runPicker) {
       const runs = getActiveRuns()
       runPicker.hidden = runs.length < 2 || !runs.some(run => run.runId === current.runId)
@@ -213,7 +295,6 @@ export function createOnwardProgress({ container, getBookId, getPage, resolveAnc
       runPicker.value = current.runId
       stopRun.hidden = !current.turnTs || !runs.some(run => run.runId === current.runId)
     }
-    chipClose.hidden = !['done', 'stopped', 'error'].includes(phase)
     // 定下范围后还要写那段交代，这一步推来的 current 是空的。
     // 不能因为 current 空了就把「正在读」的页边轨道撤掉——用户会以为代读断了。
     const shown = current.current?.length ? current.current
@@ -225,13 +306,26 @@ export function createOnwardProgress({ container, getBookId, getPage, resolveAnc
     // 嵌入书页之后，页码是冗余信息——结果就贴在被读的那一段下面，用户看得见自己在第几页。
     const pageSuffix = current.phase === 'done' || !pages.length ? ''
       : ' · 第 ' + pages[0] + (pages.length > 1 ? '–' + pages.at(-1) : '') + ' 页'
-    chipLabel.textContent = (current.phase === 'done' && !current.resume?.length ? '代读完成' : labels[current.phase]) + pageSuffix
+    // 结果卡右下角的小标签：带上这段最开头的原文，读者一眼知道这张卡对应哪一段。
+    const resultSnippet = current.phase === 'done'
+      ? startSnippet([...(current.passed || []), ...(current.current || [])], 10)
+      : ''
+    if (current.phase === 'done') {
+      chipKind.hidden = false
+      chipKind.textContent = 'AI 代读'
+      chipExcerpt.textContent = resultSnippet
+        ? '从「' + resultSnippet + '」'
+        : (current.resume?.length ? '结果' : '完成')
+    } else {
+      chipKind.hidden = true
+      chipKind.textContent = ''
+      chipExcerpt.textContent = labels[current.phase] + pageSuffix
+    }
+    chipLabel.style.cursor = current.phase === 'done' ? 'pointer' : ''
     disposeHandoff()
     disposeHandoff = renderOnwardHandoff(chipSummary, current.phase === 'done' ? current.summary || '' : '', current.handoff)
     chipDelete.disabled = !current.resultId
-    chip.classList.toggle('has-result', Boolean(chipSummary.textContent))
     chipToggle.hidden = current.phase !== 'done'
-    chipResume.hidden = current.phase !== 'done' || !current.resume?.length
     applyExpanded()
     if (chip.parentElement !== container) container.appendChild(chip)
     // 历史结果卡：页边标记由阅读器按"所有已完成代读"统一画，这里只负责卡本身
@@ -239,6 +333,7 @@ export function createOnwardProgress({ container, getBookId, getPage, resolveAnc
 
     // ── 页边：一根开口实线轨道 ─────────────────────────────────────────────
     const covered = [...(current.passed || []), ...(active ? shown : [])]
+    const coveredSnippet = current.phase === 'done' ? startSnippet(covered) : ''
     const groups = railGroups(covered, getPage, resolveAnchor)
     const railAction = current.phase === 'done' && current.resultId
       ? '查看自主代读结果' : '跳到 AI 正在读的位置'
@@ -334,18 +429,20 @@ export function createOnwardProgress({ container, getBookId, getPage, resolveAnc
     }
     // 接读位置用「分隔线 + 从这里接着读」，不用色块：
     // AI 停下的地方由 AI 决定，读者从这里接手。
-    if (current.phase === 'done') drawHandoff(current.resume, column, preview, clearPreview)
+    if (current.phase === 'done') drawHandoff(current.resume, column, preview, clearPreview, coveredSnippet)
     // 把页边所有小旗排一遍：段落代读和自主代读重叠时上下错开，不叠在一起。
     onLayout()
   }
-  /** 收起时只留一行（标签 + 展开 + 接着读）；铺开后才看到摘要、添加到对话与删除。 */
+  /** 收起态只留一行标签；摘要和两个动作都放进展开态。 */
   function applyExpanded() {
     if (!chip) return
     chip.classList.toggle('is-collapsed', !expanded)
+    chip.classList.toggle('is-expanded', expanded)
     chipToggle.textContent = expanded ? '收起' : '展开'
+    chipToggle.setAttribute('aria-expanded', String(expanded))
     chipSummary.hidden = !expanded || !chipSummary.textContent
     chipAdd.hidden = !expanded || current?.phase !== 'done' || !current.resultId || !onAddToConversation
-    chipDelete.hidden = current?.phase !== 'done'
+    chipDelete.hidden = !expanded || current?.phase !== 'done'
   }
   /**
    * 在 AI 停下的那一行上方画一道分隔线，线上标「从这里接着读」。
@@ -355,7 +452,7 @@ export function createOnwardProgress({ container, getBookId, getPage, resolveAnc
    *   · 标签：对准起点那个字——它表达"具体从哪个字开始"。
    * 起点在行中时，线不从半空开始，标签也不会跟着线跑到左边。
    */
-  function drawHandoff(anchors, column, preview = null, clearPreview = null) {
+  function drawHandoff(anchors, column, preview = null, clearPreview = null, snippet = '') {
     let flagged = false
     for (const anchor of anchors || []) {
       const page = getPage(anchor.page)
@@ -386,9 +483,14 @@ export function createOnwardProgress({ container, getBookId, getPage, resolveAnc
       mark.style.height = '1px'
       const label = document.createElement('i')
       label.className = 'rd-ai-handoff-label'
-      label.textContent = '从这里接着读'
+      // 只写「从这里接着读」时，多条自主代读都长一样；带上这段最前面的原文，
+      // 读者一眼能认出这条标记对应的是哪一段。
+      label.textContent = snippet ? '从这里接着读 · ' + snippet : '从这里接着读'
       // 标签贴着起点；起点太靠右时往里收，别跑出这一栏。
-      label.style.left = Math.max(0, Math.min(startX - lineLeft, lineRight - lineLeft - 96)) + 'px'
+      const labelLeft = Math.max(0, Math.min(startX - lineLeft, lineRight - lineLeft - 96))
+      label.style.left = labelLeft + 'px'
+      // 原文摘录可能比原来的固定标签长：按剩余行宽截断，别越出正文栏。
+      label.style.maxWidth = Math.max(80, lineRight - lineLeft - labelLeft) + 'px'
       mark.appendChild(label)
       page.wrap.appendChild(mark)
       marks.push(mark)
@@ -400,9 +502,13 @@ export function createOnwardProgress({ container, getBookId, getPage, resolveAnc
         const flag = document.createElement('button')
         flag.type = 'button'
         flag.className = 'rd-ai-flag is-result'
-        flag.title = '查看自主代读结果'
+        flag.title = '查看自主代读结果' + (snippet ? ' · ' + snippet : '')
         flag.setAttribute('aria-label', '查看自主代读结果')
-        flag.innerHTML = '<b>AI 代读结果</b><span>查看</span>'
+        const flagLabel = document.createElement('b')
+        flagLabel.textContent = 'AI 代读结果'
+        const flagSpan = document.createElement('span')
+        flagSpan.textContent = snippet ? '从「' + snippet + '」' : '查看'
+        flag.append(flagLabel, flagSpan)
         flag.onclick = () => { resultOpen = true; render() }
         flagWrap.appendChild(flag)
         placeAiFlag(flagWrap, flag, {
@@ -488,5 +594,17 @@ export function createOnwardProgress({ container, getBookId, getPage, resolveAnc
   function removeResult(id, runId) {
     if (current && (current.resultId === id || (runId && current.runId === runId))) reset()
   }
+  const doc = container?.ownerDocument || globalThis.document
+  doc?.addEventListener?.('selectionchange', syncSelectionAdd)
+  doc?.addEventListener?.('scroll', hideSelectionAdd, true)
+  // 展开的结果卡：点到卡片外面就收起成一行（不再用「×」整张关掉，标签留着当入口）。
+  doc?.addEventListener?.('pointerdown', (event) => {
+    if (!expanded || !chip || chip.hidden) return
+    if (chip.contains?.(event.target)) return
+    expanded = false
+    applyExpanded()
+    onResize()
+  }, true)
+  globalThis.window?.addEventListener?.('resize', hideSelectionAdd)
   return { update, reset, render, removeResult, openSaved, marksResultId }
 }

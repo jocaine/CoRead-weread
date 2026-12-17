@@ -86,6 +86,36 @@ function Write-Log($name, $msg) {
   Add-Content -Path (Join-Path $LogDir "$name.log") -Value $line -Encoding Default
 }
 
+# 后台任务只做查询，不碰窗口；100ms 定时器只取已完成的结果，不等待。
+# PowerShell 工作空间（独立执行脚本的后台环境）不能共享界面变量，参数显式传入。
+$script:trayJobs = @{}
+function Start-TrayJob([string]$Name, [string]$Code, [object[]]$Arguments, [scriptblock]$Done) {
+  if ($script:trayJobs.ContainsKey($Name)) { return }
+  $ps = [PowerShell]::Create()
+  try {
+    $null = $ps.AddScript($Code)
+    foreach ($arg in $Arguments) { $null = $ps.AddArgument($arg) }
+    $script:trayJobs[$Name] = @{ ps = $ps; pending = $ps.BeginInvoke(); done = $Done; started = Get-Date }
+  } catch { $ps.Dispose(); Write-Log 'tray' ("后台查询启动失败：$Name；" + $_.Exception.Message) }
+}
+function Receive-TrayJobs {
+  foreach ($name in @($script:trayJobs.Keys)) {
+    $job = $script:trayJobs[$name]
+    if (-not $job.pending.IsCompleted) { continue }
+    $script:trayJobs.Remove($name)
+    try {
+      $result = @($job.ps.EndInvoke($job.pending))
+      if ($job.ps.HadErrors) { throw ($job.ps.Streams.Error | Out-String) }
+      & $job.done $result
+    } catch { Write-Log 'tray' ("后台查询失败：$name；" + $_.Exception.Message) }
+    finally {
+      $elapsed = [int]((Get-Date) - $job.started).TotalMilliseconds
+      if ($elapsed -ge 1000) { Write-Log 'tray' "后台查询耗时：$name；$elapsed ms（未阻塞界面）" }
+      $job.ps.Dispose()
+    }
+  }
+}
+
 # ── 单实例保护 ──────────────────────────────────────────────────────
 # 没有这道检查时，用户连点两次「启动」会起两个托盘，而两个托盘各自管一套
 # 子进程：一个抢到 7239 端口，另一个的接收端起不来就会触发自愈反复重启，
@@ -442,6 +472,152 @@ function Get-Status {
   return 'stopped'
 }
 
+# ── 状态检查也放后台 ─────────────────────────────────────────────────
+# 为什么：状态检查里最慢的是 Get-NetTCPConnection（实测本机 519 ms），
+# 还有 Win32_Process 的 Get-CimInstance（实测 103 ms）与管道拨号的 500 ms 超时。
+# 它们原来每 5 秒在界面线程上跑一次 —— 菜单开着时 WinForms 的模态消息循环照样会派发
+# 定时器消息，于是用户把鼠标停在下拉项上就能感到一顿一顿的。现在整份检查交给后台任务，
+# 界面只在小定时器里取结果、改控件。
+function Start-StatusCheck {
+  if ($script:trayJobs.ContainsKey('status')) { return }
+  $nl = [Environment]::NewLine
+  $code = 'param($PackageRoot,$Node,$AgentScript,$ReceiverScript,$IsPortable,$PipeName,$MyRootKey,$AgentPid,$ReceiverPid)' + $nl
+  $code += '$script:children = @{ agent = $null; receiver = $null }' + $nl
+  $code += '$script:agentPipeName = $PipeName; $script:myRootKey = $MyRootKey; $script:agentOtherRoot = ""; $script:agentProbe = @{ at = [datetime]::MinValue; state = "" }' + $nl
+  $code += 'foreach ($pair in @(@("agent",$AgentPid), @("receiver",$ReceiverPid))) { if ($pair[1] -gt 0) { $p = Get-Process -Id $pair[1] -EA SilentlyContinue; $script:children[$pair[0]] = [pscustomobject]@{ HasExited = (-not $p) } } }' + $nl
+  foreach ($name in 'Get-CoreadProcesses', 'Get-PortOwner', 'Test-PortConflict', 'Get-NormalizedRoot', 'Test-SamePath', 'Get-AgentPipeInfo', 'Get-AgentState', 'Test-ChildAlive', 'Get-Status') {
+    $code += "function $name {" + (Get-Item "Function:\$name").Definition + "}" + $nl
+  }
+  $code += '$st = Get-Status; $a = Get-AgentState; $hr = Test-ChildAlive "receiver"; @{ status = $st; receiverAlive = [bool]$hr; agentAlive = [bool]($a -ne "none"); otherRoot = [string]$script:agentOtherRoot } | ConvertTo-Json -Compress'
+  $agentPid = 0
+  try { $p = $script:children['agent']; if ($p -and -not $p.HasExited) { $agentPid = [int]$p.Id } } catch {}
+  $receiverPid = 0
+  try { $p = $script:children['receiver']; if ($p -and -not $p.HasExited) { $receiverPid = [int]$p.Id } } catch {}
+  Start-TrayJob 'status' $code @($PackageRoot, $Node, $AgentScript, $ReceiverScript, [bool]$IsPortable, $script:agentPipeName, $script:myRootKey, [int]$agentPid, [int]$receiverPid) {
+    param($result)
+    Apply-StatusCheck $result
+  }
+}
+
+function Apply-StatusCheck($result) {
+  $raw = (@($result) -join '').Trim()
+  if (-not $raw) { return }
+  try { $o = $raw | ConvertFrom-Json } catch { Write-Log 'tray' ("状态查询结果解析失败：" + $_.Exception.Message); return }
+  if (-not $o) { return }
+  $st = [string]$o.status
+  if ($o.otherRoot) { $script:agentOtherRoot = [string]$o.otherRoot }
+  $isFirstStatusCheck = $script:firstTick
+  switch ($st) {
+    'running'       { $notify.Text = 'CoRead 运行中';              $itemStatus.Text = '状态：运行中 ✅' }
+    'receiver-only' { $notify.Text = 'CoRead 部分运行（引擎未起）';  $itemStatus.Text = '状态：引擎未运行 ⚠️' }
+    'partial'       { $notify.Text = 'CoRead 部分运行';             $itemStatus.Text = '状态：部分运行 ⚠️' }
+    'port-conflict' { $notify.Text = 'CoRead：端口 7239 被占用';    $itemStatus.Text = '状态：端口被占用 ❌（另一个实例在跑？）' }
+    # 2026-11 新增两档：引擎被**别人**占着。以前这两种情况都显示"已停止"（因为托盘
+    # 只认自己启动的进程），用户看到的是"没运行"却又能用，谁也查不出为什么。
+    # 图标名有 63 字上限，所以路径只放在菜单那一行里（菜单项没有长度限制）。
+    'agent-other'   { $notify.Text = 'CoRead：引擎被另一份占用'
+                      $itemStatus.Text = '状态：引擎被另一份 CoRead 占用 ❌' +
+                        $(if ($script:agentOtherRoot) { "（$($script:agentOtherRoot)）" } else { '' }) }
+    'agent-silent'  { $notify.Text = 'CoRead：引擎占着但不答话'
+                      $itemStatus.Text = '状态：引擎被旧版本/其它程序占用 ⚠️（建议用那个文件夹里的 stop.bat 收工）' }
+    default         { $notify.Text = 'CoRead 已停止';               $itemStatus.Text = '状态：已停止' }
+  }
+
+  # ── 首启气泡：等**第一次看完成事实**再说"已启动" ─────────────────────
+  # 2026-11 改。以前这里没有判断，托盘一起来就无条件弹"CoRead 已启动"；而那时两个子进程
+  # 可能早就死了（最常见：程序目录路径带半角空格 → 见 Start-Child 的注释）。于是用户看到的
+  # 是"已启动"→ 5 秒后"已停止"，**托盘自己把唯一的线索说反了**，用户能报出来的只剩
+  # "启动后显示未运行"，排查信息为零。现在改成：状态确实 running 才报已启动；
+  # 否则直接告诉用户去看哪两个文件。气泡正文有 250 字左右的上限，两句都要压着写。
+  if ($script:firstTick) {
+    $script:firstTick = $false
+    if ($st -eq 'running') {
+      $notify.BalloonTipTitle = 'CoRead 已启动'
+      $notify.BalloonTipText = '双击这个图标打开 CoRead 阅读器（推荐）。想读微信读书就右键图标选它。右键可退出。'
+      $notify.ShowBalloonTip(6000)
+      Write-Log 'tray' '首次状态检查：运行中'
+    } elseif ($st -eq 'agent-other' -or $st -eq 'agent-silent') {
+      # 引擎在跑，但不是我们这一份 —— 这条比"没能启动"更准确，也直接给了用户下一步。
+      $notify.BalloonTipTitle = 'CoRead 引擎被占用'
+      $notify.BalloonTipText = '引擎被另一份 CoRead（或旧版本）占着，这一份暂时收不到回复。右键图标 → 第一行能看到是哪一份。'
+      $notify.ShowBalloonTip(10000)
+      Write-Log 'tray' "首次状态检查：$st（占着的是 $($script:agentOtherRoot)）—— 已用气泡告知用户"
+    } elseif ($st -ne 'port-conflict') {
+      # 端口被占用那条路，启动时已经弹过模态框说明过了，不再重复打扰。
+      $notify.BalloonTipTitle = 'CoRead 没能启动'
+      $notify.BalloonTipText = '引擎没有起来。右键这个图标 →「查看日志（出错时看这里）」，把 agent.err.log 与 receiver.err.log 一起发给我。'
+      $notify.ShowBalloonTip(10000)
+      Write-Log 'tray' "首次状态检查：$st —— 已用气泡提示用户看日志"
+    }
+  }
+  if (-not $script:quitting -and $o.receiverAlive -and -not $isFirstStatusCheck) {
+    try {
+      Start-TrayJob 'video-completions' {
+        # 后台请求不走系统代理，避免本机通信被代理发现拖慢。
+        $request = [Net.HttpWebRequest]::Create('http://127.0.0.1:7239/tray/video-completions')
+        $request.Proxy = $null
+        $request.Method = 'POST'
+        $request.ContentLength = 0
+        $request.Headers.Add('X-CoRead-Client', 'tray')
+        $request.Timeout = 1000
+        $request.ReadWriteTimeout = 1000
+        $response = $request.GetResponse()
+        try {
+          $reader = New-Object IO.StreamReader($response.GetResponseStream())
+          try { $reader.ReadToEnd() } finally { $reader.Dispose() }
+        } finally { $response.Dispose() }
+      }.ToString() @() {
+      param($result)
+      $completed = ($result -join '') | ConvertFrom-Json
+      $videos = @($completed.videos | Where-Object { $_ })
+      if ($videos.Count -gt 0) {
+        $notify.BalloonTipTitle = if ($videos.Count -eq 1) { 'CoRead · 视频代读完成' } else { "CoRead · $($videos.Count) 份视频代读完成" }
+        $lines = @($videos | Select-Object -Last 3 | ForEach-Object {
+          $title = ([string]$_.title -replace '\s+', ' ').Trim()
+          if ($title.Length -gt 36) { $title = $title.Substring(0, 35) + '…' }
+          if ($null -ne $_.elapsedSeconds) { "$title · $($_.elapsedSeconds) 秒" } else { $title }
+        })
+        $notify.BalloonTipText = $lines -join [Environment]::NewLine
+        $notify.ShowBalloonTip(6000)
+      }
+      }
+    } catch {
+      # 接收端正在启动或退出时，下一次托盘检查再取。
+    }
+  }
+  # 崩溃自愈：不在退出流程里、且某一半掉了，就补起来（最多每 30 秒一次）
+  # 端口被占用时不自愈——重启多少次都没用，只会在日志里刷屏
+  #
+  # 2026-10-07 两处改动：
+  #   ① 判据从"扫 WMI 认亲"改成问句柄（Test-ChildAlive）——那条路一旦瞎了，
+  #      看门狗会把活着的 agent 当成死的，于是**多拉一个**，两个 agent 同时回话。
+  #   ② 节流键合并：以前 'agent' 与 'all' 各算各的，所以 30 秒拦不住连着拉
+  #      （实测 15:19:30 与 15:19:50 两次，间隔 20 秒）。
+  # 2026-11 改动：agent 那一半改问 **管道拨号**（Get-AgentState）。手柄说"退了"
+  #   不再等于"没人干"——上一班/另一份安装的 agent 都算数。只有"号是空的"才去拉，
+  #   免得每 30 秒拉一个必然撞锁退出的进程、把 agent-instances.log 刷满。
+  # 2026-12 改动：判定所用的布尔量（receiverAlive / agentAlive）由后台任务带回来；
+  #   界面线程不再自己调 Get-CimInstance / 管道拨号。
+  if (-not $script:quitting -and $st -ne 'port-conflict') {
+    if (-not $o.receiverAlive -or -not $o.agentAlive) {
+      $now = Get-Date
+      $last = $script:lastRestart['any']
+      if (-not $last -or ($now - $last).TotalSeconds -gt 30) {
+        if (-not $o.receiverAlive) {
+          Write-Log 'tray' '检测到 receiver 未运行，尝试重启'
+          Start-Child 'receiver' $ReceiverScript | Out-Null
+          Start-Sleep -Milliseconds 1200     # 让接收端先占好端口
+        }
+        if (-not $o.agentAlive) {
+          Write-Log 'tray' '检测到管道是空的（没有 agent 在跑），尝试拉起'
+          Start-Child 'agent' $AgentScript | Out-Null
+        }
+        $script:lastRestart['any'] = $now
+      }
+    }
+  }
+}
+
 # ── 启动 ────────────────────────────────────────────────────────────
 # 便携包：检查自带的 node.exe 在不在（不在 = 包不完整）。
 # 开发布局：$Node 是 'node'，得去 PATH 里找；找不到就提示装 Node。
@@ -626,7 +802,7 @@ function Get-InstalledUnpackedExtensions([string]$ProfDir) {
 # 而 ID 是按目录路径算的 —— 本机 Chrome 装的是本仓库那份（bjoeiph…），
 # Edge 装的是 E:\coRead 那份便携包（ocfjjj…），**两个 ID 根本不一样**。
 # 早先拿"本包算出的 ID"去找，结果 Edge 被彻底漏掉（用户想用 Edge 都用不了）。
-function Get-ReaderBrowsers {
+function Find-ReaderBrowsers {
   $map = @(
     @{ key = 'chrome';   name = 'Chrome';   local = 'Google\Chrome\User Data';               exe = 'chrome.exe' }
     @{ key = 'edge';     name = 'Edge';     local = 'Microsoft\Edge\User Data';              exe = 'msedge.exe' }
@@ -686,6 +862,31 @@ function Get-ReaderBrowsers {
   #   一个 → Count 1      多个 → Count N
   return ,$out
 }
+
+# 查找可能遍历安装目录，只允许在后台执行。界面用上一次结果。
+$script:readerBrowsers = @()
+$script:readerScanReady = $false
+$script:openReaderAfterScan = $false
+$script:readerMenuOpen = $false      # 右键菜单是否正展开（展开期间不改菜单项，见 Update-ReaderBrowserMenu）
+$script:readerMenuDirty = $false     # 展开期间收到了新结果，等菜单收起后再重建
+function Request-ReaderBrowserScan {
+  $code = 'param($PackageRoot)' + [Environment]::NewLine
+  foreach ($name in 'Find-BrowserByExeName', 'Get-InstalledUnpackedExtensions', 'Find-ReaderBrowsers') {
+    $code += "function $name {" + (Get-Item "Function:\$name").Definition + "}" + [Environment]::NewLine
+  }
+  $code += 'Find-ReaderBrowsers'
+  Start-TrayJob 'browsers' $code @($PackageRoot) {
+    param($result)
+    $script:readerBrowsers = @($result | ForEach-Object { $_ })
+    $script:readerScanReady = $true
+    Update-ReaderBrowserMenu
+    if ($script:openReaderAfterScan) {
+      $script:openReaderAfterScan = $false
+      Open-Reader -UseCached
+    }
+  }
+}
+function Get-ReaderBrowsers { return ,$script:readerBrowsers }
 
 # ── 用哪个浏览器打开：记在 data\config\reader-browser.txt ────────────────
 # 为什么要有这个设置（2026-10-07 用户提出"两个都装了怎么办"）：
@@ -800,7 +1001,12 @@ function Open-ReaderIn($pick, [string]$Why = '') {
   }
 }
 
-function Open-Reader {
+function Open-Reader([switch]$UseCached) {
+  if (-not $UseCached) {
+    $script:openReaderAfterScan = $true
+    Request-ReaderBrowserScan
+    return
+  }
   $pick = Resolve-ReaderBrowser
   if ($pick) { Open-ReaderIn $pick; return }
   if ($script:readerAsk) { Show-ReaderPicker; return }   # 非模态：选完由窗口那边负责打开
@@ -978,10 +1184,12 @@ $script:readerPickerAlways = $null  # 「以后都用它打开」那个勾选框
 
 # 扫描一次并刷新「打开 CoRead 阅读器」那一项**底下**的子菜单（2026-10-07 起挂在那里）。
 # 子菜单里每一行就是"用这个浏览器打开"；打勾的那行 = 现在会用的那个（这就是"当前设置"）。
-# 为什么每次点菜单都重扫、而不是启动时扫一次：用户完全可能装着托盘的时候去装插件、
-# 或把某份扩展删掉。重扫一次的成本是读几个几百 KB 的文件（实测整轮约 400 ms），
-# 只在打开菜单/点这一栏时发生，不值得为它缓存出"菜单状态与事实不符"的问题。
+# 菜单只读后台查询的结果；重新检测会启动后台任务，期间仍可操作其它菜单。
 function Update-ReaderBrowserMenu {
+  # ⚠️ 菜单展开时绝不能动它的菜单项。后台扫描完成时用户可能正把鼠标停在下拉项上，
+  #    这时 Clear()/Add() 会让 WinForms 在菜单自己的模态消息循环里重排子项，表现为
+  #    「鼠标一移上去菜单就卡住」。所以先记脏标记，等关闭/下次展开前（Opening）再重建。
+  if ($script:readerMenuOpen) { $script:readerMenuDirty = $true; return }
   $list = Get-ReaderBrowsers      # 别加 @()：兜底在函数那侧，见 Resolve-ReaderBrowser 里那段注释
   $script:readerBrowsers = $list
   $pref = Get-ReaderBrowserPref
@@ -990,9 +1198,13 @@ function Update-ReaderBrowserMenu {
   $script:readerMenu.DropDownItems.Clear()
   if (-not $list -or $list.Count -eq 0) {
     $none = New-Object System.Windows.Forms.ToolStripMenuItem
-    $none.Text = '（没找到装着 CoRead 插件的浏览器）'
+    $none.Text = if ($script:readerScanReady) { '（没找到装着 CoRead 插件的浏览器）' } else { '（正在检测浏览器…）' }
     $none.Enabled = $false
     $script:readerMenu.DropDownItems.Add($none) | Out-Null
+    $retry = New-Object System.Windows.Forms.ToolStripMenuItem
+    $retry.Text = '重新检测'
+    $retry.add_Click({ Request-ReaderBrowserScan })
+    $script:readerMenu.DropDownItems.Add($retry) | Out-Null
     return
   }
   $pickKey = ''
@@ -1034,7 +1246,7 @@ function Update-ReaderBrowserMenu {
   $script:readerMenu.DropDownItems.Add($auto) | Out-Null
   $again = New-Object System.Windows.Forms.ToolStripMenuItem
   $again.Text = '重新检测'
-  $again.add_Click({ Update-ReaderBrowserMenu })
+  $again.add_Click({ Request-ReaderBrowserScan })
   $script:readerMenu.DropDownItems.Add($again) | Out-Null
 }
 
@@ -1068,7 +1280,8 @@ $itemReader.Text = '打开 CoRead 阅读器（推荐）'
 #    所以这里挂上 Open-Reader 的后果是 —— 用户只是想展开子菜单换个浏览器，浏览器窗口先自己
 #    开一个。"一键打开"这件事由**双击托盘图标**承担（那本来就是本程序最快的一条路）。
 $script:readerMenu = $itemReader        # 子菜单挂在它身上，内容由 Update-ReaderBrowserMenu 填
-Update-ReaderBrowserMenu                # 开机先填一次；之后选完 或 点「重新检测」都会刷新
+Update-ReaderBrowserMenu                # 先显示检测中，不在创建界面时扫描
+Request-ReaderBrowserScan
 $menu.Items.Add($itemReader) | Out-Null
 
 $itemOpen = New-Object System.Windows.Forms.ToolStripMenuItem
@@ -1235,7 +1448,7 @@ function Show-ExtensionHelp([string]$ExtDir, [bool]$Copied) {
   $btnCopy.Size = New-Object System.Drawing.Size(100, 32)
   $btnCopy.add_Click({
     try {
-      [System.Windows.Forms.Clipboard]::SetDataObject($script:extHelpPath.Text, $true)
+      [System.Windows.Forms.Clipboard]::SetDataObject($script:extHelpPath.Text, $true, 0, 0)
       $script:extHelpStatus.Text = '已复制到剪贴板。'
     } catch {
       $script:extHelpStatus.Text = '复制失败：请选中上方路径后按 Ctrl+C。'
@@ -1300,7 +1513,7 @@ $itemExt.add_Click({
   #    重复点这一项时也要重做一遍 —— 那正是用户此刻的意图（剪贴板被别的东西盖了）。
   $copied = $false
   try {
-    [System.Windows.Forms.Clipboard]::SetDataObject($extDir, $true)
+    [System.Windows.Forms.Clipboard]::SetDataObject($extDir, $true, 0, 0)
     $copied = $true
   } catch {
     Write-Log 'tray' "复制插件路径到剪贴板失败: $($_.Exception.Message)"
@@ -1357,6 +1570,7 @@ $itemQuit.add_Click({
   if ($script:quitting) { $script:quitForm.Activate(); return }
   $script:quitting = $true          # 先置位，避免自愈逻辑在退出途中又把进程拉起来
   $timer.Stop()
+  $jobTimer.Stop()
   $notify.Text = 'CoRead 正在退出…'
   $menu.Enabled = $false
   $script:quitForm = New-Object System.Windows.Forms.Form
@@ -1383,6 +1597,17 @@ $menu.Items.Add($itemQuit) | Out-Null
 
 $notify.ContextMenuStrip = $menu
 
+# 菜单展开/收起时维护 readerMenuOpen：后台扫描结果回来时若菜单正开着，只记脏标记，
+# 不在用户悬停时重建下拉项（那正是「鼠标移上去卡住」的来源）。
+$menu.add_Opening({
+  if ($script:readerMenuDirty) { $script:readerMenuDirty = $false; Update-ReaderBrowserMenu }
+})
+$menu.add_Opened({ $script:readerMenuOpen = $true })
+$menu.add_Closed({
+  $script:readerMenuOpen = $false
+  if ($script:readerMenuDirty) { $script:readerMenuDirty = $false; Update-ReaderBrowserMenu }
+})
+
 # 双击托盘图标 = 打开 CoRead 阅读器（推荐的那个动作）。
 # 2026-10 改：以前双击是打开微信读书。改成自己的阅读器，是为了让"双击图标"这个
 # 最顺手的动作落在 CoRead 自己身上；微信读书仍在右键菜单第二项，没被拿走。
@@ -1397,101 +1622,15 @@ $script:firstTick = $true
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 5000
 $timer.add_Tick({
-  $isFirstStatusCheck = $script:firstTick
-  $st = Get-Status
-  switch ($st) {
-    'running'       { $notify.Text = 'CoRead 运行中';              $itemStatus.Text = '状态：运行中 ✅' }
-    'receiver-only' { $notify.Text = 'CoRead 部分运行（引擎未起）';  $itemStatus.Text = '状态：引擎未运行 ⚠️' }
-    'partial'       { $notify.Text = 'CoRead 部分运行';             $itemStatus.Text = '状态：部分运行 ⚠️' }
-    'port-conflict' { $notify.Text = 'CoRead：端口 7239 被占用';    $itemStatus.Text = '状态：端口被占用 ❌（另一个实例在跑？）' }
-    # 2026-11 新增两档：引擎被**别人**占着。以前这两种情况都显示"已停止"（因为托盘
-    # 只认自己启动的进程），用户看到的是"没运行"却又能用，谁也查不出为什么。
-    # 图标名有 63 字上限，所以路径只放在菜单那一行里（菜单项没有长度限制）。
-    'agent-other'   { $notify.Text = 'CoRead：引擎被另一份占用'
-                      $itemStatus.Text = '状态：引擎被另一份 CoRead 占用 ❌' +
-                        $(if ($script:agentOtherRoot) { "（$($script:agentOtherRoot)）" } else { '' }) }
-    'agent-silent'  { $notify.Text = 'CoRead：引擎占着但不答话'
-                      $itemStatus.Text = '状态：引擎被旧版本/其它程序占用 ⚠️（建议用那个文件夹里的 stop.bat 收工）' }
-    default         { $notify.Text = 'CoRead 已停止';               $itemStatus.Text = '状态：已停止' }
-  }
-
-  # ── 首启气泡：等**第一次看完成事实**再说"已启动" ─────────────────────
-  # 2026-11 改。以前这里没有判断，托盘一起来就无条件弹"CoRead 已启动"；而那时两个子进程
-  # 可能早就死了（最常见：程序目录路径带半角空格 → 见 Start-Child 的注释）。于是用户看到的
-  # 是"已启动"→ 5 秒后"已停止"，**托盘自己把唯一的线索说反了**，用户能报出来的只剩
-  # "启动后显示未运行"，排查信息为零。现在改成：状态确实 running 才报已启动；
-  # 否则直接告诉用户去看哪两个文件。气泡正文有 250 字左右的上限，两句都要压着写。
-  if ($script:firstTick) {
-    $script:firstTick = $false
-    if ($st -eq 'running') {
-      $notify.BalloonTipTitle = 'CoRead 已启动'
-      $notify.BalloonTipText = '双击这个图标打开 CoRead 阅读器（推荐）。想读微信读书就右键图标选它。右键可退出。'
-      $notify.ShowBalloonTip(6000)
-      Write-Log 'tray' '首次状态检查：运行中'
-    } elseif ($st -eq 'agent-other' -or $st -eq 'agent-silent') {
-      # 引擎在跑，但不是我们这一份 —— 这条比"没能启动"更准确，也直接给了用户下一步。
-      $notify.BalloonTipTitle = 'CoRead 引擎被占用'
-      $notify.BalloonTipText = '引擎被另一份 CoRead（或旧版本）占着，这一份暂时收不到回复。右键图标 → 第一行能看到是哪一份。'
-      $notify.ShowBalloonTip(10000)
-      Write-Log 'tray' "首次状态检查：$st（占着的是 $($script:agentOtherRoot)）—— 已用气泡告知用户"
-    } elseif ($st -ne 'port-conflict') {
-      # 端口被占用那条路，启动时已经弹过模态框说明过了，不再重复打扰。
-      $notify.BalloonTipTitle = 'CoRead 没能启动'
-      $notify.BalloonTipText = '引擎没有起来。右键这个图标 →「查看日志（出错时看这里）」，把 agent.err.log 与 receiver.err.log 一起发给我。'
-      $notify.ShowBalloonTip(10000)
-      Write-Log 'tray' "首次状态检查：$st —— 已用气泡提示用户看日志"
-    }
-  }
-  if (-not $script:quitting -and (Test-ChildAlive 'receiver') -and -not $isFirstStatusCheck) {
-    try {
-      $completed = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:7239/tray/video-completions' `
-        -Headers @{ 'X-CoRead-Client' = 'tray' } -TimeoutSec 1
-      $videos = @($completed.videos | Where-Object { $_ })
-      if ($videos.Count -gt 0) {
-        $notify.BalloonTipTitle = if ($videos.Count -eq 1) { 'CoRead · 视频代读完成' } else { "CoRead · $($videos.Count) 份视频代读完成" }
-        $lines = @($videos | Select-Object -Last 3 | ForEach-Object {
-          $title = ([string]$_.title -replace '\s+', ' ').Trim()
-          if ($title.Length -gt 36) { $title = $title.Substring(0, 35) + '…' }
-          if ($null -ne $_.elapsedSeconds) { "$title · $($_.elapsedSeconds) 秒" } else { $title }
-        })
-        $notify.BalloonTipText = $lines -join [Environment]::NewLine
-        $notify.ShowBalloonTip(6000)
-      }
-    } catch {
-      # 接收端正在启动或退出时，下一次托盘检查再取。
-    }
-  }
-  # 崩溃自愈：不在退出流程里、且某一半掉了，就补起来（最多每 30 秒一次）
-  # 端口被占用时不自愈——重启多少次都没用，只会在日志里刷屏
-  #
-  # 2026-10-07 两处改动：
-  #   ① 判据从"扫 WMI 认亲"改成问句柄（Test-ChildAlive）——那条路一旦瞎了，
-  #      看门狗会把活着的 agent 当成死的，于是**多拉一个**，两个 agent 同时回话。
-  #   ② 节流键合并：以前 'agent' 与 'all' 各算各的，所以 30 秒拦不住连着拉
-  #      （实测 15:19:30 与 15:19:50 两次，间隔 20 秒）。
-  # 2026-11 改动：agent 那一半改问 **Test-AgentRunning**（= 管道拨号的结论）。手柄说"退了"
-  #   不再等于"没人干"——上一班/另一份安装的 agent 都算数。只有"号是空的"才去拉，
-  #   免得每 30 秒拉一个必然撞锁退出的进程、把 agent-instances.log 刷满。
-  if (-not $script:quitting -and $st -ne 'port-conflict') {
-    if (-not (Test-ChildAlive 'receiver') -or -not (Test-AgentRunning)) {
-      $now = Get-Date
-      $last = $script:lastRestart['any']
-      if (-not $last -or ($now - $last).TotalSeconds -gt 30) {
-        if (-not (Test-ChildAlive 'receiver')) {
-          Write-Log 'tray' '检测到 receiver 未运行，尝试重启'
-          Start-Child 'receiver' $ReceiverScript | Out-Null
-          Start-Sleep -Milliseconds 1200     # 让接收端先占好端口
-        }
-        if (-not (Test-AgentRunning)) {
-          Write-Log 'tray' '检测到管道是空的（没有 agent 在跑），尝试拉起'
-          Start-Child 'agent' $AgentScript | Out-Null
-        }
-        $script:lastRestart['any'] = $now
-      }
-    }
-  }
+  # 慢查询一律交给后台任务；这个定时器只负责「发起」和「不重复发起」，本身不做等待。
+  if ($script:quitting) { return }
+  Start-StatusCheck
 })
 $timer.Start()
+$jobTimer = New-Object System.Windows.Forms.Timer
+$jobTimer.Interval = 100
+$jobTimer.add_Tick({ Receive-TrayJobs })
+$jobTimer.Start()
 
 # 首启气泡已经挪进状态轮询的**第一次**刷新里（2026-11 改，理由见 tick 里那段注释）。
 # 这里刻意不留无条件的气泡：启动那一刻就说"已启动"，等于在事实之前替用户下结论 ——
@@ -1499,4 +1638,12 @@ $timer.Start()
 # 气泡仍是"该去哪儿读书"这句话唯一的落点（菜单要右键才看见），内容没丢，只是等到看清楚了再说。
 
 # ── 主循环 ──────────────────────────────────────────────────────────
-[System.Windows.Forms.Application]::Run()
+try { [System.Windows.Forms.Application]::Run() }
+finally {
+  $jobTimer.Stop()
+  $jobTimer.Dispose()
+  foreach ($job in @($script:trayJobs.Values)) {
+    # 不在界面上等待后台结束；进程退出会回收未完成的查询。
+    $null = $job.ps.BeginStop($null, $null)
+  }
+}

@@ -18,12 +18,15 @@
 .rc-list-label { color: #999; font-size: 12px; font-weight: 600; margin-bottom: 2px; }
 .rc-list-quote, .rc-list-note { white-space: pre-wrap; }
 .rc-list-note { margin-top: 6px; color: #777; }
-.rc-icon, .rc-delete { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 23px; height: 25px; padding: 3px; background: transparent; border: 0; border-radius: 5px; color: #999; cursor: pointer; }
-.rc-icon svg, .rc-delete svg { width: 17px; height: 17px; }
-.rc-icon:hover, .rc-delete:hover { background: #f3f3f3; color: #333; }
+.rc-icon, .rc-delete, .rc-mic { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 23px; height: 25px; padding: 3px; background: transparent; border: 0; border-radius: 5px; color: #999; cursor: pointer; }
+.rc-icon svg, .rc-delete svg, .rc-mic svg { width: 17px; height: 17px; }
+.rc-icon:hover, .rc-delete:hover, .rc-mic:hover { background: #f3f3f3; color: #333; }
+.rc-mic[data-state="recording"] { background: #e8f6ee; color: #0a7d43; }
+.rc-mic:disabled { opacity: .55; cursor: default; }
 #reply-comment-editor { width: min(370px, calc(100vw - 16px)); padding: 13px 16px 10px; border-radius: 25px; }
 #reply-comment-editor textarea { display: block; box-sizing: border-box; width: 100%; min-height: 32px; max-height: 160px; resize: vertical; padding: 0 2px; border: 0; outline: none; background: transparent; color: inherit; font: inherit; font-size: 13px; line-height: 1.5; }
 #reply-comment-editor textarea::placeholder { color: #bbb; }
+#reply-comment-editor svg[hidden] { display: none; }
 .rc-editor-actions { display: flex; align-items: center; gap: 7px; margin-top: 4px; }
 .rc-editor-actions > span { flex: 1; }
 .rc-editor-actions .rc-delete { color: #333; }

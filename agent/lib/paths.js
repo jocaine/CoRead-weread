@@ -55,6 +55,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const AGENT_DIR = path.join(__dirname, '..')
 /** 随程序分发的本地检索模型和运行组件。 */
 export const LOCAL_EMBEDDING_DIR = path.join(AGENT_DIR, 'models', 'local-embedding')
+export const SPEECH_RUNTIME_PACKAGE = path.join(AGENT_DIR, 'speech-runtime', 'package.json')
 /** 随包携带的 CPU 训练运行时与通用浮点基础权重。 */
 export const LOCAL_TRAINING_DIR = path.join(AGENT_DIR, 'models', 'local-training')
 /** agent 与 receiver 的共同父目录：开发时是仓库根，便携包里是 internal\ */
@@ -140,8 +141,11 @@ export const CONFIG_DIR = path.join(DATA_DIR, 'config')
 export const PROFILE_DIR = path.join(DATA_DIR, 'profile')
 export const SESSIONS_DIR = path.join(DATA_DIR, 'sessions')
 export const READING_DIR = path.join(DATA_DIR, 'reading')
+export const VIDEO_TRANSCRIPTS_DIR = path.join(READING_DIR, 'video-transcripts')
 export const RUNTIME_DIR = path.join(DATA_DIR, 'runtime')
 export const TOOLBOX_DIR = path.join(DATA_DIR, 'toolbox')
+export const SPEECH_MODEL_DIR = path.join(DATA_DIR, 'speech', 'sensevoice')
+export const SPEECH_CONFIG_FILE = path.join(DATA_DIR, 'speech', 'config.json')
 /** 备份（脚本 backup-chat.mjs 产出）——放在 data\ 里，用户复制 data\ 时备份一起走 */
 export const DATA_BACKUPS_DIR = path.join(DATA_DIR, 'backups')
 

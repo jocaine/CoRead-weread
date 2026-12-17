@@ -95,6 +95,7 @@ export function htmlReadingText(html) {
 export function extractReadingPage(html, url) {
   const u = publicReadingUrl(url)
   const title = htmlReadingText((html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '')
+    .replace(/\s*[-_]\s*哔哩哔哩(?:_bilibili)?\s*$/i, '').trim()
   if (u.hostname === 'www.bilibili.com' || u.hostname === 'bilibili.com') {
     const marker = /(?:window\.)?__INITIAL_STATE__\s*=\s*/g.exec(html)
     if (!marker) throw Error('B站没有返回文章正文，可能需要验证。请打开文章后粘贴正文代读。')

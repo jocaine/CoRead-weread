@@ -462,6 +462,29 @@ test('rowToMessage：字段名与旧 JSONL 对齐（消费者尽量少改）', (
   assert.deepEqual(m.payload, { archive: { memory: true } })
 })
 
+test('B站图文代读也走视频代读队列：不重复挂起，重读替换旧稿', () => {
+  const dir = tmpDir()
+  const store = openChatStore(path.join(dir, 'chat.db'))
+  const conv = 'video_bili_opus_966723264948731941'
+  const old = store.insertMessage({
+    conv, role: 'assistant', content: '旧的一版', ts: 5, status: 'ok',
+    payload: { guidedReading: { scope: '指定文章', title: '怎么发图文' } },
+  })
+  const message = {
+    conv, role: 'user', content: '图文代读\n\n怎么发图文', ts: 10, status: 'pending', bookId: conv,
+    payload: { guidedReading: { version: 1, scope: 'article', input: 'https://www.bilibili.com/opus/966723264948731941', sourceUrl: 'https://www.bilibili.com/opus/966723264948731941' } },
+  }
+  const first = store.queueVideoReading(message)
+  assert.ok(first.id > 0)
+  assert.deepEqual(first.deletedIds, [old], '上一版图文结果要被新代读替换')
+  const second = store.queueVideoReading({ ...message, ts: 11 })
+  assert.equal(second.id, first.id, '同一篇图文还在代读时不重复挂起')
+  assert.deepEqual(second.deletedIds, [])
+  assert.equal(store.stats().pending, 1)
+  store.close()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
 test('deleteGraphHit：只撤本轮，不碰同一场对话里别的轮次（2026-10-27 修）', () => {
   const dir = tmpDir()
   const store = openChatStore(path.join(dir, 'chat.db'))

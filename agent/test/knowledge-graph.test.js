@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * 会意图（有向图拓扑）：图结构 + 路径上下文 + 引用解析 单元测试 — 内置 node:test。
+ * 会意图（有向图拓扑）：图结构 + 路径上下文 + 来路闭包 单元测试 — 内置 node:test。
  * 运行：node test/knowledge-graph.test.js
  *
  * 测试口径（对应 topic-library-design.md §5.3 / §5.4②③④）：
  * - 图结构：节点/边 CRUD、边必须有 from/to、root/recent 语义 → 测 createGraph/addNode/addEdge/removeEdge/updateEdge
  *   （节点不可变：固化直建，addNode 对已存在 id 抛错——2026-08-29 用户定调：去聚合判同）
  * - 路径上下文：root→recent 拓扑序、多引用并集去重、未命中返回空 → 测 contextOf
- * - 引用解析：一次发言多命中、未命中输出空、非法输出重试 → 测 resolveReferences
+ * - 旧版判定（离线脚本兼容）：point / 能指 / 衍生关联
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -28,11 +28,8 @@ import {
   deriveAliases,
   updateNodeAliases,
   judgeDerivation,
-  resolveReferences,
-  parseReferenceResult,
   parseAliasesResult,
   buildAliasPrompt,
-  buildReferencePrompt,
   buildPointInstruction,
   mergeNodeMetadata,
 } from '../lib/knowledge-graph.js'
@@ -347,58 +344,6 @@ test('能指：提示词材料全量提供（excerpts 不截取、全部轮次�
   assert.ok(!p.includes('…'), '没有截断省略号')
 })
 
-// ── 引用解析（动作③，纯 LLM 判定——2026-08-27 定调：去掉字符串粗召回） ───────
-test('引用解析：一次发言命中多个节点（全量精判断，单次判定）', async () => {
-  const llm = makeLLM(['{"hits":["n_soviet","n_cossack"]}'])
-  const r = await resolveReferences(
-    { message: '我想到我们之前说的『苏联的工业化史』，还有哥萨克的身份政治，为什么南美走向不同？', nodes: [{ id: 'n_soviet', point: '苏联的工业化史' }, { id: 'n_cossack', point: '哥萨克的身份政治' }] },
-    { callLLM: llm },
-  )
-  assert.deepEqual(r.hits, ['n_soviet', 'n_cossack'])
-  assert.equal(r.attempts, 1, '一次判定，无重试')
-})
-
-test('引用解析：能指命中（LLM 读 aliases 判定）；解析去空去重', async () => {
-  const llm = makeLLM(['{"hits":["n_lenin","","n_lenin"]}'])
-  const r = await resolveReferences(
-    { message: '我想到我们之前说的「阶级分析的手术刀」', nodes: [{ id: 'n_lenin', point: '列宁分化哥萨克的策略', aliases: ['阶级分析的手术刀'], questions: [] }, { id: 'n_other', point: '教会规矩', aliases: [], questions: [] }] },
-    { callLLM: llm },
-  )
-  assert.deepEqual(r.hits, ['n_lenin'], '解析层去空去重；不在列表里的 id 由调用方过滤')
-})
-
-test('引用解析：未命中输出空 hits（宁漏勿误）；非法输出重试', async () => {
-  const llm = makeLLM(['不是JSON', '{"hits":[]}'])
-  const r = await resolveReferences({ message: '随便聊聊天气', nodes: [{ id: 'n_soviet', point: '苏联的工业化史' }] }, { callLLM: llm })
-  assert.equal(r.hits.length, 0)
-  assert.equal(r.attempts, 2, '非法输出重试后接受有效判定')
-})
-
-test('引用解析：0 命中即接受，不重试（能指过滤层语义——没进能指的词不命中）', async () => {
-  let calls = 0
-  const llm = async () => {
-    calls++
-    return '{"hits":[]}'
-  }
-  const r = await resolveReferences(
-    {
-      message: '我想到我们之前说的「泵和阀」',
-      nodes: [
-        { id: 'n_lenin', point: '列宁分化哥萨克的策略', aliases: ['阶级手术刀'], questions: [] },
-        { id: 'n_nordic', point: '北欧制度的历史位置', aliases: ['泵和阀'], questions: [] },
-      ],
-    },
-    { callLLM: llm },
-  )
-  assert.equal(r.hits.length, 0, 'LLM 判定不命中 → 直接接受（没有覆盖判定逼着重试）')
-  assert.equal(calls, 1)
-})
-
-test('引用解析：缺 message / 未注入 callLLM 抛 TypeError', async () => {
-  await assert.rejects(() => resolveReferences({ nodes: [] }, { callLLM: makeLLM(['{}']) }), /message/)
-  await assert.rejects(() => resolveReferences({ message: 'M？' }), /callLLM/)
-})
-
 // ── 衍生关联（对话连续性的拓扑边） ─────────────────────────────────────────
 test('衍生关联：后一讨论从前一讨论思考中衍生（无显式引用句式也算）', async () => {
   const llm = makeLLM(['{"linked":true,"reason":"后一问题显然从前一讨论的思考中长出来：从列宁策略失败联想到中国为何没孕育出哥萨克"}'])
@@ -422,47 +367,6 @@ test('衍生关联：时间相邻但思考无关 → 不衍生（宁漏勿误）
   assert.equal(r.linked, false)
   await assert.rejects(() => judgeDerivation({ prev: { question: 'A' } }, { callLLM: makeLLM(['{}']) }), /next/)
   await assert.rejects(() => judgeDerivation({ prev: { question: 'A' }, next: { question: 'B' } }), /callLLM/)
-})
-
-// ── 提示词组装（冒烟：关键判据确实进提示词） ─────────────────────────────────
-
-test('提示词：引用解析判据（指认意图 + 内容线索底线 + 语义匹配 + 宁漏勿误）在提示词里', () => {
-  const rp = buildReferencePrompt({ message: 'M？', nodes: [{ id: 'n_a', point: 'A' }] })
-  assert.ok(rp.includes('一次发言可指认多个'))
-  assert.ok(rp.includes('指认性表述'), '指认意图判据（偶然提及不算引用）')
-  assert.ok(rp.includes('内容线索（底线）'), '内容线索底线在提示词里')
-  assert.ok(rp.includes('就和我们上次聊的一样'), '空指例子在提示词里（不惯着用户）')
-  assert.ok(rp.includes('能指词面命中不是必要条件'), '语义匹配：能指词面不再是必要条件')
-  assert.ok(rp.includes('不许发明'))
-  assert.ok(rp.includes('宁漏勿误'))
-  assert.ok(!rp.includes('能指是过滤层'), '旧"能指是过滤层"表述已改为指认意图 + 内容线索判据')
-})
-
-test('提示词：引用解析节点材料只含身份（point/能指/问题），不放讨论原文', () => {
-  const rp = buildReferencePrompt({
-    message: 'M？',
-    nodes: [{
-      id: 'n_a',
-      point: 'A',
-      aliases: ['a1'],
-      questions: ['Q1？'],
-      discussions: [{ question: 'Q1？', excerpts: [{ q: '不该出现的原文', a: '也不该出现' }] }],
-    }],
-  })
-  assert.ok(rp.includes('- n_a：「A」'), '节点 = id + point')
-  assert.ok(rp.includes('（能指："a1"）'), '能指在')
-  assert.ok(rp.includes('（讨论过："Q1？"）'), '讨论过的问题在')
-  assert.ok(!rp.includes('不该出现的原文'), '讨论原文不进提示词（2026-08-27 定调）')
-  // 2026-09 缓存定调：节点列表（静态大头）在用户发言（每次必变）**之前**——
-  // 前缀缓存只认"从头连续相同"，发言在最后才能让节点列表全命中（实测 0%→92%）
-  assert.ok(rp.indexOf('知识点节点：') < rp.indexOf('用户发言："M？"'),
-    '节点材料在用户发言之前（前缀缓存：静态在前、可变在最后）')
-})
-
-test('解析：parseReferenceResult 容错（围栏、前言）', () => {
-  assert.deepEqual(parseReferenceResult('{"hits":[]}'), { hits: [] })
-  assert.deepEqual(parseReferenceResult('{"hits":["n_x","","n_x","n_y"]}'), { hits: ['n_x', 'n_y'] }, '去空去重保序')
-  assert.equal(parseReferenceResult('{"hits":[{"nodeId":"n_x"}]}'), null, 'hits 必须是 id 数组（2026-08-27 定调：协议去掉 quote 对象）')
 })
 
 test('mergeNodeMetadata：盘上被外部改过的已存在节点合回内存（防内存旧图覆盖回填）', () => {

@@ -1,0 +1,225 @@
+import { readDesktopStatus } from './desktop-connection.js'
+import { reportExtensionToHost } from './translate-protocol.js'
+import { compareVersions, fetchDesktopRelease, selectDesktopUpdate } from './desktop-update.js'
+import { extensionReleaseNotes } from './release-notes.js'
+
+const title = document.getElementById('title')
+const status = document.getElementById('status')
+const offline = document.getElementById('offline')
+const ready = document.getElementById('ready')
+const retry = document.getElementById('retry')
+const installDownload = document.getElementById('install-download')
+const installStatus = document.getElementById('install-status')
+const installOpen = document.getElementById('install-open')
+const checkUpdate = document.getElementById('check-update')
+const updateStatus = document.getElementById('update-status')
+const updateSection = document.getElementById('update')
+const updateDownload = document.getElementById('update-download')
+const updateDownloadStatus = document.getElementById('update-download-status')
+const updateOpen = document.getElementById('update-open')
+const { os } = await chrome.runtime.getPlatformInfo()
+
+const since = new URLSearchParams(location.search).get('since')
+const notes = since && /^\d+\.\d+\.\d+$/.test(since)
+  ? extensionReleaseNotes.filter(release => compareVersions(release.version, since) > 0)
+  : extensionReleaseNotes
+
+if (notes.length) {
+  const versions = document.getElementById('release-versions')
+  const changes = document.getElementById('release-changes')
+  function showNotes(release) {
+    for (const button of versions.children) {
+      button.setAttribute('aria-pressed', String(button.textContent === release.version))
+    }
+    changes.replaceChildren(...release.changes.map(change => {
+      const item = document.createElement('li')
+      item.textContent = change
+      return item
+    }))
+  }
+  for (const release of notes) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.textContent = release.version
+    button.addEventListener('click', () => showNotes(release))
+    versions.append(button)
+  }
+  showNotes(notes[0])
+  document.getElementById('release-notes').hidden = false
+}
+
+function formatSize(bytes) {
+  return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 }).format(bytes / 1e6)
+}
+
+function downloadFailure(code) {
+  if (code === 'NETWORK_FAILED') return '网络错误'
+  if (code === 'SERVER_FAILED') return '下载服务器出错'
+  if (code === 'USER_CANCELED') return '已取消'
+  return code || '下载中断'
+}
+
+const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))
+
+async function waitForDownload(id, onProgress) {
+  for (;;) {
+    const [item] = await chrome.downloads.search({ id })
+    if (!item) throw new Error('找不到下载记录')
+    if (item.state === 'complete') return item
+    if (item.state === 'interrupted') throw new Error(downloadFailure(item.error))
+    onProgress(item)
+    await sleep(500)
+  }
+}
+
+// 下载统一走 Chrome 自己的下载：saveAs 会弹系统“另存为”，用户可以自己选文件夹。
+// 这里不做浏览器内解压（便携包约 340 MB，整包进内存风险大），下载完把文件交给用户。
+async function downloadRelease(release, statusEl, openButton) {
+  const label = 'CoRead ' + release.version + '（' + formatSize(release.size) + ' MB）'
+  statusEl.textContent = '正在下载 ' + label + '…'
+  openButton.hidden = true
+  let id
+  try {
+    id = await chrome.downloads.download({
+      url: release.url,
+      filename: release.file,
+      saveAs: true,
+      conflictAction: 'uniquify',
+    })
+  } catch (error) {
+    if (/cancel|取消/i.test(String(error?.message || ''))) { statusEl.textContent = '已取消下载。'; return null }
+    throw error
+  }
+  if (!Number.isInteger(id)) { statusEl.textContent = '已取消下载。'; return null }
+
+  const item = await waitForDownload(id, progress => {
+    const total = Number(progress.totalBytes || 0)
+    const received = Number(progress.bytesReceived || 0)
+    statusEl.textContent = total > 0 && received > 0
+      ? '正在下载 ' + label + '：' + formatSize(received) + ' / ' + formatSize(total) + ' MB'
+      : '正在下载 ' + label + '…'
+  })
+  statusEl.textContent = '下载完成：' + String(item.filename || release.file).split(/[\\/]/).pop()
+  openButton.hidden = false
+  openButton.onclick = () => { chrome.downloads.show(item.id) }
+  return item
+}
+
+if (os !== 'win') {
+  title.textContent = '请在 Windows 上使用 CoRead'
+  status.textContent = 'CoRead 需要配合 Windows 本机程序使用。'
+} else {
+  let checking = false
+  let desktop
+  let release
+  let installBusy = false
+  let updateBusy = false
+
+  function showUpdate() {
+    updateSection.hidden = true
+    if (!desktop || !release) return
+    const update = selectDesktopUpdate(release, desktop)
+    if (!update) {
+      updateStatus.textContent = 'Windows 程序已是最新版。'
+      return
+    }
+    if (updateDownload.dataset.version && updateDownload.dataset.version !== update.version) {
+      updateDownloadStatus.textContent = ''
+      updateOpen.hidden = true
+    }
+    updateDownload.textContent = '下载更新（' + formatSize(update.size) + ' MB）'
+    updateStatus.textContent = (update.installed ? '可更新到 ' : '本机版本无法识别，可下载最新版 ') + update.version + '。'
+    updateSection.hidden = false
+  }
+
+  async function refreshUpdate() {
+    if (checkUpdate.disabled) return
+    checkUpdate.disabled = true
+    updateStatus.textContent = '正在检查 Windows 更新…'
+    try {
+      release = await fetchDesktopRelease()
+      showUpdate()
+    } catch {
+      release = null
+      updateSection.hidden = true
+      updateStatus.textContent = '暂时无法检查 Windows 更新，请稍后重试。'
+    } finally {
+      checkUpdate.disabled = false
+    }
+  }
+
+  async function downloadInstall() {
+    if (installBusy) return
+    installBusy = true
+    installDownload.disabled = true
+    installStatus.textContent = '正在获取下载信息…'
+    try {
+      let manifest
+      try {
+        manifest = await fetchDesktopRelease()
+      } catch {
+        installStatus.textContent = '暂时无法获取下载信息，请检查网络后重试。'
+        return
+      }
+      try {
+        await downloadRelease(manifest, installStatus, installOpen)
+      } catch (error) {
+        installStatus.textContent = '下载失败：' + (error?.message || '请稍后重试')
+      }
+    } finally {
+      installBusy = false
+      installDownload.disabled = false
+    }
+  }
+
+  async function downloadUpdate() {
+    if (updateBusy || !desktop || !release) return
+    const update = selectDesktopUpdate(release, desktop)
+    if (!update) return
+    updateBusy = true
+    updateDownload.disabled = true
+    updateDownload.dataset.version = update.version
+    try {
+      await downloadRelease(update, updateDownloadStatus, updateOpen)
+    } catch (error) {
+      updateDownloadStatus.textContent = '下载失败：' + (error?.message || '请稍后重试')
+    } finally {
+      updateBusy = false
+      updateDownload.disabled = false
+    }
+  }
+
+  async function refresh() {
+    if (checking || document.hidden) return
+    checking = true
+    retry.disabled = true
+    try {
+      const previous = desktop
+      desktop = await readDesktopStatus()
+      if (previous !== undefined && Boolean(previous) === Boolean(desktop) &&
+          previous?.desktopVersion === desktop?.desktopVersion) return
+      title.textContent = desktop ? 'CoRead 已连接' : '连接 CoRead'
+      status.textContent = desktop
+        ? (desktop.desktopVersion ? 'Windows 程序 ' + desktop.desktopVersion : '本机程序已启动，当前版本无法识别。')
+        : '共读需要本机程序。已经下载的话，启动 CoRead 即可。'
+      offline.hidden = Boolean(desktop)
+      ready.hidden = !desktop
+      if (desktop) {
+        if (!previous) void reportExtensionToHost()
+        if (release) showUpdate()
+        else void refreshUpdate()
+      }
+    } finally {
+      checking = false
+      retry.disabled = false
+    }
+  }
+
+  checkUpdate.addEventListener('click', refreshUpdate)
+  installDownload.addEventListener('click', () => { void downloadInstall() })
+  updateDownload.addEventListener('click', () => { void downloadUpdate() })
+  retry.addEventListener('click', refresh)
+  document.addEventListener('visibilitychange', refresh)
+  setInterval(refresh, 3000)
+  void refresh()
+}

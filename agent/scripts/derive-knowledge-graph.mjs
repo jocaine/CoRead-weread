@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 会意图 · 真实数据演示：专题化讨论 → 固化（新建节点，节点不可变）；
- * 用户发言引用 → 引用解析（动作③）→ 建边；上下文填充（root→recent 路径）。
+ * 上下文填充（root→recent 路径）。
  *
  * 输入：agent/scripts/data/judge-real-results.json（discussions 数组，取带 question 的条目）
  * 输出（拆文件约定，2026-08-27 用户定调：**有效数据结果与测试辅助字段分开，不放同一文件，
@@ -10,8 +10,8 @@
  *     （真实讨论固化出的节点 + 真实判定产出的 derived 边，§5.3 结构完整、可直接加载）；
  *     不含模拟节点 n_current、不含模拟引用触发的 user 边。
  *   agent/scripts/data/knowledge-graph-demo.json —— **测试辅助**：simulation（模拟输入）、
- *     events（执行日志）、summary、错边纠正演示、上下文路径演示、demoOnly（演示在有效图上
- *     追加的模拟节点与 user 边）。有效图 + demoOnly = 演示完整状态。
+ *     events（执行日志）、summary、上下文路径演示、demoOnly（演示在有效图上
+ *     追加的模拟节点）。有效图 + demoOnly = 演示完整状态。
  * 运行：
  *   node scripts/derive-knowledge-graph.mjs                  # fake 模式（确定性假 LLM，不碰网络）
  *   node --env-file-if-exists=.env scripts/derive-knowledge-graph.mjs --real   # 真实 API
@@ -20,10 +20,11 @@
  * 1. 固化：每条收口讨论派生 point（狭隘范畴）+ 拾取被卸除的能指（aliases，重心在背景对象：
  *    自然指认的说法，多条合起来覆盖核心完整，不要标题腔），新建节点——**节点不可变**
  *    （2026-08-29 用户定调：去聚合判同，每次固化都新建，不并入、不追加、不改写）。
- * 2. 引用解析：模拟用户发言（引用旧知识点），命中多个节点 → 全部建边，无轻确认；
- *    命中只建边（引用短语只留在解析协议里，不存进边），不再抄录引用词进 aliases。
- * 3. 上下文填充：当前节点沿图的 root→recent 路径，多引用并集去重，不截断。
- * 4. 错边纠正：演示 removeEdge / updateEdge。
+ * 2. 上下文填充：当前节点沿图的 root→recent 路径，多引用并集去重，不截断。
+ *
+ * 2026-12：本脚本原本还演示「引用解析（动作③）→ user 边」，该判定已从 live 路径删除
+ * （resolveReferences 已删；提问命中改由 lib/retrieval-query.js 的向量检索承担），
+ * 脚本不再模拟引用命中。
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -31,12 +32,9 @@ import {
   createGraph,
   addNode,
   addEdge,
-  removeEdge,
-  updateEdge,
   contextOf,
   derivePoint,
   deriveAliases,
-  resolveReferences,
 } from '../lib/knowledge-graph.js'
 import { completionOnce, MAX_JUDGE_TOKENS } from '../lib/llm-api.js'
 import { DEVDATA_DIR } from '../lib/paths.js'   // 开发期数据的唯一真源（不进包）
@@ -73,19 +71,6 @@ function makeFakeLLM() {
       const aliases = q ? [point, q] : [point]
       return JSON.stringify({ aliases })
     }
-    if (prompt.includes('指认旧知识点的说法')) {
-      // resolveReferences（全量精判断）：fake 规则——发言里存在 ≥5 字连续段
-      // 是节点 point 的子串 → 命中（确定性规则；真实模式由 LLM 语义判定）
-      const m = prompt.match(/用户发言："([^"]+)"/)
-      const msg = m?.[1] || ''
-      const nodes = [...prompt.matchAll(/^- (\S+)：「([^」]+)」/gm)].map((x) => ({ id: x[1], point: x[2] }))
-      const grams = new Set()
-      for (let i = 0; i + 5 <= msg.length; i++) grams.add(msg.slice(i, i + 5))
-      const hits = nodes
-        .filter((n) => n.point && [...grams].some((g) => n.point.includes(g)))
-        .map((n) => n.id)
-      return JSON.stringify({ hits })
-    }
     throw new Error(`fake LLM：未知任务（${prompt.slice(0, 40)}）`)
   }
 }
@@ -119,7 +104,6 @@ const callLLM = useReal ? makeRealLLM() : makeFakeLLM()
 // 截断由 lib/llm-api.js 统一兜底：自动升级到 16384 重发一次，仍截断 → ⚠️ 失败串（宁漏勿误）。
 const depsPoint = { callLLM, maxTokens: MAX_JUDGE_TOKENS, attempts: 3, log: () => {} }  // point 带 excerpts 语境，推理模型需要大预算（d_14：4096 仍截断）
 const depsAlias = { callLLM, maxTokens: 8192, attempts: 3, log: () => {} }  // 能指带全量讨论内容（不截取），陈述完整也可能输出更长，预算给足
-const depsReference = { callLLM, maxTokens: 16384, attempts: 3, log: () => {} }
 
 // ── 主流程 ────────────────────────────────────────────────────────────────────
 const src = JSON.parse(fs.readFileSync(DATA, 'utf-8'))
@@ -135,9 +119,9 @@ const discussionNode = new Map()   // discussion id → 节点 id（固化时填
 
 // 1. 固化：每条讨论 → 派生 point（题目层浅归纳）→ 拾取被卸除的能指 → 新建节点
 //    （**节点不可变**，2026-08-29 用户定调：去聚合判同——不再判断"属于哪个已有节点"，
-//    每次固化都新建；excerpts 交锋原文随讨论无损入库——档案无损原则，引用解析
-//    精判断与后续上下文填充都依赖它；aliases——条目的备选称呼：自然指认的说法，
-//    多条合起来覆盖核心完整，不要标题腔；2026-08-27 定调。引用命中只建边，不进 aliases）
+//    每次固化都新建；excerpts 交锋原文随讨论无损入库——档案无损原则，后续上下文
+//    填充依赖它；aliases——条目的备选称呼：自然指认的说法，多条合起来覆盖核心完整，
+//    不要标题腔；2026-08-27 定调）
 const toDiscussion = (d) => ({
   question: d.question,
   book: d.book,
@@ -174,39 +158,18 @@ for (const dv of derivations) {
   events.push({ event: 'edge', from: prevNode, to: nextNode, kind: 'derived', reason: dv.reason || '' })
 }
 
-// 2. 引用解析：模拟用户发言——用户用自己实际的口头称呼引用旧知识点
-//    （「阶级分析的手术刀」「泵和阀」）→ 命中。**命中不建边**（2026-08-27 定调：
-//    命中与建边解耦——会话中只取上下文，边在固化时当前讨论固化出节点后建）；
-//    语义匹配（2026-08-29 加强）：内容线索与节点身份同一个知识点即可，能指词面
-//    命中不是必要条件；内容线索是底线（空指不解析）
-const simMessage = '我想到我们之前说的「阶级分析的手术刀」，还有「泵和阀」，为什么它们会走向完全不同的结果呢？'
-// 节点材料只放条目身份（point + 能指 + 讨论过的问题），不放讨论原文
-// （2026-08-27 用户定调：匹配靠能指接住自然说法，不需要读原文）
-const nodeBriefs = graph.nodes.map((n) => ({
-  id: n.id,
-  point: n.point,
-  aliases: n.aliases,
-  questions: n.discussions.map((d2) => d2.question),
-}))
-const { hits } = await resolveReferences({ message: simMessage, nodes: nodeBriefs }, depsReference)
-
-// 当前讨论：模拟"南美的工业化"讨论 → 新建节点（固化直建，节点不可变）
+// 2. 当前讨论：模拟"南美的工业化"讨论 → 新建节点（固化直建，节点不可变）
 const currentId = 'n_current'
 if (!graph.nodes.some((n) => n.id === currentId)) {
   addNode(graph, { id: currentId, point: '南美的工业化', discussion: { question: '为什么南美工业化走向不同？', book: '《拉丁美洲被切开的血管》' } })
-}
-for (const id of hits) {
-  if (!graph.nodes.some((n) => n.id === id)) continue
-  addEdge(graph, { from: id, to: currentId })
-  events.push({ event: 'edge', from: id, to: currentId })
 }
 
 // 3. 上下文填充：当前节点 root→recent 路径（多引用并集去重，不截断）
 const pathBefore = contextOf(graph, currentId)
 
-// 3.5 拆文件：先拍有效数据快照（在纠正演示改动 graph 之前）——
+// 3.5 拆文件：先拍有效数据快照——
 //     有效图 = 真实讨论固化出的节点（无模拟节点 n_current）+ 真实判定产出的
-//     derived 边（无模拟引用触发的 user 边）；demoOnly = 演示在有效图上追加的部分
+//     derived 边；demoOnly = 演示在有效图上追加的部分
 const effectiveGraph = {
   nodes: graph.nodes.filter((n) => n.id !== currentId),
   edges: graph.edges.filter((e) => e.kind === 'derived'),
@@ -215,19 +178,6 @@ const demoOnly = {
   nodes: graph.nodes.filter((n) => n.id === currentId),
   edges: graph.edges.filter((e) => e.kind !== 'derived'),
 }
-
-// 4. 错边纠正演示：删掉第一条 **user 引用边**（衍生边是思考连续性证据，不演示删它），
-//    再改第二条 user 边的目标（按 from+to 定位；同 pair 多条边全部删除/修改）
-let corrected = null
-const userEdges = graph.edges.filter((e) => e.kind !== 'derived')
-if (userEdges.length > 0) {
-  const first = userEdges[0]
-  const removed = removeEdge(graph, { from: first.from, to: first.to })
-  const second = userEdges[1]
-  const updated = second ? updateEdge(graph, { from: second.from, to: second.to, newTo: currentId }) : 0
-  corrected = { removed, updated }
-}
-const pathAfter = contextOf(graph, currentId)
 
 const now = new Date().toISOString()
 // ── 文件1：有效数据（会意图本体，§5.3 结构完整，可直接加载）──
@@ -243,13 +193,11 @@ const demoOut = {
   mode: useReal ? 'real' : 'fake',
   source: 'agent/scripts/data/judge-real-results.json',
   note: '测试辅助文件：只含演示输入、过程与演示产物，不含有效数据。有效数据见 knowledge-graph-results.json；有效图 + demoOnly = 演示完整状态。',
-  simulation: { message: simMessage, currentDiscussion: '南美的工业化（模拟）' },
-  summary: { nodes: graph.nodes.length, edges: graph.edges.length, hits: hits.length },
+  simulation: { currentDiscussion: '南美的工业化（模拟）' },
+  summary: { nodes: graph.nodes.length, edges: graph.edges.length },
   events,
   demoOnly,
   contextPath: pathBefore.map((n) => ({ id: n.id, point: n.point, aliases: n.aliases })),
-  contextPathAfterCorrection: pathAfter.map((n) => ({ id: n.id, point: n.point })),
-  corrected,
 }
 fs.writeFileSync(OUT_DEMO, `${JSON.stringify(demoOut, null, 2)}\n`)
 
@@ -263,15 +211,7 @@ for (const e of derivedEdges) console.log(`  · ${e.from} → ${e.to}（${e.reas
 const aliasTotal = graph.nodes.reduce((s, n) => s + (n.aliases?.length || 0), 0)
 console.log(`能指：共 ${aliasTotal} 个 aliases（节点创建时拾取，平均每节点 ${(aliasTotal / Math.max(graph.nodes.length, 1)).toFixed(1)} 个）`)
 console.log('')
-console.log(`模拟用户发言："${simMessage}"`)
-console.log(`引用解析：全量 ${graph.nodes.length} 节点精判断 → 命中 ${hits.length} 个节点（暂存，固化时建边）`)
-for (const id of hits) {
-  const node = graph.nodes.find((n) => n.id === id)
-  console.log(`  · ${id}「${node?.point}」`)
-}
-console.log('')
 console.log(`上下文路径（root→recent，${pathBefore.length} 个节点，不截断）：`)
 for (const n of pathBefore) console.log(`  · ${n.id} ${n.point}`)
-if (corrected) console.log(`\n错边纠正：删 ${corrected.removed} 条、改 ${corrected.updated} 条（纠正后路径 ${pathAfter.length} 个节点）`)
 console.log(`\n有效数据：${OUT}（会意图本体，无测试辅助）`)
 console.log(`测试辅助：${OUT_DEMO}（simulation / events / 演示产物）`)

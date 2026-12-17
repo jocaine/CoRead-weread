@@ -47,3 +47,10 @@ test('hist 条目上的 id 不发 API（多一个字段 = 前缀缓存全失配�
   assert.equal(used.length, 2, `两处 API 调用（callLLMOnce / callLLMStream）都要过 apiMessages，实际 ${used.length} 处`)
   assert.doesNotMatch(SRC, /messages:\s*\[[^\]]*\.\.\.hist/, '禁止再把 hist 原样展开进 messages')
 })
+
+test('相处规则更新后：每个对话下次使用时先缩到裁剪目标（缓存已失效，少烧 token）', () => {
+  assert.match(SRC, /function noteAgreementChange\(\)/, '要能发现相处规则文件变了')
+  assert.match(SRC, /for \(const k of histories\.keys\(\)\) if \(k !== '_meta'\) histNeedsAgreementTrim\.add\(k\)/, '规则一改标记所有对话')
+  assert.match(SRC, /histNeedsAgreementTrim\.delete\(key\)/, '当前对话下轮用后清标记')
+  assert.match(SRC, /trimHistoryByBudget\(key, hist, agreementTrim \? \{ force: true, reason: '相处规则已更新' \} : \{\}\)/, '强制缩到 HIST_TRIM_TARGET，而不是等 64K 预算')
+})

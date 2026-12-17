@@ -151,6 +151,13 @@ color-scheme: light;
       font-family: inherit;
       transition: background 120ms, color 120ms;
     }
+    #exit-conversation[hidden] { display: none; }
+    /* 返回是左侧导航入口，使用稳定的矢量尖括号，不依赖字体中的箭头字形。 */
+    #exit-conversation { color: var(--co-accent-text); }
+    #exit-conversation svg { width: 18px; height: 18px; pointer-events: none; }
+    #exit-conversation:hover { color: var(--co-accent-text); background: var(--co-accent-soft); }
+    #exit-conversation:active { background: var(--co-accent-border); }
+    #exit-conversation:focus-visible { outline: 2px solid var(--co-accent-text); outline-offset: 2px; }
     .hdr-icon:hover { background: rgba(0, 0, 0, .06); color: var(--co-text-1); }
     .hdr-icon:active { background: rgba(0, 0, 0, .10); }
     /* 触屏：命中区 ≥44pt（HIG）；视觉大小不变，只撑开可点区域 */
@@ -1135,7 +1142,7 @@ color-scheme: light;
       line-height: var(--lh-read);      padding: 8px 14px;
       border-radius: 8px;
       box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
-      z-index: 2000;
+      z-index: 13000;
       opacity: 0;
       pointer-events: none;
       transition: opacity 0.2s, transform 0.2s;
@@ -1260,16 +1267,20 @@ color-scheme: light;
     }
     .msg-assistant { display: flex; justify-content: flex-start; }
     /* 助理气泡中的引用指示条 */
-    .msg-assistant.ref-reply { flex-direction: row; align-items: stretch; }
+    .msg-assistant.ref-reply { flex-direction: row; align-items: stretch; position: relative; padding-left: 34px; }
     .msg-assistant.ref-reply .bubble {
       flex: 1;
       border-radius: 0 14px 14px 2px;
       padding: 8px 12px;
     }
     .ref-bar {
-      width: auto;
-      min-width: 30px;
-      max-width: 40px;
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 34px;
+      min-width: 34px;
+      max-width: 34px;
       flex-shrink: 0;
       background: var(--co-accent-soft);
       border-radius: 8px 0 0 8px;
@@ -1285,11 +1296,15 @@ color-scheme: light;
     .ref-bar:hover { background: #d4f0d8; }
     .ref-bar .ref-book {
       writing-mode: vertical-lr;
+      flex: 0 1 auto;
+      min-height: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
       font-size: 11px;
       color: var(--co-text-2);
       font-weight: 600;
       line-height: var(--lh-tight);
-      flex-shrink: 0;
     }
     /* 竖排书名条里的章节（2026-11 加「章节」标签）：条宽只有 40px，「章节：」连同值
        一起竖排会又高又难读（冒号紧贴数字），所以拆两行——「章节」二字竖排当标签，
@@ -1382,6 +1397,85 @@ color-scheme: light;
        气泡默认是 white-space:pre-wrap 的纯文本排版，md 气泡改回 normal，换行交给 <p>/<br>，
        否则生成 HTML 里的换行会被当成空白多顶出行高。 */
     .msg-assistant .bubble.md { white-space: normal; }
+    /* 助手回复的朗读入口：不常驻，鼠标移到这条回复上或键盘进入时才出现；
+       正在播放时保持可见。朗读过程中真正的“停止”在底部常驻条里，滚多远都够得到。 */
+    .reply-actions {
+      display: flex;
+      justify-content: flex-end;
+      max-height: 0;
+      margin-top: 0;
+      opacity: 0;
+      overflow: hidden;
+      user-select: none;
+      transition: max-height 120ms ease-out, opacity 120ms ease-out, margin-top 120ms ease-out;
+    }
+    .msg-assistant:hover .reply-actions,
+    .msg-assistant:focus-within .reply-actions,
+    .reply-actions:has(.reply-speak[aria-pressed="true"]) { max-height: 40px; margin-top: 8px; opacity: 1; }
+    @media (hover: none) { .reply-actions { max-height: 40px; margin-top: 8px; opacity: 1; } }
+    .reply-speak {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 28px;
+      inline-size: 28px;
+      padding: 0;
+      border: 1px solid var(--co-border);
+      border-radius: 8px;
+      background: transparent;
+      color: var(--co-text-2);
+      font: inherit;
+      font-size: 12px;
+      line-height: 16px;
+      cursor: pointer;
+      transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
+    }
+    .reply-speak svg { width: 13px; height: 13px; flex-shrink: 0; }
+    .reply-speak-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    .reply-speak:hover { background: var(--co-surface); color: var(--co-text-1); }
+    .reply-speak:active { background: var(--co-sep); }
+    .reply-speak:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    .reply-speak[aria-pressed="true"] { border-color: var(--co-accent-border); background: var(--co-accent-soft); color: var(--co-accent-text); }
+    @media (pointer: coarse) { .reply-speak { min-height: 44px; } }
+    @media (prefers-reduced-motion: reduce) { .reply-actions { transition: none; } .reply-speak { transition: none; } }
+
+    /* 朗读中的实时状态：顶部材质浮层，默认贴右侧放，可拖动（Apple 的 PiP / 实况活动思路）。
+       拖动松手后吸附到左右一侧，并记住位置；不占布局，也不挡在正中间。 */
+    #reply-speak-indicator {
+      position: fixed;
+      top: 56px;
+      right: 12px;
+      z-index: 13000;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 40px;
+      padding: 4px 4px 4px 12px;
+      border: 1px solid var(--co-border);
+      border-radius: 12px;
+      background: var(--co-canvas);
+      background: color-mix(in srgb, var(--co-canvas) 86%, transparent);
+      box-shadow: 0 2px 10px rgba(0, 0, 0, .10);
+      -webkit-backdrop-filter: blur(20px) saturate(1.4);
+      backdrop-filter: blur(20px) saturate(1.4);
+      color: var(--co-text-1);
+      font-size: 12px;
+      line-height: 16px;
+      white-space: nowrap;
+      cursor: grab;
+      touch-action: none;
+      user-select: none;
+    }
+    #reply-speak-indicator.dragging { cursor: grabbing; }
+    #reply-speak-indicator[hidden] { display: none; }
+    #reply-speak-indicator svg { width: 16px; height: 16px; flex-shrink: 0; color: var(--co-accent-text); }
+    #reply-speak-indicator-label { font-weight: 600; }
+    #reply-speak-stop { min-height: 28px; padding: 0 12px; border: 0; border-radius: 8px; background: var(--co-accent-soft); color: var(--co-accent-text); font: inherit; font-weight: 600; cursor: pointer; }
+    #reply-speak-stop:hover { background: var(--co-accent-border); }
+    #reply-speak-stop:active { background: var(--co-accent); color: var(--co-on-accent); }
+    #reply-speak-stop:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    @media (prefers-reduced-transparency: reduce) { #reply-speak-indicator { background: var(--co-canvas); -webkit-backdrop-filter: none; backdrop-filter: none; } }
+    @media (pointer: coarse) { #reply-speak-stop { min-height: 44px; } }
     .bubble.md > :first-child { margin-top: 0; }
     .bubble.md > :last-child { margin-bottom: 0; }
     .bubble.md p { margin: 0 0 0.55em; }
@@ -1458,10 +1552,8 @@ color-scheme: light;
     .bubble.md strong { font-weight: 700; color: var(--co-text-1); }
     .bubble.md del { color: var(--co-text-3); }
     /* 材料面板（2026-10-27）：正文里只留编号，点开才看到那一条的原话与链接。
-       开关是 label 包 checkbox，纯 CSS：无 JS、无 id，默认收起，点一下就地展开。 */
+       展开/收起由 sidebar.js 的点击委托切换 .open（不再用 label + 隐藏 checkbox），默认收起。 */
     .bubble.md .cite { display: inline; }
-    /* 视觉上隐藏、但仍在 Tab 序列里：不用 display:none —— 那样键盘就点不开了 */
-    .bubble.md .cite-t { position: absolute; width: 0; height: 0; opacity: 0; pointer-events: none; }
     .bubble.md .cite-k {
       color: var(--co-accent-text);
       cursor: pointer;
@@ -1478,8 +1570,9 @@ color-scheme: light;
       border-top: 1px dashed #e3efe8;
     }
     .bubble.md .cite-box { display: none; }
-    /* 面板：两种入口都用同一条规则（单条材料是 .cite，整句是 .vt），所以按 checkbox 认 */
-    .bubble.md input.cite-t:checked ~ .cite-box {
+    /* 面板：两种入口都用同一条规则（单条材料是 .cite，整句是 .vt），展开态就是 .open */
+    .bubble.md .cite.open .cite-box,
+    .bubble.md .vt.open .cite-box {
       display: block;
       margin: 4px 0 7px;
       padding: 6px 9px;
@@ -1511,7 +1604,8 @@ color-scheme: light;
     /* 整句里的粗体和编号都跟着变：一变色就该整段一起变，别留几处亮绿扎眼 */
     .bubble.md .vt strong,
     .bubble.md .vt .cite-k { color: inherit; }
-    .bubble.md .vt input:focus-visible ~ .cite-box { outline: 2px solid var(--co-accent-text); outline-offset: 2px; }
+    .bubble.md .cite:focus-visible,
+    .bubble.md .vt:focus-visible { outline: 2px solid var(--co-accent-text); outline-offset: 2px; border-radius: 2px; }
 
     .msg-thinking { display: flex; justify-content: flex-start; }
     .msg-thinking .bubble {
@@ -2642,7 +2736,7 @@ color-scheme: light;
     }
     /* 出错时上面那格顶替标题：允许换行显示完整原因（字幕没取到 / 没登录…） */
     .nb-video-title.err { color: var(--co-danger); display: block; }
-    /* 取不到字幕时的下一步提示（2026-12）：红色标题只放短句，怎么自查放这一行，字号降一档 */
+    /* 视频卡的提示行（2026-12）：取不到字幕时的下一步（怎么自查），以及转写后注明字幕来源；字号降一档 */
     .nb-video-hint {
       margin-top: 4px;
       font-size: 11px;
@@ -2670,50 +2764,122 @@ color-scheme: light;
        下面的「当前视频」卡少让一点空隙，避免两块之间的空档过大。 */
     #nb-video-search { margin: 12px 16px 0; }
     #nb-video-search:not([hidden]) + #nb-video-card { margin-top: 10px; }
-    /* 收藏夹是视频列表的一个来源：收起时只占一行设置，展开后才显示表单。 */
-    #nb-favorite-binding { margin: 4px 16px 12px; max-height: 60%; overflow-y: auto; border: 1px solid var(--co-border); border-radius: 12px; background: var(--co-canvas); color: var(--co-text-1); font-size: 12px; line-height: var(--lh-ui); flex-shrink: 0; }
-    #nb-favorite-binding [hidden], #nb-favorite-binding[hidden] { display: none; }
-    .nb-favorite-summary { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 12px; list-style: none; cursor: pointer; transition: background-color 120ms ease-out; }
-    .nb-favorite-summary::-webkit-details-marker { display: none; }
+    #nb-favorite-binding { color: var(--co-text-1); font-size: 12px; line-height: var(--lh-ui); }
+    #nb-favorite-binding [hidden], #nb-favorite-shortcut[hidden] { display: none; }
+    .nb-favorite-summary { display: flex; align-items: center; gap: 8px; flex-shrink: 0; margin: 4px 16px 12px; padding: 10px 12px; border: 1px solid var(--co-border); border-radius: 12px; background: var(--co-canvas); color: var(--co-text-1); font: inherit; cursor: pointer; transition: background-color 120ms ease-out; }
     .nb-favorite-icon { width: 16px; height: 16px; flex-shrink: 0; color: var(--co-text-3); }
-    .nb-favorite-heading { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
-    .nb-favorite-title { display: block; flex-shrink: 0; font-size: 12px; font-weight: 600; line-height: var(--lh-ui); }
-    #nb-favorite-preview { display: block; min-width: 0; font-weight: 400; line-height: 20px; color: var(--co-text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #nb-favorite-binding[open] .nb-favorite-heading { display: block; }
-    #nb-favorite-binding[open] #nb-favorite-preview { margin-top: 4px; }
+    .nb-favorite-title { flex: 1; text-align: start; font-size: 12px; font-weight: 600; line-height: var(--lh-ui); }
+    .nb-favorite-section-title { margin: 0; font-size: 13px; font-weight: 600; line-height: var(--lh-ui); }
+    .nb-favorite-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .nb-favorite-help-btn { border: 0; background: transparent; padding: 0; color: var(--co-text-3); font: inherit; line-height: 24px; cursor: pointer; }
+    .nb-favorite-help-btn:hover { color: var(--co-text-1); }
+    #nb-favorite-preview { color: var(--co-text-2); line-height: 24px; }
+    #nb-favorite-preview:empty { display: none; }
     #nb-favorite-preview[data-error="true"] { color: var(--co-danger-text); }
-    .nb-favorite-chevron { width: 16px; height: 16px; flex-shrink: 0; color: var(--co-text-3); transition: transform 180ms ease-out; }
-    #nb-favorite-binding[open] > summary .nb-favorite-chevron { transform: rotate(90deg); }
-    .nb-favorite-body { border-top: 1px solid var(--co-sep); padding: 16px 12px 12px; }
+    .nb-favorite-chevron { width: 16px; height: 16px; flex-shrink: 0; color: var(--co-text-3); }
+    /* 分段控件：收藏夹平台、语音识别 / 合成共用这一套（等宽、白底滑块、选中字重 600）。 */
+    .nb-favorite-segments, .segmented { display: flex; gap: 2px; margin: 8px 0 12px; padding: 2px; border: 0; border-radius: 8px; background: var(--co-surface); min-inline-size: 0; }
+    .nb-favorite-segment, .segmented-option { position: relative; flex: 1; min-width: 0; }
+    .nb-favorite-segment input, .segmented-option input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+    .nb-favorite-segment span, .segmented-option span { display: grid; place-items: center; min-height: 32px; padding: 0 8px; border-radius: 8px; color: var(--co-text-2); transition: background-color 120ms ease-out; }
+    .nb-favorite-segment:hover span, .segmented-option:hover span { background: var(--co-surface-2); }
+    .nb-favorite-segment input:checked + span, .segmented-option input:checked + span { background: var(--co-canvas); box-shadow: 0 1px 4px rgba(0, 0, 0, .06); color: var(--co-text-1); font-weight: 600; }
+    .nb-favorite-segment input:active:not(:disabled) + span, .segmented-option input:active:not(:disabled) + span { background: var(--co-border); }
+    .nb-favorite-segment input:focus-visible + span, .segmented-option input:focus-visible + span { outline: 2px solid var(--co-focus); outline-offset: -2px; }
+    .nb-favorite-segment input:disabled, .segmented-option input:disabled { cursor: default; }
+    .nb-favorite-segment input:disabled + span, .segmented-option input:disabled + span { opacity: .6; }
+    .nb-platform-accounts { margin: 0 0 16px; padding: 0 0 12px; border-bottom: 1px solid var(--co-sep); }
+    .nb-platform-heading, .nb-platform-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .nb-platform-row { min-height: 36px; }
+    .nb-platform-account { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+    .nb-platform-account > :first-child { flex-shrink: 0; }
+    .nb-platform-state { min-width: 0; color: var(--co-text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .nb-platform-accounts .nb-favorite-actions { flex-shrink: 0; margin: 0; }
     #nb-favorite-binding p { margin: 0; overflow-wrap: anywhere; }
-    .nb-favorite-description { color: var(--co-text-3); line-height: 24px; margin-bottom: 16px !important; }
+    /* 平台说明叠在同一格里、只显示当前平台那条：切换平台时占位高度不变（2026-12 用户报
+       「点到抖音整块界面会变长」——原先直接改 textContent，一行/两行/三行的说明会让工具箱跟着伸缩）。 */
+    .nb-favorite-description { display: grid; color: var(--co-text-3); line-height: 20px; margin-bottom: 12px !important; }
+    .nb-favorite-description > p { grid-area: 1 / 1; visibility: hidden; }
+    .nb-favorite-description > p[data-active="true"] { visibility: visible; }
     .nb-favorite-label { display: block; font-weight: 600; line-height: var(--lh-ui); }
     #nb-favorite-input { display: block; box-sizing: border-box; width: 100%; min-height: 36px; margin: 8px 0; padding: 8px 10px; border: 1px solid var(--co-border-strong); border-radius: 8px; background: var(--co-canvas); color: var(--co-text-1); font: inherit; line-height: var(--lh-ui); transition: border-color 120ms ease-out; }
     #nb-favorite-input::placeholder { color: var(--co-text-3); }
-    .nb-favorite-option { display: flex; align-items: center; gap: 8px; min-height: 32px; color: var(--co-text-2); cursor: pointer; line-height: 20px; }
-    #nb-favorite-existing { margin: 0; width: 16px; height: 16px; flex-shrink: 0; accent-color: var(--co-accent-text); }
+    .nb-toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; color: var(--co-text-1); font-size: 13px; cursor: pointer; line-height: 20px; }
+    .nb-switch { appearance: none; -webkit-appearance: none; position: relative; flex-shrink: 0; width: 44px; height: 26px; margin: 0; border: 0; border-radius: 999px; background: var(--co-border-strong); cursor: pointer; transition: background-color 120ms ease-out; }
+    .nb-switch::after { content: ''; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: var(--co-canvas); box-shadow: 0 1px 4px rgba(0, 0, 0, .06); transition: transform 180ms cubic-bezier(.4, 0, .2, 1); }
+    .nb-switch:checked { background: var(--co-accent); }
+    .nb-switch:checked::after { transform: translateX(18px); }
+    .nb-switch:disabled { opacity: .5; cursor: default; }
+    .nb-switch:active::after { transform: scale(.96); }
+    .nb-switch:checked:active::after { transform: translateX(18px) scale(.96); }
     .nb-favorite-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-    .nb-favorite-actions button { min-height: 32px; padding: 8px 12px; border: 0; border-radius: 8px; background: var(--co-surface); color: var(--co-text-2); font: inherit; font-weight: 600; line-height: var(--lh-tight); cursor: pointer; transition: background-color 120ms ease-out, color 120ms ease-out; }
-    .nb-favorite-actions .nb-favorite-primary { background: var(--co-accent-text); color: var(--co-on-accent); }
+    .nb-favorite-actions button { min-height: 36px; padding: 8px 12px; border: 0; border-radius: 8px; background: var(--co-surface); color: var(--co-text-2); font: inherit; font-weight: 600; line-height: var(--lh-tight); cursor: pointer; transition: background-color 120ms ease-out, color 120ms ease-out; }
+    .nb-favorite-actions .nb-favorite-primary { flex: 1; background: var(--co-accent-text); color: var(--co-on-accent); }
     .nb-favorite-actions .nb-favorite-quiet { background: transparent; color: var(--co-text-3); }
     .nb-favorite-summary:hover, .nb-favorite-actions button:hover { background: var(--co-surface); }
     .nb-favorite-actions .nb-favorite-primary:hover { background: var(--co-accent-solid-hover); }
     .nb-favorite-summary:active, .nb-favorite-actions button:active { background: var(--co-border); }
     .nb-favorite-actions .nb-favorite-primary:active { background: var(--co-accent-text); }
-    #nb-favorite-binding :is(summary, button, input):focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    #nb-favorite-binding :is(summary, button, input, select):focus-visible,
+    #nb-favorite-shortcut:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
     .nb-favorite-actions button:disabled { opacity: .5; cursor: default; pointer-events: none; }
-    #nb-favorite-status { color: var(--co-text-3); line-height: 24px; font-variant-numeric: tabular-nums; }
+    /* 自动检查与定时：设置项默认收起，点开一行再看详细控件与说明（Apple 设置页式分组）。 */
+    .nb-auto-read-settings { display: grid; gap: 8px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--co-sep); }
+    .nb-disclosure-group { background: var(--co-surface); border-radius: 12px; overflow: hidden; }
+    .nb-disclosure + .nb-disclosure { border-top: 1px solid var(--co-border); }
+    .nb-disclosure-summary { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 10px 12px; color: var(--co-text-1); cursor: pointer; list-style: none; user-select: none; transition: background-color 120ms ease-out; }
+    .nb-disclosure-summary::-webkit-details-marker { display: none; }
+    .nb-disclosure-summary:hover { background: var(--co-surface-2); }
+    .nb-disclosure-summary:active { background: var(--co-border); }
+    /* 卡片 overflow: hidden 会裁掉外扩焦点环；这行用内缩焦点环保证键盘可达。 */
+    #nb-favorite-binding .nb-disclosure-summary:focus-visible { outline-offset: -2px; border-radius: 8px; }
+    .nb-disclosure-label { font-size: 13px; line-height: 20px; }
+    .nb-disclosure-value { margin-inline-start: auto; color: var(--co-text-3); font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; }
+    .nb-disclosure-chevron { width: 16px; height: 16px; flex-shrink: 0; color: var(--co-text-3); transition: transform 180ms cubic-bezier(.4, 0, .2, 1); }
+    .nb-disclosure[open] .nb-disclosure-chevron { transform: rotate(90deg); }
+    .nb-disclosure-body { display: grid; gap: 8px; padding: 0 12px 12px; }
+    .nb-auto-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .nb-auto-number, .nb-auto-time { box-sizing: border-box; min-height: 36px; padding: 4px 8px; border: 1px solid var(--co-border-strong); border-radius: 8px; background: var(--co-canvas); color: var(--co-text-1); font: inherit; line-height: var(--lh-ui); }
+    .nb-auto-number { width: 72px; }
+    .nb-auto-time { width: 96px; }
+    .nb-auto-unit { color: var(--co-text-2); font-size: 12px; }
+    .nb-favorite-hint { color: var(--co-text-3); font-size: 12px; line-height: 20px; }
+    .nb-favorite-hint[data-warn="true"] { color: var(--co-danger-text); }
+    .nb-setting-footnote { padding: 0 2px; font-size: 11px; line-height: 18px; }
+    #nb-favorite-auto-error { padding: 8px 10px; border-radius: 8px; background: var(--co-danger-soft); color: var(--co-danger-text); font-size: 12px; line-height: 20px; }
+    #nb-favorite-preview { color: var(--co-text-1); font-size: 13px; font-weight: 600; line-height: 20px; }
+    #nb-favorite-status { color: var(--co-text-3); font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; }
     #nb-favorite-status:empty { display: none; }
-    #nb-favorite-error { margin-top: 12px !important; padding: 8px 12px; border-radius: 8px; background: var(--co-danger-soft); color: var(--co-danger-text); line-height: 24px; }
-    .nb-favorite-help { margin-top: 16px; color: var(--co-text-3); }
-    .nb-favorite-help summary { width: fit-content; cursor: pointer; line-height: 24px; border-radius: 4px; }
-    .nb-favorite-help p { padding-top: 8px; line-height: 24px; }
+    #nb-favorite-error { margin-top: 12px !important; padding: 8px 10px; border-radius: 8px; background: var(--co-danger-soft); color: var(--co-danger-text); font-size: 12px; line-height: 20px; }
+    /* 运行说明浮层：按钮在「代读平台」标题右侧；浮层由 favorite-settings.js 放在平台切换条
+       下方（与面板正文同宽），平台条一直看得见、点得着。用 popover（顶层浮层）而不是展开
+       详情：打开不占版面，也不把绑定表单往下挤。 */
+    #nb-favorite-help-panel {
+      position: fixed;
+      inset: 60px 20px auto auto;
+      width: min(300px, calc(100vw - 32px));
+      max-height: calc(100dvh - 96px);
+      overflow: auto;
+      margin: 0;
+      padding: 12px 14px;
+      border: 1px solid var(--co-border);
+      border-radius: 12px;
+      background: var(--co-canvas);
+      color: var(--co-text-2);
+      box-shadow: 0 6px 24px rgba(0, 0, 0, .16);
+      font-size: 12px;
+      line-height: 24px;
+    }
+    #nb-favorite-help-panel p { margin: 0; overflow-wrap: anywhere; }
+    .nb-favorite-help-copy { display: grid; }
+    .nb-favorite-help-copy > p { grid-area: 1 / 1; visibility: hidden; }
+    .nb-favorite-help-copy > p[data-active="true"] { visibility: visible; }
     @media (pointer: coarse) {
-      .nb-favorite-actions button, .nb-favorite-option, .nb-favorite-help summary, #nb-favorite-input { min-height: 44px; }
+      .nb-favorite-actions button, .nb-favorite-help-btn, #nb-favorite-input, #voice-quote-trigger, .nb-favorite-segment span, .segmented-option span, .voice-button, .voice-link, .voice-details summary, .nb-auto-number, .nb-auto-time, .nb-disclosure-summary, .nb-toggle-row { min-height: 44px; }
       .nb-favorite-summary { min-height: 44px; box-sizing: border-box; }
     }
     @media (prefers-reduced-motion: reduce) {
-      #nb-favorite-binding * { transition: none; }
+      #nb-favorite-binding *, #nb-favorite-shortcut { transition: none; }
     }
     #nb-video-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 16px 12px; }
     #nb-video-list[hidden] { display: none; }
@@ -3171,8 +3337,9 @@ color-scheme: light;
 
     /* ── 模型 API 配置弹窗（2026-10）──────────────────────────────
        入口在头部「⋯」菜单（#mm-api-config）；首次使用 / 当前未配置时打开插件自动弹出
-       （sidebar.js checkApiConfigOnOpen）。三个输入框都是普通 edit，直接改；
-       保存走后端 POST /api-config → agent/api-config.json，保存即生效、无需重启。
+       （sidebar.js checkApiConfigOnOpen）。五个页签：对话模型 / 翻译与识图 / 向量模型 / 语音识别 / 语音合成。
+       对话模型保存走后端 POST /api-config → agent/api-config.json，保存即生效、无需重启；
+       语音识别方式先暂存选择，点「保存」后才写入（/speech/provider）。
        z-index 1300：盖住书籍选择弹窗(1100) 与删除确认(1200)，但低于会意图拓扑图(1500)。 */
     #api-config {
       display: none;
@@ -3180,43 +3347,57 @@ color-scheme: light;
       inset: 0;
       background: rgba(0, 0, 0, 0.35);
       z-index: 1300;
-      align-items: center;
+      align-items: flex-start;
       justify-content: center;
+      padding: 32px 0 16px;
+      box-sizing: border-box;
     }
     #api-config.on { display: flex; }
     .api-panel {
       width: min(360px, 88%);
-      max-height: 88%;
+      max-height: calc(100vh - 48px);
       overflow-y: auto;
       background: var(--co-canvas);
       border-radius: 12px;
-      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.16);
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.28);
     }
     .api-head {
       display: flex;
       align-items: center;
       gap: 8px;
-      padding: 10px 14px;
+      padding: 12px 16px;
       border-bottom: 1px solid var(--co-sep);
     }
-    .api-title { flex: 1; font-size: 15px; font-weight: 600; color: #333; }
-    .api-close { border: none; background: none; font-size: 15px; cursor: pointer; color: var(--co-text-3); padding: 0 4px; }
-    .api-close:hover { color: #333; }
-    .api-tabs { display: flex; gap: 18px; padding: 0 14px; border-bottom: 1px solid var(--co-sep); }
+    .api-title { flex: 1; font-size: 17px; font-weight: 600; color: var(--co-text-1); }
+    .api-close { border: none; background: none; font-size: 15px; cursor: pointer; color: var(--co-text-3); padding: 0 4px; border-radius: 4px; }
+    .api-close:hover { color: var(--co-text-1); }
+    .api-close:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    /* 5 个页签在窄侧栏里放不下：缩小间距，并保留一条看得见的横向滚动条。
+       鼠标滚轮在 sidebar.js 里转成横向滚动（见 API 配置弹窗那段）。 */
+    .api-tabs { display: flex; gap: 4px; padding: 0 12px; border-bottom: 1px solid var(--co-sep); overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; scrollbar-color: var(--co-border) transparent; }
+    .api-tabs::-webkit-scrollbar { height: 6px; }
+    .api-tabs::-webkit-scrollbar-thumb { background: var(--co-border); border-radius: 999px; }
+    .api-tabs::-webkit-scrollbar-track { background: transparent; }
     .api-tab {
+      flex: 1 0 auto;
       border: 0;
       border-bottom: 2px solid transparent;
       background: transparent;
       color: var(--co-text-2);
-      padding: 9px 2px 7px;
+      padding: 8px 3px 6px;
       font: inherit;
       font-size: 12px;
       cursor: pointer;
+      white-space: nowrap;
+      transition: color 120ms ease-out;
     }
+    .api-tab:hover { color: var(--co-text-1); }
+    @media (prefers-reduced-motion: reduce) { .api-tab { transition: none; } }
+    @media (pointer: coarse) { .api-tab { min-height: 44px; } .api-close { min-width: 44px; min-height: 44px; } }
     .api-tab[aria-selected="true"] { color: var(--co-accent-text); border-bottom-color: var(--co-accent-text); font-weight: 600; }
     .api-tab:focus-visible, .api-embedding-refresh:focus-visible { outline: 2px solid var(--co-accent-text); outline-offset: 2px; }
-    .api-body { padding: 12px 14px 0; }
-    .api-embedding { padding: 12px 14px 14px; color: var(--co-text-2); font-size: 12px; line-height: var(--lh-read); }
+    .api-body { padding: 12px 16px 0; }
+    .api-embedding { padding: 12px 16px 16px; color: var(--co-text-2); font-size: 12px; line-height: var(--lh-read); }
     .api-embedding-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .api-embedding-status { font-weight: 600; color: var(--co-text-2); }
     .api-embedding-status[data-state="installed"] { color: var(--co-accent-text); }
@@ -3228,7 +3409,7 @@ color-scheme: light;
     .api-embedding-details { margin: 0; border-block: 1px solid var(--co-sep); }
     .api-embedding-details > div { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 8px; padding: 4px 0; }
     .api-embedding-details dt { color: var(--co-text-3); }
-    .api-embedding-details dd { margin: 0; color: #333; overflow-wrap: anywhere; }
+    .api-embedding-details dd { margin: 0; color: var(--co-text-1); overflow-wrap: anywhere; }
     .api-embedding-description { margin: 9px 0 0; }
     .api-embedding-description p { margin: 0; }
     .api-embedding-description p + p { margin-top: 6px; }
@@ -3367,8 +3548,9 @@ color-scheme: light;
       color: #333;
     }
     .api-input:focus { border-color: var(--co-accent-text); background: var(--co-canvas); }
+    .api-input:focus-visible { box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
     .api-err { font-size: 11px; color: var(--co-danger); line-height: 20px; min-height: 15px; margin-bottom: 6px; }
-    .api-actions { display: flex; gap: 8px; padding: 0 14px 14px; }
+    .api-actions { display: flex; gap: 8px; padding: 0 16px 16px; }
     .api-actions button {
       flex: 1;
       border: none;
@@ -3380,9 +3562,11 @@ color-scheme: light;
     }
     .api-cancel { background: var(--co-sep); color: var(--co-text-2); }
     .api-cancel:hover { background: var(--co-border); }
-    .api-save { background: var(--co-accent); color: var(--co-canvas); }
-    .api-save:hover { background: var(--co-accent-hover); }
+    .api-save { background: var(--co-accent-text); color: var(--co-canvas); }
+    .api-save:hover { background: var(--co-accent-solid-hover); }
     .api-save:disabled { background: #9fd9bb; cursor: default; }
+    @media (max-height: 520px) { #api-config { padding-top: 12px; } .api-panel { max-height: calc(100vh - 24px); } }
+    @media (pointer: coarse) { #api-speech-page .speech-choice { min-height: 44px; } }
 
     /* 工具箱（入口：头部「⋯」菜单）：外壳复用 .api-* 的样式，里面按 tab 分页 */
     #toolbox {
@@ -3395,7 +3579,56 @@ color-scheme: light;
       justify-content: center;
     }
     #toolbox.on { display: flex; }
-    .tb-panel { width: min(380px, 92%); }
+    .tb-panel { display: flex; flex-direction: column; width: min(380px, 92%); overflow: hidden; }
+    .tb-panel .api-head { flex-shrink: 0; }
+
+    /* 相处规则弹窗（2026-12）：入口 = 头部「⋯」菜单的「相处规则」。
+       全局生效，不需要先打开一本书或进入对话；列表可删，底部输入走 AI 整理或直接添加。 */
+    #agreement-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.35);
+      z-index: 1300;
+      align-items: center;
+      justify-content: center;
+    }
+    #agreement-overlay.on { display: flex; }
+    .ag-panel { width: min(380px, 92%); max-height: min(calc(100vh - 32px), 640px); display: flex; flex-direction: column; overflow: hidden; }
+    .ag-body { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 16px 4px; }
+    .ag-hint { margin: 0 0 10px; font-size: 11px; line-height: 18px; color: var(--co-text-3); }
+    .ag-receipt { margin: 0 0 10px; padding: 7px 9px; border-radius: 8px; background: var(--co-surface); color: var(--co-text-2); font-size: 11px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .ag-receipt[hidden] { display: none; }
+    .ag-list { display: flex; flex-direction: column; gap: 6px; }
+    .ag-item { display: flex; align-items: flex-start; gap: 8px; padding: 7px 8px 7px 10px; border: 1px solid var(--co-sep); border-radius: 8px; background: var(--co-canvas); }
+    .ag-num { flex: none; width: 16px; font-size: 11px; line-height: 20px; color: var(--co-text-4); font-variant-numeric: tabular-nums; }
+    .ag-text { flex: 1; font-size: 12px; line-height: 20px; color: var(--co-text-1); overflow-wrap: anywhere; }
+    .ag-del { flex: none; border: none; background: none; color: var(--co-text-4); font: inherit; font-size: 11px; line-height: 20px; padding: 0 2px; cursor: pointer; border-radius: 4px; }
+    .ag-del:hover { color: var(--co-danger); }
+    .ag-del:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    .ag-edit { flex: none; border: none; background: none; color: var(--co-text-4); font: inherit; font-size: 11px; line-height: 20px; padding: 0 2px; cursor: pointer; border-radius: 4px; }
+    .ag-edit:hover { color: var(--co-text-1); }
+    .ag-edit:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    .ag-edit-area { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+    .ag-edit-input { width: 100%; box-sizing: border-box; resize: vertical; min-height: 44px; max-height: 140px; border: 1px solid var(--co-border); border-radius: 6px; padding: 5px 6px; font: inherit; font-size: 12px; line-height: 18px; color: var(--co-text-1); background: var(--co-canvas); outline: none; }
+    .ag-edit-input:focus { border-color: var(--co-accent-text); }
+    .ag-edit-input:focus-visible { box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .ag-edit-actions { display: flex; justify-content: flex-end; gap: 6px; }
+    .ag-edit-save { border: none; border-radius: 6px; padding: 4px 9px; font: inherit; font-size: 11px; cursor: pointer; background: var(--co-accent-text); color: var(--co-canvas); }
+    .ag-edit-save:hover { background: var(--co-accent-solid-hover); }
+    .ag-edit-cancel { border: none; border-radius: 6px; padding: 4px 9px; font: inherit; font-size: 11px; cursor: pointer; background: var(--co-sep); color: var(--co-text-2); }
+    .ag-empty { margin: 18px 0; text-align: center; font-size: 12px; color: var(--co-text-4); }
+    .ag-empty[hidden] { display: none; }
+    .ag-compose { flex: none; padding: 10px 16px 14px; border-top: 1px solid var(--co-sep); }
+    .ag-compose textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 52px; max-height: 140px; border: 1px solid var(--co-border); border-radius: 8px; padding: 7px 8px; font: inherit; font-size: 12px; line-height: 18px; color: var(--co-text-1); background: var(--co-surface); outline: none; }
+    .ag-compose textarea:focus { border-color: var(--co-accent-text); background: var(--co-canvas); }
+    .ag-compose textarea:focus-visible { box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .ag-compose-row { display: flex; align-items: center; gap: 8px; margin-top: 7px; }
+    .ag-count { flex: 1; font-size: 11px; color: var(--co-text-4); font-variant-numeric: tabular-nums; }
+    .ag-submit { border: none; border-radius: 8px; padding: 7px 10px; font: inherit; font-size: 12px; cursor: pointer; background: var(--co-accent-text); color: var(--co-canvas); white-space: nowrap; }
+    .ag-submit:hover { background: var(--co-accent-solid-hover); }
+    .ag-submit:disabled { opacity: 0.6; cursor: default; }
+    .ag-err { min-height: 15px; margin-top: 4px; font-size: 11px; line-height: 16px; color: var(--co-danger); }
 
     /* 译文对照（入口：**只有阅读器顶栏的「译文」**，外加阅读器里翻译完成时自动弹出。
        2026-11 用户定调删掉了「⋯」菜单里那一项：译文对照是"阅读器里那本书"的东西，
@@ -3432,7 +3665,7 @@ color-scheme: light;
     }
     .tb-tab:hover { color: #333; }
     .tb-tab.on { color: var(--co-accent-text); border-bottom-color: var(--co-accent-text); font-weight: 600; }
-    .tb-body { padding: 12px 14px 14px; }
+    .tb-body { min-height: 0; overflow-y: auto; padding: 12px 16px 16px; }
     .tb-page[hidden] { display: none; }
     .tr-act {
       display: flex;
@@ -3550,12 +3783,6 @@ color-scheme: light;
       cursor: default;
     }
     .tr-act:disabled .tr-key { color: var(--co-text-5); }
-    /* 自定义模型配置（可选覆盖） */
-    .tr-adv { margin: 2px 0 10px; padding-top: 8px; border-top: 1px dashed var(--co-sep); }
-    .tr-adv > summary { font-size: 12px; color: #6b7075; cursor: pointer; outline: none; }
-    .tr-adv[open] > summary { margin-bottom: 8px; }
-    .tr-adv-hint { font-size: 11px; color: var(--co-text-3); line-height: 20px; }
-    .tr-adv .api-field:last-of-type { margin-bottom: 6px; }
 
     /* 无书状态下禁用聊天输入（renderNoBookView） */
     #input:disabled { background: var(--co-sep-2); color: var(--co-text-4); }
@@ -3616,6 +3843,7 @@ color-scheme: light;
     #reading-start { background: var(--co-accent); border-color: var(--co-accent-text); color: var(--co-canvas); }
     .reading-actions button:disabled { opacity: .5; cursor: wait; }
   </style>
+  <link rel="stylesheet" href="speech-ui.css">
 </head>
 <body>
   <svg class="icon-sprite" aria-hidden="true" width="0" height="0" style="position:absolute">
@@ -3627,11 +3855,16 @@ color-scheme: light;
     <symbol id="ico-back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M18.5 12H5.5M11 6.5 5.5 12l5.5 5.5"/></symbol>
     <symbol id="ico-target" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/></symbol>
     <symbol id="ico-pulse" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12h4l2.5-5 4 10 2.5-5h4"/></symbol>
+    <symbol id="ico-rules" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 4.5h8l3 3v12h-11z"/><path d="M9 8.5h3M9 11.5h6M9 14.5h6"/></symbol>
   </defs>
 </svg>
 <div id="header">
+    <button class="hdr-icon" id="exit-conversation" title="返回内容列表" aria-label="返回内容列表" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>
+    </button>
     <span class="title" id="current-book"><em>We read to know we are not alone.</em></span>
     <span id="dot" title="CoRead 本机服务连接状态"></span>
+    <a id="desktop-setup" href="setup.html" target="_blank" hidden>连接 CoRead</a>
     <button class="mode-switch" id="free-switch" role="switch" aria-checked="false"
             title="阅读模式 / 自由模式：阅读模式跟着当前打开的书或视频，自由模式为临时讨论，不写入会意图">
       <span class="ms-state">阅读</span>
@@ -3651,33 +3884,22 @@ color-scheme: light;
         <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-key"></use></svg></span><span class="mm-name">模型 API 配置</span>
         <span class="mm-desc" id="mm-api-desc">读取中…</span>
       </div>
-      <!-- PDF 阅读器（2026-11 从工具箱提到这里）────────────────────────────────
-           它原先在「⋯ → 🧰 工具箱 → 阅读器页 → 打开阅读器」里，路上四个步骤、
-           而且整条路上没有一个字写着"读"。但阅读器不是配置项，是 CoRead 三条阅读
-           通道之一（微信读书 / 网页阅读源 / 自己读 PDF），与「工具箱」（配置类东西
-           的收纳盒）不是一类。
-           为什么排在这里、而不是排在「工具箱」下面：它是**打开一个页面**，
-           这一格其余几项里只有「📚 从已读书籍中选择」与它同族（都是开一个列表/面板），
-           配置项排在一起、入口排在一起。
-           （「📖 译文对照」原先是它的邻居，2026-11 已从菜单移除，入口只在阅读器顶栏。）
-           托盘图标双击也能开它（installer\launcher\tray.ps1 的 add_DoubleClick），
-           那条路是给"已经知道有它"的用户走的近路，不能拿来当唯一的门。 -->
-      <div class="mm-item" role="menuitem" tabindex="0" id="mm-reader" title="打开 CoRead 自己的 PDF 阅读器：划词翻译、扫描件框选翻译">
-        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-book"></use></svg></span><span class="mm-name">PDF 阅读器</span>
+      <!-- PDF 阅读器入口 2026-12 从「⋯」菜单移除（用户要求）：菜单只留设置/工具类入口。
+           阅读器仍可从托盘双击、无书界面底部的「打开 PDF →」打开。 -->
+      <div class="mm-item" role="menuitem" tabindex="0" id="mm-toolbox">
+        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-tool"></use></svg></span><span class="mm-name">工具箱</span>
 
       </div>
-      <div class="mm-item" role="menuitem" tabindex="0" id="mm-toolbox" title="工具箱：翻译的设置与手动触发">
-        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-tool"></use></svg></span><span class="mm-name">工具箱</span>
+      <!-- 相处规则（2026-12）：把原先藏在斜杠菜单里的 /相处 提到「⋯」菜单，行为一致——
+           落成输入框里的命令块，接着打要求；单独回车 = 列出全部规则。 -->
+      <div class="mm-item" role="menuitem" tabindex="0" id="mm-agreement" title="相处规则：点开后直接说你的要求（AI 会整理成条目、合并重复、报告冲突）；只想看清单就直接回车">
+        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-rules"></use></svg></span><span class="mm-name">相处规则</span>
 
       </div>
       <!-- 「📖 译文对照」入口已删（2026-11 用户定调）：译文对照是**阅读器里那本书**的东西，
            入口只留阅读器顶栏的「译文」一处——两个入口两套说法，用户还得猜哪个是新的。
            注意：删的只是**菜单那一项**，译文对照面板本身照旧（侧栏里的 #reader-notes），
            阅读器点「译文」仍然通过后台把它打开（见 sidebar.js 的 openNotes 与 notesOpen 广播）。 -->
-      <div class="mm-item" role="menuitem" tabindex="0" id="mm-pick-book" title="查看已读书籍的讨论记录（无需在微信读书中打开）">
-        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-library"></use></svg></span><span class="mm-name">从已读书籍中选择</span>
-
-      </div>
       <div class="mm-item" role="menuitem" tabindex="0" id="mm-exit-manual" title="退出手动选书，恢复跟随微信读书当前阅读" hidden>
         <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-back"></use></svg></span><span class="mm-name">停止手动选书</span>
 
@@ -3689,14 +3911,7 @@ color-scheme: light;
         <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-target"></use></svg></span><span class="mm-name">会意图引导</span>
 
       </div>
-      <!-- 自检（2026-11）：在**真实环境**里跑一遍关键流程并把结果写成报告。
-           为什么要有它：Chrome 137 起自动化浏览器装不进未打包扩展，AI 助手没法自己验，
-           只能靠人肉点 + 口述现象，来回猜。有了它，用户点一下、助手读文件。
-           它不修任何东西、不写用户数据，只读一遍再上报，所以放在菜单末尾不打扰日常使用。 -->
-      <div class="mm-item" role="menuitem" tabindex="0" id="mm-selfcheck" title="跑一遍自检并把结果写成报告（排查问题用）">
-        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-pulse"></use></svg></span><span class="mm-name">自检</span>
-
-      </div>
+      <!-- 自检入口 2026-12 从「⋯」菜单移除（用户要求）；selfcheck.html 本身仍在。 -->
     </div>
   </div>
 
@@ -3757,7 +3972,7 @@ color-scheme: light;
            不是同一种东西，混在一个列表里会被冲垮。视频页签先给空态，代读接入后再填。 -->
       <div class="nb-tabs" id="nb-tabs" role="tablist">
         <button type="button" class="nb-tab on" data-tab="books" role="tab" aria-selected="true">书籍</button>
-        <button type="button" class="nb-tab" data-tab="video" role="tab" aria-selected="false">视频</button>
+        <button type="button" class="nb-tab" data-tab="video" role="tab" aria-selected="false">代读</button>
       </div>
       <span class="nb-count" id="nb-books-count" hidden></span>
     </div>
@@ -3773,7 +3988,7 @@ color-scheme: light;
     <div class="nb-books">
       <!-- 视频搜索框放**最上面**（2026-12 用户要求）：这一格是"我读过的视频"的检索，
            属于列表本身，不该压在「当前视频」卡下面。 -->
-      <input type="text" id="nb-video-search" class="nb-search" dir="ltr" placeholder="搜索视频…" hidden>
+      <input type="text" id="nb-video-search" class="nb-search" dir="ltr" placeholder="搜索代读记录…" hidden>
       <!-- 视频源入口卡（2026-12）：活动标签页是支持的视频站时出现，见 sidebar.js
            refreshVideoEntry。 -->
       <div id="nb-video-card" hidden>
@@ -3793,37 +4008,12 @@ color-scheme: light;
       <div class="nb-list" id="nb-list"></div>
       <div class="nb-msg" id="nb-empty" hidden></div>
     </div>
-    <!-- 收藏夹设置固定在列表外侧底部，不随视频列表滚动。 -->
-    <details id="nb-favorite-binding" hidden>
-      <summary class="nb-favorite-summary">
+    <!-- 设置入口固定在代读列表底部。 -->
+    <button type="button" id="nb-favorite-shortcut" class="nb-favorite-summary" aria-haspopup="dialog" hidden>
         <svg class="nb-favorite-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="m10 11 5 3-5 3Z"/></svg>
-        <span class="nb-favorite-heading"><span class="nb-favorite-title">收藏夹自动代读</span><span id="nb-favorite-preview">手机收藏，电脑自动读</span></span>
+      <span class="nb-favorite-title">自动代读设置</span>
         <svg class="nb-favorite-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>
-      </summary>
-      <div class="nb-favorite-body">
-        <form id="nb-favorite-form">
-          <p class="nb-favorite-description">把想读的视频收藏到指定的 B 站收藏夹，<br>CoRead 会自动代读，结果留在视频列表。</p>
-          <label class="nb-favorite-label" for="nb-favorite-input">B 站收藏夹</label>
-          <input id="nb-favorite-input" type="text" placeholder="收藏夹链接或数字编号" autocomplete="off" required>
-          <label class="nb-favorite-option"><input id="nb-favorite-existing" type="checkbox">也代读收藏夹里已有的视频</label>
-          <div class="nb-favorite-actions">
-            <button id="nb-favorite-save" class="nb-favorite-primary" type="submit">绑定收藏夹</button>
-            <button id="nb-favorite-cancel" class="nb-favorite-quiet" type="button" hidden>取消</button>
-            <button id="nb-favorite-remove" class="nb-favorite-quiet" type="button" hidden>解除绑定</button>
-          </div>
-        </form>
-        <p id="nb-favorite-status" role="status" aria-live="polite"></p>
-        <p id="nb-favorite-error" role="alert" hidden></p>
-        <div id="nb-favorite-bound-actions" class="nb-favorite-actions" hidden>
-          <button id="nb-favorite-check" type="button">立即检查</button>
-          <button id="nb-favorite-edit" class="nb-favorite-quiet" type="button">更换收藏夹</button>
-        </div>
-        <details class="nb-favorite-help">
-          <summary>运行说明</summary>
-          <p>每两分钟检查一次。请保持浏览器和 CoRead 运行，并在浏览器登录 B 站；必要时会打开后台 B 站标签页。默认只读新增收藏，多分 P 视频先读第 1 P；未读到字幕时，每 30 分钟重试。</p>
-        </details>
-      </div>
-    </details>
+    </button>
     <div class="nb-web-card" id="nb-web-card" hidden>
       <div class="nb-web-eyebrow">网页阅读源</div>
       <div class="nb-web-url" id="nb-web-url"></div>
@@ -3969,11 +4159,6 @@ color-scheme: light;
         <span class="cmd-name">/归档</span>
         <span class="cmd-desc">归档当前自由对话（保存记忆 / 收口进会意图）</span>
       </div>
-      <!-- 相处规则（2026-10）：与读书/自由模式无关，两种模式都显示 -->
-      <div class="cmd-item" data-cmd="/相处" data-when="both" data-prefill="1" title="相处规则：点开后直接说你的要求（AI 会整理成条目、合并重复、报告冲突）；只想看清单就直接回车">
-        <span class="cmd-name">/相处</span>
-        <span class="cmd-desc">相处规则（点它后直接说要求，例：以后别老用比喻）</span>
-      </div>
     </div>
     <button id="attach-btn" title="上传文本附件（.md / .txt）：内容读入本次讨论，不留存原文件">📎</button>
     <input type="file" id="file-input" accept=".md,.markdown,.txt,.text" hidden>
@@ -3985,6 +4170,16 @@ color-scheme: light;
         <button id="cmd-chip-remove" type="button" title="移除命令（输入框为空时按退格也可）">✕</button>
       </span>
       <textarea id="input" dir="ltr" placeholder="输入你的问题…" rows="1"></textarea>
+      <span id="speech-mic-status" class="speech-composer-status" hidden><span role="status"></span><span aria-hidden="true"></span></span>
+      <button type="button" id="speech-mic" aria-label="语音输入" title="语音输入">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <rect x="9" y="3" width="6" height="12" rx="3"/>
+          <path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/>
+        </svg>
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden>
+          <rect x="6" y="6" width="12" height="12" rx="2"/>
+        </svg>
+      </button>
     </div>
     <button id="send-btn">发送</button>
   </div>
@@ -4108,14 +4303,17 @@ color-scheme: light;
         <span class="api-title">模型 API 配置</span>
         <button class="api-close" id="api-close-btn" title="关闭">✕</button>
       </div>
-      <div class="api-tabs" id="api-tabs" role="tablist" aria-label="模型类型">
-        <button type="button" class="api-tab" id="api-chat-tab" role="tab" aria-selected="true" aria-controls="api-chat-page">对话模型</button>
-        <button type="button" class="api-tab" id="api-embedding-tab" role="tab" aria-selected="false" aria-controls="api-embedding-page" tabindex="-1">向量模型</button>
+      <div class="api-tabs" id="api-tabs" role="tablist" aria-label="配置类别">
+        <button type="button" class="api-tab" id="api-chat-tab" role="tab" aria-label="对话模型" title="对话模型" aria-selected="true" aria-controls="api-chat-page">对话</button>
+        <button type="button" class="api-tab" id="api-vision-tab" role="tab" aria-label="翻译与识图" title="翻译与识图" aria-selected="false" aria-controls="api-vision-page" tabindex="-1">翻译</button>
+        <button type="button" class="api-tab" id="api-embedding-tab" role="tab" aria-label="向量模型" title="向量模型" aria-selected="false" aria-controls="api-embedding-page" tabindex="-1">向量</button>
+        <button type="button" class="api-tab" id="api-speech-tab" role="tab" aria-label="语音识别" title="语音识别" aria-selected="false" aria-controls="api-speech-page" tabindex="-1">识别</button>
+        <button type="button" class="api-tab" id="api-tts-tab" role="tab" aria-label="语音合成" title="语音合成" aria-selected="false" aria-controls="api-tts-page" tabindex="-1">朗读</button>
       </div>
       <section id="api-chat-page" role="tabpanel" aria-labelledby="api-chat-tab">
       <div class="api-body">
-        <div class="api-hint">支持任何兼容 OpenAI 协议的服务商（DeepSeek / OpenAI / Kimi / Ollama…）。<br>地址与模型可选预设，也可直接填；配置只存本机，保存即生效。</div>
-        <div class="api-first" id="api-first" hidden>尚未配置模型 API，填写以下三项后才能开始共读讨论。</div>
+        <div class="api-hint">填写服务地址、Key 和模型名。保存后立即生效。</div>
+        <div class="api-first" id="api-first" hidden>先完成模型配置，才能开始共读。</div>
         <div class="api-src" id="api-src" hidden>当前配置来自 agent/.env，在此保存后以插件配置为准。</div>
         <div class="api-field">
           <label class="api-label" for="api-base">API 地址</label>
@@ -4130,7 +4328,7 @@ color-scheme: light;
             <a class="api-help" id="api-key-help" href="https://platform.deepseek.com/sign_in"
                target="_blank" rel="noopener noreferrer">没有 API Key？去 DeepSeek 申请</a>
           </div>
-          <input type="text" class="api-input" id="api-key" dir="ltr" placeholder="sk-…" autocomplete="off" spellcheck="false">
+          <input type="password" class="api-input" id="api-key" dir="ltr" placeholder="sk-…" autocomplete="off" spellcheck="false">
         </div>
         <div class="api-field">
           <label class="api-label" for="api-model">模型</label>
@@ -4160,6 +4358,55 @@ color-scheme: light;
         <button class="api-save" id="api-save-btn">保存</button>
       </div>
       </section>
+      <section id="api-tts-page" role="tabpanel" aria-labelledby="api-tts-tab" hidden>
+        <div class="api-body">
+          <div class="api-hint">留空就沿用对话模型。</div>
+          <div class="api-field">
+            <label class="api-label" for="tts-base">API 地址</label>
+            <input type="text" class="api-input" id="tts-base" dir="ltr" placeholder="沿用对话模型的地址" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="api-field">
+            <label class="api-label" for="tts-key">API Key</label>
+            <input type="password" class="api-input" id="tts-key" dir="ltr" placeholder="沿用对话模型的 Key" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="api-field">
+            <label class="api-label" for="tts-model">模型</label>
+            <input type="text" class="api-input" id="tts-model" dir="ltr" placeholder="沿用对话模型" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="api-err" id="tts-err"></div>
+        </div>
+        <div class="api-actions">
+          <button class="api-cancel" id="tts-cancel-btn">取消</button>
+          <button class="api-save" id="tts-save-btn">保存</button>
+        </div>
+      </section>
+      <!-- 翻译 / 识图模型（2026-12）：原先藏在工具箱翻译页的「自定义模型配置」里。
+           三项都留空 = 沿用对话模型；填哪项覆盖哪项，语义与旧覆盖项完全一致。 -->
+      <section id="api-vision-page" role="tabpanel" aria-labelledby="api-vision-tab" hidden>
+        <div class="api-body">
+          <div class="api-hint">留空就沿用对话模型。</div>
+          <div class="api-field">
+            <label class="api-label" for="vision-base">API 地址</label>
+            <input type="text" class="api-input" id="vision-base" dir="ltr"
+                   placeholder="沿用对话模型的地址" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="api-field">
+            <label class="api-label" for="vision-key">API Key</label>
+            <input type="password" class="api-input" id="vision-key" dir="ltr"
+                   placeholder="沿用对话模型的 Key" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="api-field">
+            <label class="api-label" for="vision-model">模型</label>
+            <input type="text" class="api-input" id="vision-model" dir="ltr"
+                   placeholder="沿用对话模型" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="api-err" id="vision-err"></div>
+        </div>
+        <div class="api-actions">
+          <button class="api-cancel" id="vision-cancel-btn">取消</button>
+          <button class="api-save" id="vision-save-btn">保存</button>
+        </div>
+      </section>
       <section class="api-embedding" id="api-embedding-page" role="tabpanel" aria-labelledby="api-embedding-tab" hidden>
         <div class="api-embedding-head">
           <span class="api-embedding-status" id="api-embedding-status" role="status"></span>
@@ -4170,35 +4417,65 @@ color-scheme: light;
           <div><dt>模型</dt><dd id="api-embedding-model" dir="ltr"></dd></div>
           <div><dt>运行位置</dt><dd>本机 · 无需 API Key</dd></div>
           <div id="api-embedding-size-row" hidden><dt>模型文件</dt><dd id="api-embedding-size"></dd></div>
-          <div><dt>检索规则</dt><dd id="api-embedding-rule"></dd></div>
+          <div><dt>匹配方式</dt><dd id="api-embedding-rule"></dd></div>
         </dl>
-        <div class="api-embedding-description">
-          <p><strong>怎么找</strong>　把改写过的问题和会意图的节点总结比一比，找出意思接近的旧讨论。</p>
-          <p><strong>什么时候用</strong>　过线的节点可供对话模型取材。没有节点过线，就不提供旧讨论。</p>
-          <p><strong>在哪处理</strong>　匹配在本机。改写和回答由配置的对话模型处理，它也可能收到选中的旧讨论。</p>
+        <p class="api-embedding-description">用来查找相关的旧讨论，匹配在本机完成。</p>
+      </section>
+      <section id="api-speech-page" role="tabpanel" aria-labelledby="api-speech-tab" hidden>
+        <div class="api-body">
+          <p class="speech-intro">语音输入和视频转写会使用这里选定的方式。</p>
+          <fieldset id="speech-provider-choice" class="speech-choices" aria-label="语音识别方式">
+            <label class="speech-choice">
+              <input type="radio" name="speech-provider" value="deepseek" checked>
+              <span><strong>云端识别</strong><small id="speech-api-summary">使用对话模型的 API。音频会发送到服务商，并按时长计费。</small></span>
+            </label>
+            <label class="speech-choice">
+              <input type="radio" name="speech-provider" value="local">
+              <span><strong>本机识别</strong><small id="speech-local-summary">音频留在本机，不产生 API 费用。</small>
+                <span class="speech-local-status" id="speech-local-status" role="status"></span>
+                <progress id="speech-download-progress" aria-label="模型下载进度" hidden></progress>
+                <span class="speech-actions">
+                  <button type="button" class="voice-button" id="speech-download">下载模型 · 241 MB</button>
+                  <button type="button" class="voice-button" id="speech-remove" hidden>卸载模型</button>
+                  <button type="button" class="voice-button" id="speech-local-recheck">重新检测</button>
+                </span>
+              </span>
+            </label>
+          </fieldset>
+          <p class="voice-status" id="speech-api-status" role="status"></p>
+          <button type="button" class="voice-link" id="speech-open-chat" hidden>去对话模型配置 API</button>
+        </div>
+        <div class="api-actions">
+          <button type="button" class="api-cancel" id="speech-cancel-btn">取消</button>
+          <button type="button" class="api-save" id="speech-save-btn">保存</button>
         </div>
       </section>
     </div>
   </div>
 
-  <!-- 工具箱（入口：头部「⋯」菜单）：按 tab 分页，当前只有「翻译」一页。
+  <!-- 工具箱（入口：头部「⋯」菜单与代读页底部）：按 tab 分页。
        加新工具 = 在 #tb-tabs 里加一个 data-tab 按钮 + 在 .tb-body 里加一个同名的 .tb-page，
        切换逻辑在 sidebar.js 里是通用的，不用改代码。
-       模型配置默认沿用「⋯ → 🔑 模型 API 配置」，翻译页只提供三个可选的按字段覆盖项。
+       2026-12 整理：翻译 / 识图的模型配置已搬进「模型 API 配置 → 翻译与识图」，
+       工具箱里的翻译页只留「要不要用、怎么用」的偏好（开关、动作、快捷键、译文记录）。
 
        ⚠️ 2026-11：**PDF 阅读器从这里移走了**（原本它是第二个 tab）。理由不是"藏得深"
        而是分类错了——工具箱收的是配置类东西，阅读器是一个页面入口；而且那个 tab 里
        其实只有一段说明书加一枚「打开阅读器」按钮，真正的入口不该是二段跳。
-       现在它在「⋯」菜单顶层（`#mm-reader`）。要往里加东西之前先想清楚：
+       2026-12 起「⋯」菜单里的 PDF 阅读器入口也按用户要求移除了（入口在无书界面底部与托盘双击）。
+       要往里加东西之前先想清楚：
        **这玩意是配置，还是入口？** 入口不要放这里。 -->
-  <div id="toolbox" data-guide-pin>
+  <div id="toolbox" role="dialog" aria-labelledby="tb-title" data-guide-pin>
     <div class="api-panel tb-panel">
       <div class="api-head">
-        <span class="api-title">工具箱</span>
+        <span class="api-title" id="tb-title">工具箱</span>
         <button class="api-close" id="tb-close-btn" title="关闭">✕</button>
       </div>
       <div class="tb-tabs" id="tb-tabs">
-        <button class="tb-tab on" data-tab="translate">翻译</button>
+        <button class="tb-tab on" data-tab="translate" aria-pressed="true">翻译</button>
+        <button class="tb-tab" data-tab="reading" aria-pressed="false">自动代读</button>
+        <button class="tb-tab" data-tab="voice" aria-pressed="false">语音输入</button>
+        <button class="tb-tab" data-tab="shortcuts" aria-pressed="false">快捷键</button>
       </div>
       <div class="tb-body">
         <div class="tb-page" data-page="translate">
@@ -4211,42 +4488,11 @@ color-scheme: light;
               <span class="ms-state act" id="tr-enable-on">启用</span>
             </button>
           </div>
-          <div class="api-hint">框选屏幕区域，或按快捷键翻译选中的文字。截图内容将发送至模型服务。</div>
+          <div class="api-hint">框选屏幕区域，或按快捷键翻译选中的文字。模型与 Key 在「模型 API 配置 → 翻译与识图」里。</div>
           <button class="tr-act" id="tr-region-btn">框选翻译<span class="tr-key" id="tr-key-region">Alt+S</span></button>
           <button class="tr-act" id="tr-selection-btn">划词翻译<span class="tr-key" id="tr-key-selection">Alt+T</span></button>
-          <div class="tr-links">
-            <button class="tr-link" id="tr-shortcuts-btn">快捷键设置</button>
-          </div>
           <!-- 最近一次翻译的诊断：放在动作按钮正下方，不用滚动就能看到 -->
           <div class="tr-diag" id="tr-diag" hidden></div>
-          <div class="tr-sep"></div>
-          <div class="tr-row">
-            <span class="tr-label">当前模型</span>
-            <span class="tr-val" id="tr-base-model">读取中…</span>
-          </div>
-          <div class="tr-row">
-            <span class="tr-label">实际请求地址</span>
-            <span class="tr-val" id="tr-endpoint">读取中…</span>
-          </div>
-          <details class="tr-adv" id="tr-adv">
-            <summary>自定义模型配置（未填写的项沿用模型 API 配置）</summary>
-            <div class="api-field">
-              <label class="api-label" for="tr-api-base">API 地址</label>
-              <input type="text" class="api-input" id="tr-api-base" dir="ltr"
-                     placeholder="沿用模型 API 配置" autocomplete="off" spellcheck="false">
-            </div>
-            <div class="api-field">
-              <label class="api-label" for="tr-api-key">API Key</label>
-              <input type="password" class="api-input" id="tr-api-key" dir="ltr"
-                     placeholder="沿用模型 API 配置" autocomplete="off" spellcheck="false">
-            </div>
-            <div class="api-field">
-              <label class="api-label" for="tr-model">模型</label>
-              <input type="text" class="api-input" id="tr-model" dir="ltr"
-                     placeholder="沿用模型 API 配置；框选翻译需支持图片输入" autocomplete="off" spellcheck="false">
-            </div>
-            <div class="tr-adv-hint">三项独立生效：已填写的项覆盖模型 API 配置中的同名项，未填写的项沿用其值。</div>
-          </details>
           <div class="tr-row">
             <span class="tr-label">本页译文记录</span>
             <span class="tr-record">
@@ -4258,11 +4504,220 @@ color-scheme: light;
           <div class="api-err" id="tr-err"></div>
           <div class="tr-actions">
             <button id="tr-test-btn">测试连接</button>
-            <button id="tr-api-cfg-btn">模型 API 配置</button>
           </div>
+        </div>
+        <div class="tb-page" data-page="reading" id="nb-favorite-binding" hidden>
+          <section class="nb-platform-accounts" id="nb-platform-accounts" aria-label="平台账号">
+            <div class="nb-platform-heading">
+              <h3 class="nb-favorite-section-title">平台账号</h3>
+              <div class="nb-favorite-actions"><button type="button" class="nb-favorite-quiet" data-account-refresh>刷新状态</button></div>
+            </div>
+            <div class="nb-platform-row" data-account-site="bilibili">
+              <span class="nb-platform-account"><span>B 站</span><span class="nb-platform-state" role="status"></span></span>
+              <div class="nb-favorite-actions"><button type="button" data-account-retry aria-label="重试检查 B 站登录状态" hidden>重试</button><button type="button" data-account-login aria-label="登录 B 站" hidden>登录</button></div>
+            </div>
+            <div class="nb-platform-row" data-account-site="xiaohongshu">
+              <span class="nb-platform-account"><span>小红书</span><span class="nb-platform-state" role="status"></span></span>
+              <div class="nb-favorite-actions"><button type="button" data-account-retry aria-label="重试检查小红书登录状态" hidden>重试</button><button type="button" data-account-login aria-label="登录小红书" hidden>登录</button></div>
+            </div>
+            <div class="nb-platform-row" data-account-site="douyin">
+              <span class="nb-platform-account"><span>抖音</span><span class="nb-platform-state" role="status"></span></span>
+              <div class="nb-favorite-actions"><button type="button" data-account-retry aria-label="重试检查抖音登录状态" hidden>重试</button><button type="button" data-account-login aria-label="登录抖音" hidden>登录</button></div>
+            </div>
+          </section>
+          <div class="nb-favorite-section">
+            <div class="nb-favorite-heading">
+              <h3 class="nb-favorite-section-title">代读平台</h3>
+              <!-- 运行说明贴在平台选择旁边、用浮层打开：不占版面、不改变工具箱高度（见下方的 #nb-favorite-help-panel）。 -->
+              <button type="button" class="nb-favorite-help-btn" id="nb-favorite-help-btn"
+                      popovertarget="nb-favorite-help-panel" aria-controls="nb-favorite-help-panel">运行说明</button>
+            </div>
+            <fieldset id="nb-favorite-site" class="nb-favorite-segments" aria-label="代读平台">
+              <label class="nb-favorite-segment"><input type="radio" name="nb-favorite-site" value="bilibili" checked><span>B 站</span></label>
+              <label class="nb-favorite-segment"><input type="radio" name="nb-favorite-site" value="xiaohongshu"><span>小红书</span></label>
+              <label class="nb-favorite-segment"><input type="radio" name="nb-favorite-site" value="douyin"><span>抖音</span></label>
+            </fieldset>
+            <p id="nb-favorite-preview"></p>
+            <form id="nb-favorite-form">
+              <!-- 三个平台的说明叠在同一格里，只显示当前平台那条：切换平台时高度不变（2026-12 用户报"点抖音界面会变长"）。 -->
+              <div id="nb-favorite-description" class="nb-favorite-description"></div>
+              <label id="nb-favorite-label" class="nb-favorite-label" for="nb-favorite-input">B 站收藏夹</label>
+              <input id="nb-favorite-input" type="text" placeholder="收藏夹链接或数字编号" autocomplete="off" required>
+              <label class="nb-toggle-row">
+                <span>也代读已有收藏</span>
+                <input id="nb-favorite-existing" class="nb-switch" type="checkbox">
+              </label>
+              <div class="nb-favorite-actions">
+                <button id="nb-favorite-save" class="nb-favorite-primary" type="submit">绑定收藏夹</button>
+                <button id="nb-favorite-cancel" class="nb-favorite-quiet" type="button" hidden>取消</button>
+                <button id="nb-favorite-remove" class="nb-favorite-quiet" type="button" hidden>解除绑定</button>
+              </div>
+            </form>
+            <p id="nb-favorite-status" role="status" aria-live="polite"></p>
+            <p id="nb-favorite-error" role="alert" hidden></p>
+            <div id="nb-favorite-bound-actions" class="nb-favorite-actions" hidden>
+              <button id="nb-favorite-check" class="nb-favorite-primary" type="button">立即检查</button>
+              <button id="nb-favorite-edit" class="nb-favorite-quiet" type="button">更换收藏夹</button>
+            </div>
+          </div>
+          <div class="nb-favorite-section nb-auto-read-settings" id="nb-auto-read-settings">
+            <h3 class="nb-favorite-section-title">自动检查与定时</h3>
+            <div class="nb-disclosure-group">
+              <details class="nb-disclosure">
+                <summary class="nb-disclosure-summary">
+                  <span class="nb-disclosure-label">检查间隔</span>
+                  <span class="nb-disclosure-value" id="nb-favorite-poll-value">30 分钟</span>
+                  <svg class="nb-disclosure-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>
+                </summary>
+                <div class="nb-disclosure-body">
+                  <div class="nb-auto-row">
+                    <input id="nb-favorite-poll-minutes" class="nb-auto-number" type="number" inputmode="numeric" min="15" max="1440" step="1" value="30" aria-label="检查间隔（分钟）" aria-describedby="nb-favorite-poll-hint">
+                    <span class="nb-auto-unit">分钟</span>
+                  </div>
+                  <p class="nb-favorite-hint" id="nb-favorite-poll-hint">推荐 30 分钟，可设 15–1440；实际间隔随机浮动 20%。</p>
+                </div>
+              </details>
+              <details class="nb-disclosure">
+                <summary class="nb-disclosure-summary">
+                  <span class="nb-disclosure-label">定时任务</span>
+                  <span class="nb-disclosure-value" id="nb-favorite-schedule-value">未开启</span>
+                  <svg class="nb-disclosure-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>
+                </summary>
+                <div class="nb-disclosure-body">
+                  <label class="nb-toggle-row">
+                    <span>只在设定时段自动代读</span>
+                    <input id="nb-favorite-schedule-enabled" class="nb-switch" type="checkbox">
+                  </label>
+                  <div class="nb-auto-row" id="nb-favorite-schedule-fields" hidden>
+                    <span class="nb-auto-unit">每天</span>
+                    <input id="nb-favorite-schedule-start" class="nb-auto-time" type="time" aria-label="开始时间">
+                    <span class="nb-auto-unit">至</span>
+                    <input id="nb-favorite-schedule-end" class="nb-auto-time" type="time" aria-label="结束时间">
+                  </div>
+                  <p class="nb-favorite-hint" id="nb-favorite-schedule-hint">按你使用的 API 计费时段设置；时段外只记录、不代读，「立即检查」不受限。需要电脑在时段内开着。</p>
+                </div>
+              </details>
+            </div>
+            <p class="nb-favorite-hint nb-setting-footnote">检查会打开平台页面，太频繁可能被平台限制；被限制时自动暂停。</p>
+            <p class="nb-favorite-hint" id="nb-favorite-auto-error" role="alert" hidden></p>
+          </div>
+        </div>
+        <div class="tb-page" data-page="voice" hidden>
+          <section class="voice-section">
+            <div class="tr-enable-row">
+              <span class="tr-enable-label">懒人模式</span>
+              <button class="mode-switch" id="voice-lazy" role="switch" aria-checked="false"
+                      aria-controls="voice-dependent"
+                      title="开启后自动发送识别结果并朗读回答；关闭时文字只进输入框">
+                <span class="ms-state" id="voice-lazy-off">关</span>
+                <span class="ms-track"><span class="ms-thumb"></span></span>
+                <span class="ms-state act" id="voice-lazy-on">开</span>
+              </button>
+            </div>
+            <p class="api-hint voice-summary">开启后自动发送并朗读回答；关闭时识别结果只停在输入框。</p>
+            <div class="voice-dependent" id="voice-dependent" aria-hidden="true" inert>
+              <div class="voice-dependent-inner">
+                <div class="voice-dependent-card">
+                  <p class="voice-label" id="voice-quote-trigger-label">自动划线口令</p>
+                  <input type="text" class="api-input" id="voice-quote-trigger" maxlength="60"
+                         autocomplete="off" spellcheck="false" placeholder="划一下"
+                         aria-labelledby="voice-quote-trigger-label" aria-describedby="voice-quote-trigger-note">
+                  <p class="voice-note" id="voice-quote-trigger-note">语音里说到它，才会在自带的 PDF 阅读器里自动引用原文。多个用逗号分隔；留空关闭。</p>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="voice-section">
+            <h3 class="voice-section-title">语音输入</h3>
+            <div class="tr-row">
+              <span class="tr-label">快捷键</span>
+              <span class="tr-key" id="voice-key">…</span>
+            </div>
+            <button type="button" class="voice-link" id="voice-config-btn">配置语音识别</button>
+          </section>
+          <section class="voice-section">
+            <h3 class="voice-section-title">朗读</h3>
+            <div class="voice-group">
+              <p class="voice-label" id="tts-voice-label">音色</p>
+              <fieldset id="tts-voice-choice" class="segmented" aria-labelledby="tts-voice-label">
+                <label class="segmented-option"><input type="radio" name="tts-voice" value="stella" checked><span>女声</span></label>
+                <label class="segmented-option"><input type="radio" name="tts-voice" value="tide"><span>男声</span></label>
+              </fieldset>
+            </div>
+            <div class="voice-group">
+              <p class="voice-label" id="tts-speed-label">速度</p>
+              <fieldset id="tts-speed-choice" class="segmented" aria-labelledby="tts-speed-label">
+                <label class="segmented-option"><input type="radio" name="tts-speed" value="0.75"><span>0.75×</span></label>
+                <label class="segmented-option"><input type="radio" name="tts-speed" value="1" checked><span>1×</span></label>
+                <label class="segmented-option"><input type="radio" name="tts-speed" value="1.25"><span>1.25×</span></label>
+                <label class="segmented-option"><input type="radio" name="tts-speed" value="1.5"><span>1.5×</span></label>
+              </fieldset>
+            </div>
+            <p class="voice-status" id="tts-api-status" role="status"></p>
+            <button type="button" class="voice-link" id="tts-open-chat" hidden>配置模型 API</button>
+            <div class="voice-actions">
+              <button type="button" class="voice-button" id="tts-test" disabled>试听</button>
+              <span class="voice-test-status" id="tts-test-status" role="status"></span>
+            </div>
+          </section>
+        </div>
+        <div class="tb-page" data-page="shortcuts" hidden>
+          <div class="api-hint">当前快捷键。点下方按钮修改。</div>
+          <div class="tr-row"><span class="tr-label">打开 CoRead 面板</span><span class="tr-key" id="sc-open">…</span></div>
+          <div class="tr-row"><span class="tr-label">框选翻译（截图）</span><span class="tr-key" id="sc-region">…</span></div>
+          <div class="tr-row"><span class="tr-label">划词翻译</span><span class="tr-key" id="sc-selection">…</span></div>
+          <div class="tr-row"><span class="tr-label">语音输入</span><span class="tr-key" id="sc-voice">…</span></div>
+          <div class="tr-enable-row">
+            <span class="tr-enable-label">回车直接发送</span>
+            <button class="mode-switch on" id="enter-send" role="switch" aria-checked="true"
+                    title="开启后，在对话输入框按回车直接发送；关闭后回车只换行">
+              <span class="ms-state" id="enter-send-off">关</span>
+              <span class="ms-track"><span class="ms-thumb"></span></span>
+              <span class="ms-state act" id="enter-send-on">开</span>
+            </button>
+          </div>
+          <div class="api-hint">开启：在对话输入框按回车直接发送，Shift+回车换行。关闭：回车只换行，改用发送按钮。</div>
+          <div class="tr-links">
+            <button class="tr-link" id="sc-shortcuts-btn">在 Chrome 中修改快捷键</button>
+          </div>
+          <div class="tr-warn" id="sc-voice-warn" role="status" hidden></div>
+          <div class="api-hint">语音输入可在 Chrome 后台使用；其余快捷键仅在 Chrome 内生效。</div>
         </div>
       </div>
     </div>
+  </div>
+
+  <!-- 相处规则弹窗（2026-12）：入口 = 头部「⋯」菜单的「相处规则」。
+       列表与增删来自本机接收端 /agreement*（规则文件 data/profile/agreement.md）。
+       新增只能走 AI 整理（与旧 /相处 同一套提示词，防重复/冲突/说不清）；
+       已整理好的条目可以逐条编辑或删除。 -->
+  <div id="agreement-overlay">
+    <div class="api-panel ag-panel" role="dialog" aria-modal="true" aria-labelledby="ag-title">
+      <div class="api-head">
+        <span class="api-title" id="ag-title">相处规则</span>
+        <button type="button" class="api-close" id="ag-close-btn" title="关闭">✕</button>
+      </div>
+      <div class="ag-body">
+        <p class="ag-hint">新增规则先交给 AI 整理，避免重复、矛盾或说不清；整理后可逐条编辑、删除。建议一次把要改的规则写完（可一次写多条）：每改一次都会调用模型，还会让下一轮对话的缓存失效一次。改完下一轮生效，不会重写之前的回答。</p>
+        <div class="ag-receipt" id="ag-receipt" role="status" hidden></div>
+        <div class="ag-list" id="ag-list" role="list"></div>
+        <p class="ag-empty" id="ag-empty" hidden>还没有相处规则。在下面说一条开始。</p>
+      </div>
+      <div class="ag-compose">
+        <textarea id="ag-input" rows="2" aria-label="输入你的要求" placeholder="例：以后别老用比喻；我说错的时候直接说，别先夸我（可一次写多条）"></textarea>
+        <div class="ag-compose-row">
+          <span class="ag-count" id="ag-count"></span>
+          <button type="button" class="ag-submit" id="ag-submit-btn">AI 整理并添加</button>
+        </div>
+        <div class="ag-err" id="ag-err" role="alert"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 「运行说明」浮层：三个平台各一份文案叠在同一格里（只显示当前平台那条），
+       所以打开时既不改变工具箱高度，切换平台时内容高度也不变。按钮在上面的「代读平台」标题旁。 -->
+  <div id="nb-favorite-help-panel" class="nb-favorite-help-panel" popover aria-label="运行说明">
+    <div id="nb-favorite-help-copy" class="nb-favorite-help-copy"></div>
   </div>
 
   <!-- 译文对照（挂在这里而不是阅读器页面里：一边开着侧栏一边再来一栏就是两栏并排）。
@@ -4276,6 +4731,21 @@ color-scheme: light;
 
   <!-- 轻提示 toast -->
   <div id="toast"></div>
+
+  <!-- 语音输入状态（2026-12）：快捷键可能在页面任意位置触发，单靠输入框里的小字不够醒目。
+       录音中、识别中都在侧栏顶部显示一层薄材质浮层；状态由 local-speech.js 的 paint() 控制。
+       绿色波形只表示收音，识别中换文案并改为呼吸态（样式见 speech-ui.css）。 -->
+  <div id="voice-indicator" role="status" aria-live="polite" hidden>
+    <span class="vi-bars" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></span>
+    <span id="voice-indicator-text">正在聆听…</span>
+    <span id="voice-indicator-time" class="vi-time" aria-hidden="true"></span>
+  </div>
+
+  <div id="reply-speak-indicator" hidden>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4z"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>
+    <span id="reply-speak-indicator-label" role="status" aria-live="polite">正在朗读</span>
+    <button type="button" id="reply-speak-stop">停止</button>
+  </div>
 
   <!-- 提问位置浮窗（AI-005）：一张卡片。折叠态右缘几条小横杠（最多 10 条，AI-014 起为
        随当前提问滑动的窗口）；悬停展开提问列表，点击条目跳转；悬停省略文本用 tooltip 显示完整内容 -->
@@ -4299,7 +4769,13 @@ color-scheme: light;
   <!-- 视频地址识别（2026-12）：B 站普通视频页与稍后再看等连播页共用同一份规则，
        内容脚本也加载它（见 manifest 的 content_scripts）。必须在 sidebar.js 之前。 -->
   <script src="video-url.js"></script>
+  <script src="voice-focus.js"></script>
+  <script src="voice-quote-trigger.js"></script>
+  <script src="local-speech.js"></script>
+  <script src="speech-stretch.js"></script>
   <script src="sidebar.js"></script>
+  <script src="auto-read-settings.js"></script>
   <script src="favorite-settings.js"></script>
+  <script src="platform-account-settings.js"></script>
 </body>
 </html>

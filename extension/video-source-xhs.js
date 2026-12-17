@@ -34,16 +34,10 @@
   // zh-CN / en-US 是平台的机器翻译轨，只在原声缺失时兜底。
   const TRACK_PRIORITY = ['source', 'zh-CN', 'en-US']
 
-  const NOTE_PATH_RE = /^\/(?:explore|discovery\/item)\/[0-9a-f]{24}(?:[/?#]|$)/i
-  const PROFILE_NOTE_RE = /^\/user\/profile\/[0-9a-f]{24}\/[0-9a-f]{24}(?:[/?#]|$)/i
-
-  function isNotePage() {
-    const p = String(location.pathname || '')
-    return NOTE_PATH_RE.test(p) || PROFILE_NOTE_RE.test(p)
-  }
+  function isNotePage() { return !!window.CoReadVideoUrl.xhsId(location.href) }
 
   // ── 向 MAIN world 要页面数据 ─────────────────────────────────────────────
-  function requestPageData() {
+  function requestPageData(kind) {
     return new Promise(function (resolve) {
       const reqId = 'r' + Date.now() + Math.random().toString(36).slice(2)
       let timer = 0
@@ -63,13 +57,14 @@
         cleanup()
         resolve({ ok: false, error: '读取页面数据超时，请刷新笔记页后点「重试」' })
       }, PAGE_TIMEOUT_MS)
-      window.postMessage({ __coreadXhs: 'coread-xhs-request', reqId: reqId }, '*')
+      window.postMessage({ __coreadXhs: 'coread-xhs-request', reqId: reqId, kind }, '*')
     })
   }
 
   // ── 纯函数：选轨、解析 SRT、合段 ─────────────────────────────────────────
   function pickTrack(tracks) {
-    const langs = Object.keys(tracks || {})
+    if (!tracks) return null
+    const langs = Object.keys(tracks)
     const order = TRACK_PRIORITY.concat(langs.filter(function (l) { return !TRACK_PRIORITY.includes(l) }))
     for (const lang of order) {
       const list = tracks[lang]
@@ -184,13 +179,54 @@
     }).finally(function () { if (timer) clearTimeout(timer) })
   }
 
-  async function readTranscript() {
+  /**
+   * 小红书正文里的「话题」写法：`#HarnessEngineering[话题]#`。它不是正文——
+   * 2026-12-14 实测：一条笔记的 desc 可能只有一串话题标签（100+ 字），正文全画在图片里。
+   * 按字符数看它"不短"，按有意义的内容看是 0 字，所以判断正文够不够长之前先把它剔掉。
+   */
+  const TOPIC_RE = /#\s*[^#\s]{1,40}?\[话题\]#/g
+
+  function stripTopics(value) {
+    return String(value || '').replace(TOPIC_RE, ' ').replace(/\s+/g, ' ').trim()
+  }
+
+  async function readNote(allowText = false) {
     if (!isNotePage()) throw Error('当前页面不是小红书笔记页')
-    const key = String(location.pathname || '') + String(location.search || '')
+    const key = location.href + '|' + allowText
     if (inflight.has(key)) return inflight.get(key)
     const job = (async function () {
-      const page = await requestPageData()
-      if (!page || !page.ok) throw Error((page && page.error) || '没有取到页面数据')
+      const noteId = window.CoReadVideoUrl.xhsId(location.href)
+      let page = await requestPageData()
+      // 站内弹层先给出视频类型，随后才填充字幕。等待时只重新读取页面数据。
+      for (let attempt = 0; attempt < 10 && page?.ok && page.kind === 'video' && !pickTrack(page.tracks); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 500))
+        if (window.CoReadVideoUrl.xhsId(location.href) !== noteId) return { ok: false, loading: true }
+        page = await requestPageData()
+      }
+      if (page?.ok && page.noteId !== noteId) return { ok: false, loading: true }
+      if (!page?.ok) return page || { ok: false, error: '没有取到页面数据' }
+      if (page.kind === 'note') {
+        if (!allowText) return { ok: false, error: '这条是图文笔记' }
+        // 正文优先用 note.desc（先剔掉话题标签）；**不能拿标题兜底**（2026-12-14 用户实报：
+        // 很多图文笔记的 desc 是空的或只有话题，干货全画在图片里。描述长度不能证明图片里没正文，
+        // 因此只要有图片就识图，纯照片由 OCR 自己返回空文本。
+        const text = stripTopics(page.text)
+        const images = Array.isArray(page.images) ? page.images.filter(function (url) {
+          return /^https?:\/\//i.test(String(url || ''))
+        }) : []
+        if (!text && !images.length) {
+          return { ok: false, error: '这条图文笔记的正文在图片里，读不到文字（也没取到图片地址）' }
+        }
+        return {
+          ...page,
+          kind: 'note',
+          title: page.title || '小红书图文笔记',
+          text: text,
+          images: images,
+          needsImageText: images.length > 0,
+          chars: text.length,
+        }
+      }
       const track = pickTrack(page.tracks)
       if (!track) throw Error('这条视频没有平台字幕（或字幕还在生成），暂时不能代读')
 
@@ -206,6 +242,7 @@
       return {
         ok: true,
         site: 'xiaohongshu',
+        kind: 'video',
         noteId: page.noteId || '',
         title: page.title || '',
         owner: page.owner || '',
@@ -243,108 +280,32 @@
     }
   }
 
-  // ── 页面右下角的胶囊入口（2026-12，和 B 站同一交互）──────────────────────
-  /**
-   * 小红书笔记页不是「网页阅读源」：没有正文可以绑定到书上。入口是这颗胶囊：
-   * **动态出现**（页面里真的有 <video> 才有），点一下把侧栏叫出来并停在「视频」页签。
-   * 图文笔记没有 <video>，胶囊不出现。
-   */
-  const PILL_ID = 'coread-xhs-video-pill'
-  const PILL_STYLE_ID = 'coread-xhs-video-pill-style'
-
-  function ensurePillStyle() {
-    if (document.getElementById(PILL_STYLE_ID)) return
-    const style = document.createElement('style')
-    style.id = PILL_STYLE_ID
-    style.textContent = '#coread-xhs-video-pill{cursor:pointer;transition:background-color 120ms}'
-      + '#coread-xhs-video-pill:hover{background:#06ad56}'
-      + '#coread-xhs-video-pill:disabled{opacity:.6;cursor:default}'
-    ;(document.head || document.documentElement).appendChild(style)
-  }
-
-  /** 一句人话提示：浏览器不让自动开面板时，别让用户以为点了没反应 */
-  function notice(text) {
-    const el = document.createElement('div')
-    el.className = 'coread-xhs-video-notice'
-    el.textContent = text
-    el.style.cssText = 'position:fixed;bottom:64px;right:14px;z-index:2147483001;max-width:78vw;'
-      + 'background:#26332d;color:#fff;padding:9px 14px;border-radius:8px;font:12.5px/1.6 '
-      + '-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.2)'
-    document.body.appendChild(el)
-    setTimeout(function () { el.remove() }, 5000)
-  }
-
-  function onPillClick() {
-    const pill = document.getElementById(PILL_ID)
-    if (pill) { pill.disabled = true; pill.textContent = '正在打开侧栏…' }
-    const restore = function () {
-      const el = document.getElementById(PILL_ID)
-      if (el) { el.disabled = false; el.textContent = '▶ 代读这条笔记' }
-    }
-    try {
-      // 侧栏已经开着 → 让它切到「视频」页签并去取字幕；没开着 → 消息到不了，开面板后侧栏自己也会检测
-      chrome.runtime.sendMessage({ action: 'coreadVideoEntry', url: location.href }).catch(function () {})
-      chrome.runtime.sendMessage({ action: 'openPanel' }).then(function (r) {
-        if (!r || (!r.opened && !r.alreadyOpen)) {
-          notice('侧栏没能自动打开：点浏览器右上角的 CoRead 图标，就在「视频」页签里。')
-        }
-      }).catch(function () {
-        notice('侧栏没能自动打开：点浏览器右上角的 CoRead 图标，就在「视频」页签里。')
-      }).finally(restore)
-    } catch (e) {
-      restore()
-      notice('CoRead 扩展刚更新过？刷新一下这个页面再点。')
-    }
-  }
-
-  function ensurePill() {
-    ensurePillStyle()
-    let pill = document.getElementById(PILL_ID)
-    if (pill) return pill
-    pill = document.createElement('button')
-    pill.id = PILL_ID
-    pill.type = 'button'
-    pill.textContent = '▶ 代读这条笔记'
-    pill.title = '让 CoRead 先替你看完这条视频，再告诉你它值不值得看'
-    pill.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:2147483000;border:0;'
-      + 'border-radius:999px;padding:8px 14px;background:#07c160;color:#fff;'
-      + 'font:12.5px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;'
-      + 'box-shadow:0 2px 10px rgba(0,0,0,.18)'
-    pill.addEventListener('click', onPillClick)
-    document.body.appendChild(pill)
-    return pill
-  }
-
-  /** 页面里有 <video> 才显示胶囊；SPA 换笔记/换页面时跟着增删 */
-  function hasPlayer() {
-    return isNotePage() && !!document.querySelector('video')
-  }
-
-  function syncPill() {
-    if (hasPlayer()) { ensurePill(); return }
-    const pill = document.getElementById(PILL_ID)
-    if (pill) pill.remove()
-  }
-
-  let lastHref = ''
-  let lastHasPlayer = false
-  function watchUrl() {
-    const has = hasPlayer()
-    if (location.href === lastHref && has === lastHasPlayer) return
-    lastHref = location.href
-    lastHasPlayer = has
-    syncPill()
-  }
-  watchUrl()
-  setInterval(watchUrl, 1200)
-
   // 给侧栏取完整结果用
   try {
     chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       if (!msg) return
-      if (msg.action === 'coreadVideoTranscript') {
-        readTranscript().then(function (r) {
-          logResult(r)
+      if (msg.action === 'coreadPlatformAccountPage') {
+        requestPageData('account').then(function (account) {
+          const me = document.querySelector('.main-container .user .link-wrapper .channel')
+          if (account.state === 'signed-in' || (me?.getClientRects().length && /^我$/.test(me.textContent.trim()))) {
+            return { state: 'signed-in', name: account.name || '' }
+          }
+          const dialog = document.querySelector('.login-container')
+          const login = [...document.querySelector('.main-container')?.querySelectorAll('button, a, [role="button"], .login-btn') || []]
+            .find(el => /^(登录|立即登录)$/.test(el.textContent.trim()) && el.getClientRects().length)
+          if (dialog?.getClientRects().length || login || account.state === 'signed-out') {
+            if (msg.openLogin && !dialog?.getClientRects().length) login?.click()
+            return { state: 'signed-out' }
+          }
+          return { state: 'unknown' }
+        }).then(sendResponse, () => sendResponse({ state: 'unknown' }))
+        return true
+      }
+      // V2 只给新版侧栏用：旧标签页里的老内容脚本不认它，侧栏补注入当前脚本后重新问。
+      if (msg.action === 'coreadVideoTranscript' || msg.action === 'coreadVideoTranscriptV2'
+        || msg.action === 'coreadXhsNote' || msg.action === 'coreadXhsNoteV2') {
+        readNote(msg.action === 'coreadXhsNote' || msg.action === 'coreadXhsNoteV2').then(function (r) {
+          if (r.ok && r.kind === 'video' && !msg.background) logResult(r)
           sendResponse(r)
         }).catch(function (e) {
           sendResponse({ ok: false, error: String((e && e.message) || e) })

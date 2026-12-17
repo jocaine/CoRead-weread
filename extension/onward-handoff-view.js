@@ -2,6 +2,48 @@ import { sourceReferenceCopy } from './reading-source-preview.js'
 import { placeSourcePopover } from './source-popover-position.js'
 import { validOnwardHandoff } from './onward-handoff-model.js'
 
+const sourcePreviewFor = new WeakMap()
+
+function selectedRangeIn(container, root, doc) {
+  const selection = root?.getSelection?.() || doc?.getSelection?.()
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return null
+  const range = selection.getRangeAt(0)
+  return container.contains(range.startContainer) && container.contains(range.endContainer) ? range : null
+}
+
+/** 读取交还浮层里被选中的书中原文，并返回它在保存原文片段里的位置。 */
+export function selectionWithinOnwardSource(element) {
+  const tip = sourcePreviewFor.get(element)
+  if (!tip || tip.hidden) return null
+  const doc = element.ownerDocument
+  const root = element.getRootNode()
+  const range = selectedRangeIn(tip, root, doc)
+  if (!range) return null
+  const asElement = node => node?.nodeType === 1 ? node : node?.parentElement
+  const startMark = asElement(range.startContainer)?.closest?.('mark[data-source-unit-id]')
+  const endMark = asElement(range.endContainer)?.closest?.('mark[data-source-unit-id]')
+  if (!startMark || startMark !== endMark) return { invalid: true }
+  try {
+    const offsetOf = (node, offset) => {
+      const head = doc.createRange()
+      head.selectNodeContents(startMark)
+      head.setEnd(node, offset)
+      return head.toString().length
+    }
+    const start = offsetOf(range.startContainer, range.startOffset)
+    const end = offsetOf(range.endContainer, range.endOffset)
+    const sourceText = String(startMark.textContent || '')
+    const raw = sourceText.slice(start, end)
+    const lead = raw.length - raw.trimStart().length
+    const text = raw.trim()
+    if (!text) return { invalid: true }
+    return {
+      text, sourceText, startOffset: start + lead, endOffset: start + lead + text.length,
+      sourceUnitId: Number(startMark.dataset.sourceUnitId), sourceFormat: 'onward-source-v1',
+    }
+  } catch { return { invalid: true } }
+}
+
 // PDF 与网页书籍共用的交代映射显示；只包文字，不增删字符，划选备注的位置保持一致。
 export function renderOnwardHandoff(element, content, value) {
   element.textContent = content
@@ -22,6 +64,7 @@ export function renderOnwardHandoff(element, content, value) {
   tip.style.cssText = 'position:fixed;inset:auto;margin:0;z-index:2147483647'
   tip.hidden = true
   ;(root.nodeType === 11 ? root : doc.body).append(tip)
+  sourcePreviewFor.set(element, tip)
   const abort = new AbortController()
   const listen = (target, type, fn, options = {}) => target.addEventListener(type, fn, { ...options, signal: abort.signal })
   const style = doc.createElement('style')
@@ -34,8 +77,16 @@ export function renderOnwardHandoff(element, content, value) {
     active?.classList.remove('is-source-active')
     tip.hidden = true; active = null
   }
-  const later = () => { clearTimeout(timer); timer = setTimeout(hide, 160) }
+  const later = () => {
+    clearTimeout(timer)
+    // 选了原文后，允许读者把鼠标移到卡片上的「添加到对话」按钮。
+    if (selectedRangeIn(tip, root, doc)) return
+    timer = setTimeout(hide, 160)
+  }
   const show = (anchor, part) => {
+    // 正在交代里划选文字时，鼠标扫过带原文的句子不能弹出原文浮层：
+    // 浮层会盖住选区，读者就点不到“添加到对话”了（2026-12-15 用户实报）。
+    if (selectedRangeIn(element, root, doc) || selectedRangeIn(tip, root, doc)) return
     clearTimeout(timer)
     if (active === anchor && !tip.hidden) return
     hide(); active = anchor
@@ -51,6 +102,7 @@ export function renderOnwardHandoff(element, content, value) {
       const unit = handoff.units.find(u => u.id === id)
       const line = doc.createElement('p'); line.className = 'onward-source-copy'
       const mark = doc.createElement('mark'); mark.textContent = unit.text
+      mark.dataset.sourceUnitId = String(unit.id)
 
       line.append(mark); tip.append(line)
     }
@@ -74,11 +126,18 @@ export function renderOnwardHandoff(element, content, value) {
     element.append(span)
   }
   listen(tip, 'pointerenter', () => clearTimeout(timer)); listen(tip, 'pointerleave', later)
+  // 已经在网页原文浮层里选字时保留浮层；选的是结果卡（element）里的文字时立刻收起，
+  // 后面的悬停也不会再弹出来。
+  listen(doc, 'selectionchange', () => { if (selectedRangeIn(element, root, doc)) hide() })
   listen(doc, 'keydown', e => { if (e.key === 'Escape' && !tip.hidden) { e.stopImmediatePropagation(); hide() } }, { capture: true })
-  listen(doc, 'pointerdown', e => { if (!e.composedPath().includes(tip) && !e.composedPath().includes(active)) hide() }, { capture: true })
+  listen(doc, 'pointerdown', e => {
+    const path = e.composedPath()
+    const adding = path.some(node => node?.classList?.contains?.('rd-onward-add'))
+    if (!path.includes(tip) && !path.includes(active) && !(adding && selectedRangeIn(tip, root, doc))) hide()
+  }, { capture: true })
   listen(doc, 'scroll', e => { if (!tip.contains(e.target)) hide() }, { capture: true })
   listen(doc.defaultView, 'resize', hide)
-  return () => { hide(); abort.abort(); tip.remove(); style.remove(); help.remove() }
+  return () => { hide(); abort.abort(); sourcePreviewFor.delete(element); tip.remove(); style.remove(); help.remove() }
 }
 
 // 网页的隔离结果卡与 PDF 阅读器共用角色、间距和交互态；不用页面的默认按钮外观。
@@ -87,10 +146,10 @@ const referenceStyles = `
   --ref-band: rgba(230, 196, 72, .26);
   --ref-band-active: rgba(230, 196, 72, .38);
   --ref-ink: var(--co-text-1, var(--rd-fg, #222));
-  --ref-muted: var(--co-text-3, #6e6e73);
-  --ref-focus: var(--co-focus, #0a7d43);
-  --ref-surface: rgba(255, 253, 248, .96);
-  --ref-border: rgba(0, 0, 0, .10);
+  --ref-muted: var(--co-text-3, var(--rd-muted, #6e6e73));
+  --ref-focus: var(--co-focus, var(--rd-accent, #0a7d43));
+  --ref-surface: var(--rd-card, rgba(255, 253, 248, .96));
+  --ref-border: var(--rd-line, rgba(0, 0, 0, .10));
   --ref-shadow: 0 6px 24px rgba(0, 0, 0, .16);
 }
 .onward-source-mark {
@@ -122,7 +181,7 @@ const referenceStyles = `
 .onward-source-copy:last-child { margin-bottom: 0; }
 .onward-source-preview mark { background: var(--ref-band-active); color: inherit; border-radius: 4px; }
 @media (prefers-reduced-transparency: reduce) {
-  .onward-source-preview { background: #fffdf8; backdrop-filter: none; -webkit-backdrop-filter: none; }
+  .onward-source-preview { background: var(--rd-card, #fffdf8); backdrop-filter: none; -webkit-backdrop-filter: none; }
 }
 @media (prefers-reduced-motion: reduce) { .onward-source-mark { transition: none; } }
 `

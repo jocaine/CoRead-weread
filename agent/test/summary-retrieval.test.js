@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildPointPrompt, buildAliasPrompt, parsePointResult, parseAliasesResult, buildReferencePrompt } from '../lib/knowledge-graph.js'
+import { buildPointPrompt, buildAliasPrompt, parsePointResult, parseAliasesResult } from '../lib/knowledge-graph.js'
 import { consolidateDiscussion } from '../lib/graph-consolidate.js'
 import { buildDescriptionsPrompt, parseDescriptions, deriveDescriptions } from '../lib/retrieval-descriptions.js'
 
@@ -37,18 +37,6 @@ test('统一描述没有条数限制；超篇幅不截断，重试后才接受',
   } })
   assert.equal(calls, 2)
   assert.deepEqual(result.descriptions, many)
-})
-
-test('已迁移节点用统一描述匹配，不再把旧标题或旧问题当作索引', () => {
-  const prompt = buildReferencePrompt({ message: '提问', nodes: [
-    { id: 'new', point: '过时的标题', aliases: ['过时的背景'], questions: ['过时的问题'], descriptions: ['对象与讨论关系'] },
-    { id: 'old', point: '未迁移的标题', aliases: ['旧描述'] },
-  ] })
-  assert.ok(prompt.includes('对象与讨论关系'))
-  assert.ok(!prompt.includes('过时的标题'))
-  assert.ok(!prompt.includes('过时的背景'))
-  assert.ok(!prompt.includes('过时的问题'))
-  assert.ok(prompt.includes('未迁移的标题'))
 })
 
 test('生成材料保留对象与分歧要求，不再鼓励穷尽背景面', () => {

@@ -8,7 +8,7 @@ test('B站完整正文从页面数据提取，不使用会截断长文章的desc
     { heading: { nodes: [{ word: { words: '第二部分' } }] } },
     { text: { nodes: [{ word: { words: '末尾正文。' } }] } },
   ] } }] }
-  const html = `<title>文章</title><script>window.__INITIAL_STATE__=${JSON.stringify(state)};(function(){})();</script>`
+  const html = `<title>文章 - 哔哩哔哩</title><script>window.__INITIAL_STATE__=${JSON.stringify(state)};(function(){})();</script>`
   const source = extractReadingPage(html, 'https://www.bilibili.com/opus/123')
   assert.match(source.text, /末尾正文/)
   assert.match(source.text, /"和}/)

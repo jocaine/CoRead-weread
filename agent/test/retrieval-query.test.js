@@ -92,13 +92,13 @@ test('带引文的追问只改写一次并查一次向量，查到的节点作�
     fallback: () => assert.fail('不应走旧解析'),
   })
   assert.deepEqual(calls, ['rewrite', 'search'])
-  assert.deepEqual(result, { hits: [], candidates: ['first', 'second'], retrievalQuery: query,
+  assert.deepEqual(result, { candidates: ['first', 'second'], retrievalQuery: query,
     retrievalMatches: [{ id: 'first', matchedText: '工资与养老分担', score: 0.72 }, { id: 'second', matchedText: '农村养老', score: 0.61 }] })
 })
 
 test('只贴引文和无可查对象都不送向量；没有候选也不另找命中', async () => {
   const never = () => assert.fail('该步骤不应调用')
-  const empty = { hits: [], candidates: [] }
+  const empty = { candidates: [] }
   assert.deepEqual(await retrieveDiscussion(retrievalTurn({ content: '引用：“某句话”' }), {
     rewrite: never, search: never, fallback: never,
   }), empty)
@@ -130,7 +130,7 @@ test('索引不可用、改写失败或向量异常都返回空材料，绝不�
     const logs = []
     const result = await retrieveDiscussion(turn, { ...deps, fallback, log: message => logs.push(message) })
     assert.deepEqual(result, {
-      hits: [], candidates: [],
+      candidates: [],
       ...(brief ? { answerForm: { brief: true, request: turn.question } } : {}),
     })
     assert.equal(logs.length, 1)

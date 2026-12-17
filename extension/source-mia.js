@@ -35,12 +35,15 @@
   const SITES = [
     { name: 'marxists', ok: (HOST === 'marxists.org' || HOST.endsWith('.marxists.org')) && /^\/chinese\//.test(location.pathname),
       selectors: [] },
-    { name: 'bilibili', ok: (HOST === 'www.bilibili.com' || HOST === 'bilibili.com') && !isBiliVideoPage(),
+    { name: 'bilibili', bookable: false, ok: (HOST === 'www.bilibili.com' || HOST === 'bilibili.com') && !isBiliVideoPage(),
       // 候选择器为常见容器，具体以 mia-probe 校准（opus 图文/专栏/视频总结容器各异）
       selectors: ['.opus-detail-content', '.opus-detail', '.article-content', '.rich-text-content', 'article', '#v_content'] },
   ];
   const SITE = SITES.find(function (s) { return s.ok });
   if (!SITE) return;
+  // B 站图文现在整篇走「代读」（入口在视频页签那张卡/胶囊，由 video-source.js 负责），
+  // 这里只保留它原有的选段 AI 代读；不再提供“加入一本书/绑定到书/划线共读”。
+  const BOOKABLE = SITE.bookable !== false;
 
   // 诊断：注入成功时 <html> 带 data-coread-mia='1'，控制台有日志
   try {
@@ -118,6 +121,7 @@
   }
   // 解析当前页绑定：精确页 > 最长目录前缀
   function resolveBinding(list) {
+    if (!BOOKABLE) return null;
     const exact = list.filter(function (b) { return !b.dir && b.key === pageKey });
     if (exact.length) return exact[exact.length - 1];
     const dirs = list.filter(function (b) { return b.dir && pageKey.indexOf(b.key) === 0 }).sort(function (a, b) { return b.key.length - a.key.length });
@@ -372,6 +376,7 @@
   }
 
   async function openBindDialog() {
+    if (!BOOKABLE) return;
     if (dialogEl) closeDialog();
     const box = makeEl('div', 'box');
 
@@ -587,6 +592,11 @@
   let pill = null;
   function refreshPill() {
     bindingNow = resolveBinding(bindingsCache);
+    if (!BOOKABLE) {
+      if (pill && pill.parentNode) pill.parentNode.removeChild(pill);
+      pill = null;
+      return;
+    }
     if (!pill) {
       pill = makeEl('button', 'coread-mia-pill');
       pill.type = 'button';
@@ -1026,12 +1036,14 @@
     btnGuided.title = '代读选中文字，无需先加入书籍';
     btnGuided.addEventListener('mousedown', function (e) { e.preventDefault(); });
     btnGuided.addEventListener('click', function (e) {
-      const ref = { selectedText: lastSelText, sourceUrl: pageUrl, bookTitle: bindingNow ? bindingNow.bookTitle || '' : document.title,
+      const ref = { selectedText: lastSelText, sourceUrl: pageUrl, bookTitle: bindingNow ? bindingNow.bookTitle || '' : chapterTitleNow(),
         ...(bindingNow ? { bookId: bindingNow.bookId, chapter: chapterTitleNow(), chapterUid: chapterUid } : {}) };
       floatAction(e, function () { globalThis.CoreadGuidedReading.openSelection(ref); });
     });
     floatBtn.appendChild(btnGuided);
-    if (mode === 'bind') {
+    if (!BOOKABLE) {
+      // 只保留上面那个「AI 代读」；书籍动作整段不给入口
+    } else if (mode === 'bind') {
       // 未绑定：除选段代读外，保留加入书的入口
       const btn = makeEl('button', 'cm-btn', '📚 加入一本书');
       btn.title = '本页尚未加入任何书：先选择一本书，之后划线即可共读';
@@ -1210,6 +1222,7 @@
       sendResponse({ ok: true, pageUrl: pageUrl, bound: !!b, bookId: b ? b.bookId : '', bookTitle: b ? b.bookTitle || '' : '', key: b ? b.key : '', dir: b ? !!b.dir : false });
     } else if (msg && msg.action === 'coreadOpenBindDialog') {
       // 侧栏『绑定当前页面』按钮：在页面打开绑定对话框
+      if (!BOOKABLE) { sendResponse({ ok: false }); return; }
       openBindDialog();
       sendResponse({ ok: true });
     }

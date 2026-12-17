@@ -237,16 +237,16 @@ export class ChatStore {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const existing = this.db.prepare(
-        "SELECT id, ts FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND json_extract(payload, '$.guidedReading.scope') = 'video' ORDER BY id LIMIT 1",
+        "SELECT id, ts FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND json_extract(payload, '$.guidedReading.scope') IN ('video', 'note', 'article') ORDER BY id LIMIT 1",
       ).get(message.conv)
       if (existing) {
         this.db.exec('COMMIT')
         return { ...existing, deletedIds: [] }
       }
       const id = this.insertMessage(message)
-      // 删掉这个视频的所有旧稿，避免列表回退到更早的一版。提问与普通聊天保留。
+      // 删掉这条内容的所有旧稿，避免列表回退到更早的一版。提问与普通聊天保留。
       const deletedIds = this.db.prepare(
-        "DELETE FROM messages WHERE conv = ? AND role = 'assistant' AND json_extract(payload, '$.guidedReading.scope') = '整个视频' RETURNING id",
+        "DELETE FROM messages WHERE conv = ? AND role = 'assistant' AND json_extract(payload, '$.guidedReading.scope') IN ('整个视频', '整条笔记', '指定文章') RETURNING id",
       ).all(message.conv).map(row => row.id)
       this.db.exec('COMMIT')
       return { id, ts: message.ts, deletedIds }
@@ -258,6 +258,13 @@ export class ChatStore {
 
   getMessage(id) {
     return this.db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(id)) || null
+  }
+
+  getReply(questionId) {
+    const row = this.db.prepare(
+      "SELECT * FROM messages WHERE role = 'assistant' AND reply_to = ? ORDER BY id DESC LIMIT 1",
+    ).get(Number(questionId))
+    return row ? rowToMessage(row) : null
   }
 
   hasMessage(id) {

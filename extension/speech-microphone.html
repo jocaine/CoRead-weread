@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CoRead 麦克风权限</title>
+  <link rel="stylesheet" href="speech-ui.css">
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: system-ui, sans-serif;
+      --co-canvas: Canvas;
+      --co-text-1: CanvasText;
+      --co-text-2: CanvasText;
+      --co-border: color-mix(in srgb, CanvasText 18%, Canvas);
+      --co-surface: color-mix(in srgb, CanvasText 6%, Canvas);
+      --co-sep: color-mix(in srgb, CanvasText 12%, Canvas);
+      --co-focus: Highlight;
+      --co-accent-text: Highlight;
+      --co-accent-solid-hover: Highlight;
+      --co-on-accent: HighlightText;
+    }
+    body { margin: 0; }
+    main.speech-panel { margin: 12vh auto 0; box-shadow: none; }
+  </style>
+</head>
+<body>
+  <main class="speech-panel" aria-label="麦克风权限">
+    <h2>开启麦克风</h2>
+    <p>录音会按「模型 API 配置 → 语音识别」里选的方式转成文字。默认使用 DeepSeek 的 API，音频会发送给该服务；也可以改用本地模型。文字填入提问框后，由你确认发送。</p>
+    <p id="status" role="status"></p>
+    <div class="speech-panel-actions"><button type="button" class="speech-primary" id="allow">请求权限</button></div>
+  </main>
+  <script src="speech-microphone.js"></script>
+</body>
+</html>

@@ -38,10 +38,14 @@ export async function bootstrapLocalTraining(dest) {
   const archive = path.join(buildDir, 'python.zip')
   await download('https://www.python.org/ftp/python/3.13.9/python-3.13.9-embed-amd64.zip', archive,
     '91d828c2da3a029b41699e918674a0cb379c02cf20dab9c501306885f837402a')
-  // 路径通过环境变量传给 PowerShell，不拼接进可执行代码。
-  await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-    'Expand-Archive -LiteralPath $env:COREAD_TRAIN_ARCHIVE -DestinationPath $env:COREAD_TRAIN_DEST -Force'],
-  { COREAD_TRAIN_ARCHIVE: archive, COREAD_TRAIN_DEST: runtime })
+  // 用 Windows 自带的 tar.exe 解压，不经过 Expand-Archive：
+  // GitHub Actions 的打包步骤在 PowerShell 7 里启动 Node，子进程 powershell.exe（5.1）
+  // 会继承 PS7 的 PSModulePath，加载到不兼容的 Microsoft.PowerShell.Archive 模块而报
+  // “Cannot find an overload for ExtractToDirectory”。2026-12-12 的 v2.0.0 CI 就死在这里：
+  // Python 没解开 → python.exe 不存在 → 训练组件准备失败 → OSS 上传一步被跳过。
+  const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+  if (!fs.existsSync(tar)) throw Error('找不到 Windows 自带的 tar.exe，无法解压 Python 运行时')
+  await run(tar, ['-xf', archive, '-C', runtime])
   fs.writeFileSync(path.join(runtime, 'python313._pth'), 'python313.zip\n.\nLib/site-packages\nimport site\n')
   const python = path.join(runtime, 'python.exe')
   const metadata = await (await fetch('https://pypi.org/pypi/pip/25.3/json')).json()

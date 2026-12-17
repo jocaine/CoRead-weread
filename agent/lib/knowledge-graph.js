@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 /**
- * 会意系统 · 会意图（有向图拓扑）：图结构 + 固化直建 + 引用解析（AI-0xx）
+ * 会意系统 · 会意图（有向图拓扑）：图结构 + 固化直建 + 来路闭包（AI-0xx）
  *
  * 对应 topic-library-design.md §5（会意图：有向图拓扑）。问题意识交还给用户：
  * 系统不猜母题，只做两件狭隘范畴的事——判专题化（见 topicize.js / topic-stack.js）、
- * 引用解析（本文件）。节点之间的边只来自用户引用（"我想到我们之前说的X"）与
- * 同栈段间衍生（derived）。
+ * 判同一性（segment-stack.js）。节点之间的边只来自用户引用（"我想到我们之前说的X"）
+ * 与同栈段间衍生（derived）。
  *
- * 本模块三部分：
+ * 引用解析已删除（2026-12）：提问命中改由 lib/retrieval-query.js 的向量检索承担
+ * （改写检索描述 → 余弦召回候选），不再有"把全量节点交给模型判引用"这一步。
+ * user 边现在只来自自由模式引用窗体随消息提交的 refs（收口时 addCitationEdges）。
+ *
+ * 本模块部分：
  * 1. 图结构与操作（纯函数）：节点 node = 一次收口讨论组的固化（**不可变**——
  *    2026-08-29 用户定调：去聚合判同，每次固化都新建节点，建成后不再被系统修改；
  *    手动修正走 updateNodePoint / updateNodeAliases）；边 edge = 用户引用
@@ -18,16 +22,11 @@
  *    起改用 userAncestry（只走 user 入边，见下），不再走混合边的全祖先链。
  * 2.5 L3 来路闭包（userAncestry）：只沿 user 入边反向递归（"这条讨论当时引用过谁"），
  *    供 L3 上下文组装（§5.4④）。有界靠选择，不截断。
- * 3. 引用解析（resolveReferences，动作③）：用户发言里引用旧知识点时，找出指认
- *    旧知识点的说法并匹配节点。**纯 LLM 语义判定**（2026-08-27 定调：去掉字符串
- *    粗召回与覆盖判定；2026-08-29 加强：语义匹配——内容线索与节点身份是同一个
- *    知识点即可，能指词面命中不是必要条件；**内容线索是底线**——空指不解析，
- *    不惯着用户）。一次发言可命中多个节点；不需要用户轻确认；错边事后可删可改
- *    （removeEdge / updateEdge）。
+ * 3. 旧版 point / 能指 / 衍生关联判定：正式收口已改用 retrieval-descriptions.js，
+ *    以下接口仅兼容旧离线脚本（scripts/derive-knowledge-graph.mjs）。
  *
- * 输出协议（沿用 topicize.js 的成熟约定）：
- * - 引用解析：{"hits":["n_xxx","n_yyy"]}（命中的节点 id 列表，可为空）
- * - 不设 marker；解析复用 extractJsonObject（去围栏 + 全文 parse + 配平截取 fallback）。
+ * 输出协议（沿用 topicize.js 的成熟约定）：不设 marker；解析复用 extractJsonObject
+ * （去围栏 + 全文 parse + 配平截取 fallback）。
  *
  * 实现要点（与 topicize.js 一致）：
  * - callLLM(prompt, maxTokens) 由调用方注入——模块不自己调模型。测试时插一个返回
@@ -244,7 +243,7 @@ export function findNode(graph, id) {
 }
 
 /**
- * 按 point 精确匹配节点（机械查找；语义匹配交给引用解析的 LLM 判定）。
+ * 按 point 精确匹配节点（机械查找；语义匹配由检索层的向量召回承担）。
  * @returns {Array<object>} 匹配的节点列表
  */
 export function findNodesByPoint(graph, point) {
@@ -466,7 +465,7 @@ export const L3_MAX_NODES = 12
  * 同一轮降到 8 节点 / 4.2 万字，块尾即本轮命中节点。
  *
  * @param {object} graph
- * @param {string|Array<string>} targetIds 本轮引用解析命中的节点 id
+ * @param {string|Array<string>} targetIds 本轮检索命中的节点 id
  * @param {object} [opts] { maxNodes?: number } 节点上限（默认 L3_MAX_NODES）
  * @returns {Array<{id: string, node: object, hops: number, hit: boolean}>}
  *   排序：来路跳数大→小在前，命中节点（hops=0）在最后——命中钉在块尾、紧贴本轮问题。
@@ -732,160 +731,6 @@ export function updateNodeAliases(graph, nodeId, aliases) {
   n.aliases = cleanAliases(aliases)
   n.updatedAt = Date.now()
   return n
-}
-
-// ───────────────────────── 3. 引用解析（动作③） ─────────────────────────
-
-/**
- * 引用解析的判据提示词（topic-library-design.md §5.4③ + topic-library-ops.md §3）。
- * 一次发言可命中多个节点；命中即建边，不需要用户轻确认；未命中不建边。
- * 匹配依据含节点 aliases（被卸除的能指，deriveAliases 在节点创建时生成）——
- * 用户可能用对话内部的词引用，而不是收口问题。
- *
- * 2026-08-29 判据修订（用户定调：去节点合并、引用解析加强）：
- * - 加强：语义匹配——说法的内容线索与节点身份是同一个知识点即可，能指词面命中
- *   不再是必要条件（描述性指认可解析）。
- * - 底线：内容线索必须有——纯指示代词 / 纯时间指代（不透露指认哪个知识点的空指）
- *   不解析，不惯着用户。
- * - 防误保留：指认意图（恰好提到的偶然词不算引用）、宁漏勿误、不许发明。
- */
-export function buildReferenceInstruction() {
-  return [
-    '你是 CoRead 的「会意系统」，现在执行动作③「引用解析」：在用户发言中找出指认旧知识点的说法，并匹配到已有节点。',
-    '',
-    '引用 = 用户提到之前聊过的知识点（例："我想到我们之前说的『苏联的工业化史』""前面聊过的『哥萨克的身份政治』""上次说的那个北欧模式"）。',
-    '',
-    '判定标准：',
-    '- 找出发言中所有指认旧知识点的说法并匹配到节点（找引用和匹配是一件事）：一个说法被判定为指认旧知识点，当且仅当它同时满足下面三点——',
-    '  ① 触发方式（两条路，命中其一即可）：',
-    '     显式 · 指认性表述：用户用指认性表述提到之前聊过的知识点（"之前/上次/我们聊过/那个……"）；只是恰好提到相关词、没有指认意图的，不按显式算。',
-    '     隐式 · 说的就是那件事：用户没说"之前"，但这一问**主张/追问的那个说法**就是某个节点的话题——'
-      + '问的是那件事本身，而不是顺带提了一个词。判据：把这一问的说法（它主张什么、在追问哪种判断）抽出来，'
-      + '与节点 point/能指的说法比对；对得上 → 命中；主题是别的事、只是句中出现了相关词 → 不命中'
-      + '（2026-10-21 用户定调：显式与隐式都算触发；节点的身份是一个**说法/命题**，不是单个名词，'
-      + '所以比对的是说法，不是关键词）。',
-    '  ② 内容线索（底线）：说法透露了指认的是哪个知识点的信息——能指词（point/aliases/讨论过的问题里的词）、话题词、或对讨论内容的描述；纯指示代词（"上次那个""那个问题"）或纯时间指代（"就和我们上次聊的一样"）没透露任何线索 → 不解析、不匹配。',
-    '  ③ 语义匹配：线索与节点身份是同一个知识点（例："苏联工业化" 与节点「苏联的工业化史」是同一个；"聊过的那个货币和政权信用的事" 与节点「顿河流通券信用背后的政权存亡逻辑」是同一个）——允许同义、简称、换表述、话题描述、概括转述，能指词面命中不是必要条件。复述结论/立场/转变也算命中（2026-09 修订）：用户用指认性表述（"我之前和你提过的""上次说的""我们聊过的"）复述之前讨论中得出的结论、立场、转变或做法，即使措辞与节点完全不同，只要内容线索能对应某节点 point/能指描述的话题，也应判定命中。例："这也是我之前和你提过的我的转变——摒弃启蒙的思想" 与节点 n_d_xue_4 的能指"能做的是\'启蒙以外\'的工作：共同性+物质性"是同一个知识点（都是"不对他人做启蒙式教导、做启蒙以外的工作"）。',
-    '- 匹配必须逐条通读每个节点的"能指"（aliases）全文：大量结论性说法只存在于能指里、不在 point 中（例：n_d_xue_4 的 point 是"阶级关系定位"，"启蒙以外的工作"只在能指里）。不能只盯着 point 找词面或语义对应。',
-    '- 一次发言可指认多个，全部找出，不要只取第一个。',
-    '- 未命中：说法匹配不上任何节点（用户可能记错、节点尚未建立、或线索不属于任何节点）→ 不输出该条。',
-    '- 宁漏勿误（校准）：只适用于无线索的空指/模糊指代（纯"那个""上次说的"）——这类不输出。有明确指认性表述且内容线索能对应某节点 point/能指的话题域时，应倾向命中而不是漏掉；拿不准时比较该节点能指与线索的话题重合度，重合即命中。',
-    '- 不许发明：nodeId 只能取节点列表里实际出现的 id。',
-    '',
-    '输出格式（只输出下面这一行 JSON，不要任何其他文字、代码块或推理过程）：',
-    '{"hits":["n_xxx","n_yyy"]}',
-    '字段：hits 数组（可为空），元素 = 命中的节点 id（列表里实际出现的）。只输出这一个 JSON 对象，前后不要有任何字符。',
-  ].join('\n')
-}
-
-/**
- * 组装引用解析判定材料：用户发言 + 节点列表（id + point + aliases + 节点内 question）。
- * **不放讨论原文（excerpts）**（2026-08-27 用户定调）：匹配只依据条目的身份——
- * point（收口问题归纳）、aliases（被卸除的能指——节点创建时从全量讨论派生的
- * 背景内容说法，引用短语已收进能指）、节点内讨论过的问题。引用短语能否指认条目
- * 就靠这三样，不需要读原文；提示词因此大幅变小（全量节点判定可行）。
- * @param {object} input { message: string, nodes: [{id, point, aliases?, questions?}] }
- *   discussions: 忽略（不渲染）——节点材料不含讨论原文
- */
-export function buildReferencePrompt(input) {
-  const message = String(input?.message || '').trim()
-  const nodes = Array.isArray(input?.nodes) ? input.nodes : []
-  // 顺序（2026-09 缓存定调）：指令 → 节点列表 → 用户发言在**最后**。
-  // 前缀缓存按"从头连续相同"命中：节点列表是静态大头（55 节点全量），用户发言
-  // 每次必变——发言在前会让断点提前、节点列表全失配（实测 0%）；发言在最后则
-  // 节点列表全命中（实测 92%+）。与判同一性等判定的"材料在前、问题在后"一致。
-  const lines = [buildReferenceInstruction(), '', '知识点节点：']
-  if (nodes.length === 0) {
-    lines.push('（无）——输出 {"hits":[]}')
-  } else {
-    for (const n of nodes) {
-      // 新节点只用统一描述匹配；point 是展示标题，避免把旧标题的结论再当索引。
-      if (Array.isArray(n.descriptions)) {
-        lines.push(`- ${n.id}：检索描述：${JSON.stringify(n.descriptions)}`)
-        continue
-      }
-      const al = Array.isArray(n.aliases) && n.aliases.length
-        ? `（能指：${n.aliases.map((a) => `"${a}"`).join('；')}）`
-        : ''
-      const qs = Array.isArray(n.questions) && n.questions.length
-        ? `（讨论过：${n.questions.map((q) => `"${q}"`).join('；')}）`
-        : ''
-      lines.push(`- ${n.id}：「${n.point}」${al}${qs}`)
-    }
-  }
-  lines.push('', `用户发言："${message}"`)
-  return lines.join('\n')
-}
-
-/**
- * 从 LLM 回复里提取引用解析结果：{"hits":["n_xxx","n_yyy"]}（id 数组，可为空）。
- * 容错：去空去重保序；条目不是字符串（旧对象格式等协议不符）→ 整体无效（重试）。
- * id 不在节点列表里的由调用方过滤。
- * @returns {{hits: Array<string>}|null}
- */
-export function parseReferenceResult(text) {
-  const d = extractJsonObject(text)
-  if (!d || typeof d !== 'object' || Array.isArray(d) || !Array.isArray(d.hits)) return null
-  const hits = []
-  const seen = new Set()
-  for (const h of d.hits) {
-    if (typeof h !== 'string') return null   // 协议不符（如旧 {nodeId} 对象格式）→ 整体无效
-    const id = h.trim()
-    if (id && !seen.has(id)) {
-      seen.add(id)
-      hits.push(id)
-    }
-  }
-  return { hits }
-}
-
-/**
- * 引用解析主入口（动作③）。用户发言 → 命中的节点 id 列表（可多个）→ 调用方取上下文
- * （命中节点的 root→recent 路径并集，L3）并把引用暂存；**建边延后到固化时**——
- * 当前讨论固化出节点后按暂存引用批量建 user 边（2026-08-27 定调：命中与建边解耦，
- * 会话中当前讨论尚未固化出节点，会话只需要上下文）。
- *
- * 判定（2026-08-27 定调：**纯 LLM 语义判定，一次判定**——无粗召回、无覆盖判定、
- * 无重试；材料只放条目身份，不放讨论原文；2026-08-29 加强：语义匹配，内容线索
- * 是底线——空指不解析，不惯着用户）：
- *   对**全量节点**做精判断（依据 point + aliases 能指 + questions；允许同义、
- *   简称、换表述、话题描述——能指词面命中不是必要条件；一次可命中多个；拿不准
- *   不输出，宁漏勿误）。
- *   多引用漏判静默接受（宁漏勿误：漏了无痛，用户以后会再引用）。
- *
- * @param {object} input { message: string（用户发言）, nodes: [{id, point, aliases?, questions?}] }
- * @param {object} deps { callLLM 必填, maxTokens?, attempts?, log? }
- * @returns {Promise<{hits: Array<string>, attempts: number}>}
- *   hits：命中的节点 id（可多个/可为空）
- * @throws 内容缺省 / 未注入 callLLM → TypeError；重试耗尽仍无有效判定 → Error
- */
-export async function resolveReferences(input, deps = {}) {
-  const message = String(input?.message || '').trim()
-  if (!message) throw new TypeError('resolveReferences: 需要用户发言（message）')
-  const nodes = Array.isArray(input?.nodes) ? input.nodes : []
-  if (typeof deps.callLLM !== 'function') {
-    throw new TypeError('resolveReferences: 必须注入 callLLM(prompt, maxTokens)')
-  }
-  const { callLLM, maxTokens = 8192, attempts = MAX_ATTEMPTS, log = () => {} } = deps
-  const basePrompt = buildReferencePrompt({ message, nodes })
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    const prompt = attempt === 0
-      ? basePrompt
-      : `${basePrompt}\n\n上一次输出未通过校验。请重新输出：只给最终一行 JSON，不要任何推理或额外文字。`
-    const text = await callLLM(prompt, maxTokens)
-    const out = String(text || '').trim()
-    if (/^⚠️/.test(out)) {
-      if (attempt === attempts - 1) throw new Error(`resolveReferences LLM 返回失败串：${out.slice(0, 60)}`)
-      continue
-    }
-    const parsed = parseReferenceResult(out)
-    if (parsed) {
-      log(`  ✓ 引用解析（attempt ${attempt + 1}，全量 ${nodes.length} 节点）：命中 ${parsed.hits.length} 个节点`)
-      return { hits: parsed.hits, attempts: attempt + 1 }
-    }
-    log(`  ⚠️ 引用解析第 ${attempt + 1} 次校验未通过（${out.slice(0, 60)}），重试...`)
-  }
-  throw new Error(`resolveReferences ${attempts} 次尝试后仍无有效判定`)
 }
 
 // ───────────────────────── 4.5 衍生关联（对话连续性的拓扑边） ─────────────────────────

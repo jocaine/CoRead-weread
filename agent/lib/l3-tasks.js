@@ -725,7 +725,7 @@ export function buildAggregateMessage({ draft, reports = [], search = '' }) {
     '用户试着概括机制或复述理解时，优先把他抓到的关系讲具体，开头可以直接描述这段关系怎样运作。不要先建议换词、把话收一收、宣布概括太粗，再开始答题。必要的条件随相关机制一起说明。例如用户问“只奖励销售额，售后就容易变差吗？”可以答：“有这个可能。签单当天就算业绩，退货却可能在下个月。要是退货也会扣回这笔奖金，销售员签单时会多想什么？”用户若接着问“会多想什么”，就直接解释他为什么会更在意客户买得合不合适。涉及关键错误前提时及时说清事实与依据。',
     '让用户读完能对这个问题判断得更准。',
     '',
-    '【草稿的链是假设，不是判决】先核对草稿是否忠实回应本轮问题，再检验证据。站得住就顺着写；哪一环站不住就改哪一环，缺一环就补一环；总判断被事实推翻就换总判断。每一步接住上一步正在解决的问题，允许比较多种解释或分别讨论不同观点，不强求单一结论。开头直接回应困惑，结尾在答够时停止，不强制立判断和重申判断；不许说"两类"列五类。',
+    '【草稿的链是假设，不是判决】先核对草稿是否忠实回应本轮问题，再检验证据。站得住就顺着写；哪一环站不住就改哪一环，缺一环就补一环；总判断被事实推翻就换总判断。每一步接住上一步正在解决的问题，允许比较多种解释或分别讨论不同观点，不强求单一结论。开头直接回应困惑并给出判断，再展开理由；结尾在答够时停止，不强制重申判断；不许说"两类"列五类。',
     '',
     '【材料各有用途，不是清单】已核实材料可以支撑或推翻判断，旧思考记录也可用具体例子、类比或区分帮助解释某一步，不要求它增加事实证据。跟本题理解无关的不写；搜索材料用了才打 [编号]。事实跟原来的推理冲突时，先信事实再改推理——年份、条文、数字、谁做的，核实过的材料明确写了的按材料，不许为了保住原结论把事实说小；反过来，材料只是补充/旁证、不足以推翻判断时，不要因为"搜到了"就改结论。',
     '',
@@ -767,7 +767,7 @@ export function buildAggregateMessage({ draft, reports = [], search = '' }) {
   lines.push(
     '用户问到的每一面，只要材料撑得住就要有回应。用户表示没听懂、要求重讲或概览时，重新解释本轮所问，可以重讲必要的关系，不因前面讲过就跳过，也不另起无关话题。引用旧讨论的内容可以，别加引号当成我们说过的话，记录里没有的旧讨论内容一个字都不许补。本轮确有新判断时，要区分旧说法和本轮判断。',
     '',
-    '直接输出正文：不要写"根据史料记录""综合以上"，不要输出 JSON，也不要写"以下是回答"。按【相处规则】说话，不要写成一条条的栏目或清单——步骤之间要连成话，不是列条目。若用户正试着解释一个现象，先回应他问的判断，并讲清最关键的联系。接着选一个对他的解释有区分力的变化：只改变眼前例子的一项条件，请他推想结果。这轮就停在他能接手的地方，把这个变化的答案留给他。若他在求事实、要完整解释、已经问过答案或表示没懂，就直接答清。',
+    '直接输出正文：不要写"根据史料记录""综合以上"，不要输出 JSON，也不要写"以下是回答"。按系统提示词里的相处规则说话，不要写成一条条的栏目或清单——步骤之间要连成话，不是列条目。若用户正试着解释一个现象，先回应他问的判断，并讲清最关键的联系。接着选一个对他的解释有区分力的变化：只改变眼前例子的一项条件，请他推想结果。这轮就停在他能接手的地方，把这个变化的答案留给他。若他在求事实、要完整解释、已经问过答案或表示没懂，就直接答清。',
   )
   return lines.join('\n')
 }
@@ -851,7 +851,7 @@ export function renumberCitations(text, items = []) {
  *   nodeOf(id) / parentsOf(id)  图查询（parentsOf = user 入边的 from）
  *   complete({kind, system, messages, maxTokens, temperature}) → Promise<string>
  *   stream({kind, messages})   → AsyncGenerator<{chunk, accumulated}>
- *   judgeSystem                 判定纪律那一段（②③⑤ 用；身份由本模块自己追加，R1/R4 用默认阅读助手 system）
+ *   judgeSystem                 判定纪律那一段（R1 放进 user 消息；②③⑤ 放进 system）。R1 不单独传 system，和 R4 共用默认的 AGENT.md
  *   checkStop()                 用户点停止时抛错（R1~R3 之间也要能停）
  *   log(msg)                    控制台留痕
  *   onEvent(evt)                全过程事件（调试用；形状见 lib/l3-trace.js）。抛错会被吃掉，
@@ -863,10 +863,6 @@ export function renumberCitations(text, items = []) {
 export async function* runTasksPipeline(deps = {}) {
   const {
     hist = [], persona = '', anchored = '',
-    // 相处规则（2026-10-27）：**只给终稿用，不给 R1**（用户明确定：大纲只管列判断）。
-    // 原来它被包在 persona 的【背景档案】里，那块的抬头写着"只用于理解背景、不得转述或引用"，
-    // 于是"照这个做"的要求被"这只是一份资料"的定性压掉了。现在单独一条、紧贴提问。
-    agreement = '',
     // 当前提问 = 用户这一轮真的问的那句（**不是**节点里那条旧问题）。整套课题都锚在它上面。
     question: curQuestion = '',
     retrievalQuery = '',
@@ -935,14 +931,17 @@ export async function* runTasksPipeline(deps = {}) {
   const readerTurn = assignment ? anchored + '\n\n' + assignment : anchored
   if (assignment) emit({ type: 'note', text: assignment })
   const tDraft = Date.now()
+  // 2026-12-16 用户定：R1 不单独传 system，直接沿用 R4 的系统提示词（AGENT.md）。
+  // 角色与输出格式要求移到 user 消息里；这样 R1 写下的「系统提示词 + 历史」前缀
+  // R4 当轮可以继续命中，同一条历史不用维护两套缓存。R4 的消息是另拼的，不会带上这段角色提示。
+  const draftBrief = [judgeSystem, ROLE_DRAFT, buildDraftBrief()].filter(Boolean).join('\n\n')
   try {
     const draftRequest = {
       kind: '课题草稿',
-      system: asSystem(judgeSystem, ROLE_DRAFT),
       messages: [
         ...hist,
         { role: 'user', content: persona },
-        { role: 'user', content: buildDraftBrief() },
+        { role: 'user', content: draftBrief },
         { role: 'user', content: readerTurn },
       ],
       // 在现有草稿格式下试用深度思考，只把模型最终写出的草稿交给后续步骤。
@@ -1264,14 +1263,10 @@ export async function* runTasksPipeline(deps = {}) {
   // 想说"它为什么这么答"，得能看见它当时看到的是什么。
   const r4Message = buildAggregateMessage({ draft: { raw: initial }, reports: finalReports, search: searchText })
   emit({ type: 'aggregate', message: r4Message })
-  const agree = String(agreement || '').trim()
   full = yield* relay([
     ...hist,
     { role: 'user', content: persona },
     { role: 'user', content: r4Message },
-    // 相处规则紧贴提问：模型对末尾更敏感（prompt-craft），而这一块要的是"照这个说"，
-    // 不是"了解这个人"。夹在材料和提问之间，是它唯一该在的位置。
-    ...(agree ? [{ role: 'user', content: agree }] : []),
     { role: 'user', content: readerTurn },
   ])
   log(`终稿 ${full.length} 字（草稿 + ${finalReports.length} 份回归汇总）`)
