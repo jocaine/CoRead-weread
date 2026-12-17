@@ -1,6 +1,6 @@
 {
   "name": "coread",
-  "version": "2.0.2",
+  "version": "2.0.4",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,7 +10,7 @@
     "start": "bash -c \"node receiver/index.js & node --env-file-if-exists=data/config/env agent/index.js & wait\"",
     "test": "npm --prefix agent run test:once",
     "test:agent": "npm --prefix agent run test:once",
-    "test:ext": "node extension/test/translate-protocol.test.mjs && node extension/test/reader-anchor.test.mjs && node extension/test/reader-context.test.mjs && node extension/test/reader-position.test.mjs && node extension/test/reader-links.test.mjs && node --test extension/test/reader-format.test.mjs && node --test extension/test/reader-search.test.mjs && node --test extension/test/voice-quote-match.test.mjs && node --test extension/test/voice-quote-wiring.test.mjs && node --test extension/test/voice-quote-trigger.test.mjs && node --test extension/test/quote-reference-display.test.mjs && node --test extension/test/desktop-update.test.mjs",
+    "test:ext": "node extension/test/translate-protocol.test.mjs && node extension/test/reader-anchor.test.mjs && node extension/test/reader-context.test.mjs && node extension/test/reader-position.test.mjs && node extension/test/reader-links.test.mjs && node --test extension/test/reader-format.test.mjs && node --test extension/test/reader-search.test.mjs && node --test extension/test/voice-quote-match.test.mjs && node --test extension/test/voice-quote-wiring.test.mjs && node --test extension/test/voice-quote-trigger.test.mjs && node --test extension/test/quote-reference-display.test.mjs && node --test extension/test/desktop-update.test.mjs && node --test extension/test/publish-release-map.test.mjs",
     "backup:chat": "node agent/scripts/backup-chat.mjs",
     "diag:wal": "node agent/scripts/chat.db.diag-wal.mjs"
   }

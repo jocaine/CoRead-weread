@@ -18,6 +18,7 @@ const updateDownload = document.getElementById('update-download')
 const updateDownloadStatus = document.getElementById('update-download-status')
 const updateOpen = document.getElementById('update-open')
 const { os } = await chrome.runtime.getPlatformInfo()
+const extensionVersion = chrome.runtime.getManifest().version
 
 const since = new URLSearchParams(location.search).get('since')
 const notes = since && /^\d+\.\d+\.\d+$/.test(since)
@@ -120,7 +121,10 @@ if (os !== 'win') {
     if (!desktop || !release) return
     const update = selectDesktopUpdate(release, desktop)
     if (!update) {
-      updateStatus.textContent = 'Windows 程序已是最新版。'
+      const installed = desktop.desktopVersion
+      updateStatus.textContent = compareVersions(installed, release.version) > 0
+        ? 'Windows 程序 ' + installed + ' 比当前插件 ' + extensionVersion + ' 配套的 ' + release.version + ' 更新；若要同步，请更新插件。'
+        : 'Windows 程序 ' + installed + ' 与当前插件 ' + extensionVersion + ' 配套。'
       return
     }
     if (updateDownload.dataset.version && updateDownload.dataset.version !== update.version) {
@@ -128,7 +132,9 @@ if (os !== 'win') {
       updateOpen.hidden = true
     }
     updateDownload.textContent = '下载更新（' + formatSize(update.size) + ' MB）'
-    updateStatus.textContent = (update.installed ? '可更新到 ' : '本机版本无法识别，可下载最新版 ') + update.version + '。'
+    updateStatus.textContent = update.installed
+      ? '当前插件 ' + extensionVersion + ' 配套 Windows 程序 ' + update.version + '，本机是 ' + desktop.desktopVersion + '。'
+      : '当前插件 ' + extensionVersion + ' 配套 Windows 程序 ' + update.version + '；本机版本无法识别，可下载这个版本。'
     updateSection.hidden = false
   }
 
@@ -137,7 +143,7 @@ if (os !== 'win') {
     checkUpdate.disabled = true
     updateStatus.textContent = '正在检查 Windows 更新…'
     try {
-      release = await fetchDesktopRelease()
+      release = await fetchDesktopRelease(extensionVersion)
       showUpdate()
     } catch {
       release = null
@@ -156,7 +162,7 @@ if (os !== 'win') {
     try {
       let manifest
       try {
-        manifest = await fetchDesktopRelease()
+        manifest = await fetchDesktopRelease(extensionVersion)
       } catch {
         installStatus.textContent = '暂时无法获取下载信息，请检查网络后重试。'
         return

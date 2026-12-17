@@ -1,8 +1,8 @@
-# 推 tag 就自动发版：打包便携包 → 上传国内下载源（先 ZIP，后 latest.json）→ 建 Release → 传附件
+# 推 tag 就自动发版：打包便携包 → 上传国内下载源（先 ZIP，再按扩展版本的配套清单，最后 latest.json）→ 建 Release → 传附件
 #
 # 用法：改完 Windows 后台的版本号（receiver/package.json），然后
-#     git commit -am "release: v2.0.2"
-#     git tag v2.0.2
+#     git commit -am "release: v2.0.4"
+#     git tag v2.0.4
 #     git push origin main --tags
 # 剩下的这里全自动做掉。
 #

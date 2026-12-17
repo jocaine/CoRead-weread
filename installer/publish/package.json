@@ -2,7 +2,7 @@
   "name": "coread-publish",
   "private": true,
   "type": "module",
-  "description": "发版时把便携包和 latest.json 上传到阿里云 OSS；只在 CI 里用，不进用户包",
+  "description": "发版时把便携包、按扩展版本区分的配套清单和 latest.json 上传到阿里云 OSS；只在 CI 里用，不进用户包",
   "dependencies": {
     "ali-oss": "^6.23.0"
   }

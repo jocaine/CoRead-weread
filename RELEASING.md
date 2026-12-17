@@ -36,7 +36,7 @@
 ## 推荐流程：推 tag 自动发版
 
 ```powershell
-# 1. 改 extension/manifest.json 里的 version，比如 0.3.0 → 0.3.1
+# 1. 改版本号：扩展是 extension/manifest.json 的 version，Windows 后台是 receiver/package.json 的 version（最后一段必须为偶数，且 tag 要等于 v + 后台版本）
 # 2. 提交
 git commit -am "release: v0.3.1"
 # 3. 打 tag 并推送
@@ -46,7 +46,7 @@ git push origin main --tags
 ```
 
 推上去之后 `.github/workflows/release.yml` 会自动：
-打包便携包 → 校验 tag 与后台版本一致 → 上传国内下载源（先 ZIP，最后覆盖 `latest.json`）→ 建 Release → 上传 zip。
+打包便携包 → 校验 tag 与后台版本一致 → 上传国内下载源（先 ZIP，再 `releases/extensions/<扩展版本>.json`，最后覆盖 `latest.json`）→ 建 Release → 上传 zip。
 
 ### 国内下载源（阿里云 OSS）
 
@@ -54,13 +54,16 @@ git push origin main --tags
 
 ```
 https://coread.oss-cn-beijing.aliyuncs.com/releases/latest.json
+https://coread.oss-cn-beijing.aliyuncs.com/releases/extensions/<扩展版本>.json
 https://coread.oss-cn-beijing.aliyuncs.com/releases/CoRead-<后台版本>-portable.zip
 ```
 
+- **每个扩展版本配哪个 Windows 程序**：新版扩展（2.0.2 起）拿自己 `extension/manifest.json` 里的 `version`，去读 `releases/extensions/<该版本>.json`。这份配套清单是 `{ "extensionVersion": "...", "desktop": { version, file, size, sha256 } }`，`desktop.version` 就是这次发版的 Windows 后台版本。扩展据此只下载与自己配套的后台版本，不会因为 `latest.json` 更新而被推着升级到不配套的新后台。旧版扩展只认 `latest.json`，所以 `latest.json` 继续保留为“最新 Windows 程序”清单。两个 JSON 清单都以 `Cache-Control: no-store` 上传；ZIP 按版本命名、长缓存，从不覆盖。
+- 同一个扩展版本以后又配了更新的 Windows 程序时，会覆盖它那份 `extensions/<扩展版本>.json`；别的扩展版本各自的清单不动。
 - 上传脚本：`installer/publish/index.mjs`（CI 里先 `npm ci --prefix installer/publish`）。它只在发版时用，不进用户包。
 - 本地验证清单生成（不上传）：`node installer/publish/index.mjs --dry-run`。
 - 需要的 GitHub Repository Secrets：`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_BUCKET`（`coread`）、`OSS_REGION`（`cn-beijing` 或 `oss-cn-beijing`）。
-- Bucket 必须是**公共读**，否则扩展读到 403。`latest.json` 以 `Cache-Control: no-store` 上传；ZIP 按版本命名、长缓存，从不覆盖。
+- Bucket 必须是**公共读**，否则扩展读到 403。
 - 换域名/换存储时，要同步改 `extension/desktop-update.js` 里的下载源和 `extension/manifest.json` 的 `host_permissions`。
 
 ---

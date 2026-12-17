@@ -1,10 +1,15 @@
 // Windows 桌面程序（后台）的下载源与版本清单。
 //
 // 为什么不再用 GitHub：国内直连 github.com / api.github.com 经常不通。发版时由
-// .github/workflows/release.yml 把便携包和 latest.json 传到阿里云 OSS；扩展只认
-// 下面这个域名。换域名或换存储时改这里，并同步 manifest.json 的 host_permissions。
+// .github/workflows/release.yml 把便携包、按扩展版本分开的配套清单和 latest.json
+// 传到阿里云 OSS；扩展只认下面这个域名。换域名或换存储时改这里，并同步
+// manifest.json 的 host_permissions。
+//
+// “每个扩展版本配哪个 Windows 程序”存在 releases/extensions/<扩展版本>.json，
+// 扩展拿自己 manifest 的版本号去取对应的那一份。这样 Windows 程序继续发新版时，
+// 已有配套清单的扩展仍然只会看到自己配套的那个版本；只有它那份清单被更新才变化。
+// 只认 latest.json 的旧版扩展（2.0.1 及更早）仍由 latest.json 得到最新 Windows 程序。
 const releaseBase = 'https://coread.oss-cn-beijing.aliyuncs.com/releases/'
-const releaseManifestUrl = releaseBase + 'latest.json'
 const versionPattern = /^\d+\.\d+\.\d+$/
 const sha256Pattern = /^[0-9a-f]{64}$/
 
@@ -21,7 +26,7 @@ export function compareVersions(first, second) {
 }
 
 /**
- * 校验 latest.json 并顺手算出下载地址。
+ * 校验一份 Windows 程序发布信息并顺手算出下载地址。
  *
  * 为什么校验这么严：下载地址来自一个公开文件，随后会交给浏览器去下载。任何字段
  * 不合格都宁可显示“检查失败”，也不去下载一个来路不明的链接。
@@ -45,8 +50,35 @@ export function selectDesktopUpdate(release, desktop) {
   return { ...manifest, installed: versionPattern.test(installed) }
 }
 
-export async function fetchDesktopRelease() {
-  const response = await fetch(releaseManifestUrl, { cache: 'no-store', signal: AbortSignal.timeout(8000) })
-  if (!response.ok) throw new Error('无法读取发布清单')
-  return parseDesktopRelease(await response.json())
+// 某个扩展版本对应的配套清单地址：releases/extensions/<扩展版本>.json
+export function extensionReleaseUrl(extensionVersion) {
+  const version = String(extensionVersion || '')
+  if (!versionPattern.test(version)) throw new Error('扩展版本号不合法')
+  return releaseBase + 'extensions/' + version + '.json'
+}
+
+/**
+ * 校验“扩展版本 → Windows 程序发布信息”的配套清单。
+ *
+ * 清单内容：
+ *   { "extensionVersion": "2.0.2", "desktop": { "version": "2.0.4", ... } }
+ * 其中 desktop 的字段与 latest.json 相同。必须与当前扩展版本一致，
+ * 防止 OSS 上文件放错或缓存串了版本。
+ */
+export function parseExtensionRelease(value, extensionVersion) {
+  const expected = String(extensionVersion || '')
+  const actual = String(value?.extensionVersion || '')
+  if (!versionPattern.test(expected)) throw new Error('扩展版本号不合法')
+  if (!versionPattern.test(actual)) throw new Error('扩展配套清单里读不到前端版本号')
+  if (actual !== expected) throw new Error('扩展配套清单对应的不是当前扩展版本')
+  return { extensionVersion: actual, desktop: parseDesktopRelease(value?.desktop) }
+}
+
+export async function fetchDesktopRelease(extensionVersion) {
+  const response = await fetch(extensionReleaseUrl(extensionVersion), {
+    cache: 'no-store',
+    signal: AbortSignal.timeout(8000),
+  })
+  if (!response.ok) throw new Error('无法读取当前扩展版本的配套清单')
+  return parseExtensionRelease(await response.json(), extensionVersion).desktop
 }
