@@ -175,13 +175,22 @@ try {
 }
 Step "已解压到临时目录"
 
+# 2026-12 起便携包 zip 里多了一层顶层文件夹 CoRead-<版本>\（用户解压时得到一个文件夹，而不是散落一桌的文件）。
+# 这里同时认两种形状：新包 = $tmp\CoRead-<版本>\internal\...；2.0.6 及更早的老包 = $tmp\internal\...。
+# 找到真正的「包根」后，后面所有源文件路径都从 $pkgRoot 取；$tmp 只负责解压与收尾清理。
+$pkgRoot = $tmp
+if (-not (Test-Path -LiteralPath (Join-Path $pkgRoot 'internal\tray.ps1'))) {
+  $topDirs = @(Get-ChildItem -LiteralPath $tmp -Directory -Force -EA SilentlyContinue)
+  if ($topDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $topDirs[0].FullName 'internal\tray.ps1'))) { $pkgRoot = $topDirs[0].FullName }
+}
+
 # ── 4. 校验解压结果像个 CoRead 包，并读出新版本号 ─────────────────────
 foreach ($need in @('internal\tray.ps1', 'extension\manifest.json', 'Start-CoRead.vbs')) {
-  if (-not (Test-Path -LiteralPath (Join-Path $tmp $need))) {
+  if (-not (Test-Path -LiteralPath (Join-Path $pkgRoot $need))) {
     Fail "这个 zip 不像是 CoRead 便携包（缺少 $need）。`n  请确认下载的是 CoRead-<版本>-portable.zip。"
   }
 }
-$newVer = Get-PkgVersion $tmp
+$newVer = Get-PkgVersion $pkgRoot
 if (-not $newVer) { Fail "新包里读不到版本号，中止。" }
 Say "新版本：$newVer"
 if ($curVer -and $newVer -eq $curVer) { Say "  （和当前版本号一样：这会是一次同版本覆盖）" }
@@ -270,17 +279,17 @@ foreach ($f in ($PROG_ROOT_FILES + $OBSOLETE_ROOT_FILES)) {
   if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Force }
 }
 foreach ($d in $PROG_DIRS) {
-  $src = Join-Path $tmp $d
+  $src = Join-Path $pkgRoot $d
   $dst = Join-Path $root $d
   if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force }
   else { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
 }
 foreach ($f in $PROG_ROOT_FILES) {
-  $src = Join-Path $tmp $f
+  $src = Join-Path $pkgRoot $f
   if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $root $f) -Force }
 }
 # 用户数据：只在不存在的补空壳，绝不往里写、绝不删
-$dataSrc = Join-Path $tmp 'data'
+$dataSrc = Join-Path $pkgRoot 'data'
 if (-not (Test-Path -LiteralPath (Join-Path $root 'data'))) {
   New-Item -ItemType Directory -Path (Join-Path $root 'data') -Force | Out-Null
   if (Test-Path -LiteralPath (Join-Path $dataSrc 'README.txt')) {
@@ -312,19 +321,19 @@ function Get-ContentHash([string]$file) {
 Say "`n[5/6] 核对安装文件是否与更新包一致…"
 $packageFiles = New-Object System.Collections.Generic.List[string]
 foreach ($d in $PROG_DIRS) {
-  $src = Join-Path $tmp $d
+  $src = Join-Path $pkgRoot $d
   if (-not (Test-Path -LiteralPath $src)) { continue }
   foreach ($f in @(Get-ChildItem -LiteralPath $src -Recurse -File -Force)) {
-    $packageFiles.Add($f.FullName.Substring($tmp.Length + 1))
+    $packageFiles.Add($f.FullName.Substring($pkgRoot.Length + 1))
   }
 }
 foreach ($f in $PROG_ROOT_FILES) {
-  if (Test-Path -LiteralPath (Join-Path $tmp $f)) { $packageFiles.Add($f) }
+  if (Test-Path -LiteralPath (Join-Path $pkgRoot $f)) { $packageFiles.Add($f) }
 }
 $badFiles = @()
 $verifiedCount = 0
 foreach ($rel in $packageFiles) {
-  $src = Join-Path $tmp $rel
+  $src = Join-Path $pkgRoot $rel
   $dst = Join-Path $root $rel
   if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) { $badFiles += $rel; continue }
   # 比较文件内容，不能只看文件存在或版本号；同版本覆盖也能明确确认安装结果。

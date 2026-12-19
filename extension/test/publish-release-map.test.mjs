@@ -42,19 +42,26 @@ test('signReleaseText 对清单原始 UTF-8 文本做 RSA-SHA256 签名：私钥
   assert.throws(() => signReleaseText(text, publicKey))
 })
 
-test('发版工作流：一次发版打两个包（便携包 + 商店扩展包），两个 zip 各自成为 Actions 产物，GitHub Release 只挂便携包', () => {
+test('发版工作流：一次发版打两个包，两个 zip 直接挂 Release 附件；不再上传会二次套壳的 Actions artifacts', () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
   const wf = fs.readFileSync(path.join(root, '.github', 'workflows', 'release.yml'), 'utf8')
   assert.match(wf, /node installer\/pack-store-extension\.cjs/, '工作流要在便携包之后打商店扩展包')
-  assert.match(wf, /name: browser-store-extension/, '商店扩展包要有自己的 Actions 产物名')
-  assert.match(wf, /installer\/build\/out\/\*-browser-store\.zip/)
-  assert.match(wf, /installer\/build\/out\/\*-portable\.zip/)
-  assert.doesNotMatch(wf, /files: installer\/build\/out\/\*\.zip/, 'GitHub Release 不能把商店包也挂给普通用户')
-  // 商店扩展包脚本不再限定"末位奇数"：扩展版本按正常规则进位（可能是偶数，比如现在的 2.0.2）
+  assert.doesNotMatch(wf, /upload-artifact/, '不能再把 zip 传成 Actions artifact（下载时会多套一层 zip）')
+  // 两个建 Release 的步骤（有版本说明 / 通用说明）都把 build\out 下所有 zip 挂成附件
+  const filesLines = wf.match(/^\s*files: installer\/build\/out\/.*$/gm) || []
+  assert.equal(filesLines.length, 2, '两个 Release 步骤都要挂附件')
+  for (const line of filesLines) assert.match(line, /files: installer\/build\/out\/\*\.zip$/, '应挂上全部 zip（便携包 + 商店包）')
+  // 商店扩展包脚本不再限定"末位奇数"：扩展版本按正常规则进位（可能是偶数）
   const store = fs.readFileSync(path.join(root, 'installer', 'pack-store-extension.cjs'), 'utf8')
   assert.doesNotMatch(store, /13579/, '不能再限定扩展版本末位为奇数')
   assert.match(store, /扩展版本必须是三段数字/)
+  assert.match(store, /CreateFromDirectory/, '商店包保持平铺（manifest.json 在 zip 根），商店才认')
   const local = path.join(root, 'installer', 'Build-Release.cmd')
   assert.equal(fs.existsSync(local), true, '本地一次打两个包的入口要在')
   assert.equal(fs.readFileSync(local).some(b => b > 0x7f), false, 'Build-Release.cmd 必须纯 ASCII')
+  // 便携包 zip 必须带顶层文件夹 CoRead-<版本>（用户解到 D:\ 得到的是一个文件夹，不是一堆散文件）
+  const pack = fs.readFileSync(path.join(root, 'installer', 'pack-portable-zip.ps1'), 'utf8')
+  assert.match(pack, /\$zipRoot = "CoRead-\$ver"/, '便携包 zip 要套顶层文件夹 CoRead-<版本>')
+  const update = fs.readFileSync(path.join(root, 'installer', 'launcher', 'update.ps1'), 'utf8')
+  assert.match(update, /\$pkgRoot = \$tmp/, '更新器要同时认新包（顶层文件夹）与老包（平铺）两种形状')
 })

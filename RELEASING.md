@@ -52,10 +52,14 @@ git push origin main --tags
 
 | 文件 | 是什么 | 去向 |
 |---|---|---|
-| `CoRead-<后台版本>-portable.zip` | 给用户的 Windows 便携包（后端 + 一份 `extension\` 目录） | 上传 OSS；作为 GitHub Release 附件 |
-| `CoRead-<扩展版本>-browser-store.zip` | 给 Chrome / Edge 商店送审的纯扩展包（约 3 MB，`node installer\pack-store-extension.cjs` 生成） | 只存为名为 `browser-store-extension` 的 Actions 产物（14 天）；不上 OSS、不进自动更新；Release 只挂便携包，免得用户下错 |
+| `CoRead-<后台版本>-portable.zip` | 给用户的 Windows 便携包（后端 + 一份 `extension\` 目录）。**zip 里套了一层顶层文件夹 `CoRead-<后台版本>\`**：解到 D:\ 得到的是 D:\CoRead-<后台版本>\ 一个文件夹，不是散落一桌的文件 | 上传 OSS；作为 GitHub Release 附件 |
+| `CoRead-<扩展版本>-browser-store.zip` | 给 Chrome / Edge 商店送审的纯扩展包（约 3 MB，`node installer\pack-store-extension.cjs` 生成）。**保持平铺**（manifest.json 必须在 zip 根，套文件夹商店不认），它是直接上传商店用的，不需要解压 | 作为 GitHub Release 附件；不上 OSS、不进自动更新 |
 
-**本地拿到这两个包**：Actions 是在 GitHub 的机器上打的，产物**不会自动回到本机**的 `installer\build\out\`。三条路：① 那次运行的 Actions Artifacts 里下载（`portable-zip` 与 `browser-store-extension` 各一个）；② GitHub Release 页下载便携包；③ 直接在本机双击 `installer\Build-Release.cmd`（等价于 `powershell -ExecutionPolicy Bypass -File installer\pack-portable-zip.ps1` 加 `node installer\pack-store-extension.cjs`，可追加 `-NodeDir <目录>` 等参数），产物落在 `installer\build\out\`。扩展版本号只要求三段数字（`x.y.z`），不再要求末位为奇数。
+**两个 zip 都直接挂 GitHub Release 附件，不再传 Actions Artifacts（2026-12 起）**：GitHub 下载 artifact 时总会再套一层 zip，用户拿到"压缩包里还有一个压缩包"会懵。Release 页下载下来就是原始 zip。
+
+**本地拿到这两个包**：Actions 是在 GitHub 的机器上打的，产物**不会自动回到本机**的 `installer\build\out\`。两条路：① GitHub Release 页直接下载两个附件（都是原始 zip，不需要登录）；② 本机双击 `installer\Build-Release.cmd`（等价于 `powershell -ExecutionPolicy Bypass -File installer\pack-portable-zip.ps1` 加 `node installer\pack-store-extension.cjs`，可追加 `-NodeDir <目录>` 等参数），产物落在 `installer\build\out\`。扩展版本号只要求三段数字（`x.y.z`）。
+
+**更新器同时认两种 zip 形状**：新包（带顶层 `CoRead-<版本>\` 文件夹）与 2.0.6 及更早的老包（平铺）。但老包里的**旧更新器**只认平铺的 zip——从 2.0.6 及更早版本升到带顶层文件夹的新版时，用户需要手动解压新 zip、得到 `CoRead-<版本>` 文件夹，再把旧目录的 `data\` 整个搬进去（旧程序目录可删）。
 
 ### 国内下载源（阿里云 OSS）
 

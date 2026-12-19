@@ -668,12 +668,25 @@ if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Forc
 $zipPath = Join-Path $OutDir "CoRead-$ver-portable.zip"
 Remove-Item $zipPath -Force -EA SilentlyContinue
 
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-# 用 ZipFile.CreateFromDirectory，它会写正斜杠；中文文件名在 UTF-8 条目名里也正常
-[System.IO.Compression.ZipFile]::CreateFromDirectory(
-  $StageDir, $zipPath,
-  [System.IO.Compression.CompressionLevel]::Optimal,
-  $false)          # includeBaseDirectory=false：解压出来直接是文件，不套一层
+# 2026-12 起：zip 里统一套一层顶层文件夹 CoRead-<版本>\。
+# 为什么：用户把 zip 解到 D:\ 时得到的应该是 D:\CoRead-<版本>\ 一个文件夹，
+# 而不是 Start-CoRead.vbs / internal\ / extension\ 等一堆文件直接散在 D:\ 根上。
+# 用 ZipArchive 手写前缀（不换 StageDir：后面的明细校验与说明还要用这个暂存目录）。
+$zipRoot = "CoRead-$ver"
+$archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+  $null = $archive.CreateEntry("$zipRoot/")
+  foreach ($d in @(Get-ChildItem -LiteralPath $StageDir -Recurse -Directory -Force)) {
+    $rel = $d.FullName.Substring($StageDir.Length + 1).Replace('\', '/')
+    $null = $archive.CreateEntry("$zipRoot/$rel/")
+  }
+  foreach ($f in @(Get-ChildItem -LiteralPath $StageDir -Recurse -File -Force)) {
+    $rel = $f.FullName.Substring($StageDir.Length + 1).Replace('\', '/')
+    $null = [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $f.FullName, "$zipRoot/$rel", [System.IO.Compression.CompressionLevel]::Optimal)
+  }
+} finally { $archive.Dispose() }
 
 $rawSize = (Get-ChildItem $StageDir -Recurse -File | Measure-Object Length -Sum).Sum
 $zipSize = (Get-Item $zipPath).Length
@@ -689,7 +702,11 @@ Write-Step ("解压后 " + [math]::Round($rawSize / 1MB, 1) + " MB  →  zip " +
 #   报"zip 里缺 13 个关键文件"——实际包是好的，只是字符串没对上。
 #   修法：比较前把两边都归一化成反斜杠，与 PS 版本无关。
 $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
-$names = $zip.Entries | ForEach-Object { $_.FullName.Replace('/', '\') }
+$names = @($zip.Entries | ForEach-Object { $_.FullName.Replace('/', '\') })
+# 顶层只允许有 CoRead-<版本>\ 这一个文件夹（用户解压出来得到的是一个文件夹，不是散在目标目录里的一堆文件）
+$outside = @($names | Where-Object { $_ -ne ($zipRoot + '\') -and -not $_.StartsWith($zipRoot + '\') })
+if ($outside.Count -gt 0) { $zip.Dispose(); Fail ("zip 顶层出现了包根之外的东西：" + (($outside | Select-Object -First 3) -join '、')) }
+$names = @($names | ForEach-Object { if ($_.StartsWith($zipRoot + '\')) { $_.Substring($zipRoot.Length + 1) } else { $_ } })
 Write-Host "`n--- zip 校验 ---"
 $need = @(
   # 用户直接面对的（入口现在是 .vbs，在 internal 下；包根只有说明文件）
