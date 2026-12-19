@@ -14,7 +14,11 @@
 // 发布签名：私钥从 RELEASE_SIGNING_PRIVATE_KEY（GitHub Secret）或 --key <pem 路径> 读，
 // 只用于给清单签名，绝不上传、不打印。对应公钥内置在扩展里（extension/release-public-key.js）。
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { createHash, createPrivateKey, createPublicKey, sign as signWithKey } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { portablePackageName } from '../../extension/desktop-update.js'
@@ -95,24 +99,126 @@ async function buildManifest() {
   }
 }
 
+// ── 增量更新（2026-12）────────────────────────────────────────────────
+// 每次发版都把「目标程序文件清单」放进 packages/<版本>.json（files：相对路径 → {size, sha256}，与清单同一把签名）。
+// 同时和上一个已发布版本做差：只把新增/变化的文件打成一个小的 delta zip（保留相对路径），
+// 把 { from: 旧版本, file, size, sha256 } 写进发布清单的 delta 字段。更新器拿本机版本对 from，对上就下差量包。
+const PROG_DIRS = ['internal', 'extension', 'assets', 'builtin']
+const PROG_ROOT_FILES = ['Start-CoRead.vbs', 'README-FIRST.txt', 'Update-CoRead.cmd']
+
+function sha256File(file) {
+  return createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+}
+
+function listProgramFiles(rootDir) {
+  const raw = {}
+  for (const dir of PROG_DIRS) {
+    const full = path.join(rootDir, dir)
+    if (!fs.existsSync(full)) continue
+    const walk = (current, relBase) => {
+      for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+        const abs = path.join(current, entry.name)
+        const rel = relBase ? relBase + '/' + entry.name : entry.name
+        if (entry.isDirectory()) walk(abs, rel)
+        else if (entry.isFile()) raw[dir + '/' + rel] = { size: fs.statSync(abs).size, sha256: sha256File(abs) }
+      }
+    }
+    walk(full, '')
+  }
+  for (const name of PROG_ROOT_FILES) {
+    const abs = path.join(rootDir, name)
+    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) raw[name] = { size: fs.statSync(abs).size, sha256: sha256File(abs) }
+  }
+  const sorted = {}
+  for (const key of Object.keys(raw).sort()) sorted[key] = raw[key]
+  return sorted
+}
+
+function findPackageRoot(dir) {
+  if (fs.existsSync(path.join(dir, 'internal', 'tray.ps1'))) return dir
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const sub = path.join(dir, entry.name)
+    if (fs.existsSync(path.join(sub, 'internal', 'tray.ps1'))) return sub
+  }
+  return null
+}
+
+// 生成并上传差量包；返回 { from, file, size, sha256 }，没有差异/没有上一个版本时返回 null。
+// 出错直接抛，由 main() 捕获后只警告：差量发不出去就退回全量更新，不能挡住发版。
+async function buildAndUploadDelta({ client, bucketUrl, manifest, files, stageDir }) {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'coread-delta-'))
+  try {
+    const prevLatest = JSON.parse((await client.get(prefix + 'latest.json')).content.toString('utf8'))
+    const prevVersion = String(prevLatest.version || '')
+    const prevFile = String(prevLatest.file || '')
+    if (!versionPattern.test(prevVersion) || prevVersion === manifest.version) { console.log('差量：没有更早的已发布版本，本次不发差量包'); return null }
+    console.log('差量：基线 = ' + prevVersion + '（' + prevFile + '）')
+    const prevZip = path.join(work, prevFile)
+    const response = await fetch(bucketUrl + '/' + prefix + prevFile)
+    if (!response.ok) throw new Error('下载上一个版本 zip 失败：HTTP ' + response.status)
+    await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(prevZip))
+    const prevExtract = path.join(work, 'prev')
+    fs.mkdirSync(prevExtract, { recursive: true })
+    execFileSync('tar.exe', ['-xf', prevZip, '-C', prevExtract], { stdio: 'inherit' })
+    const prevRoot = findPackageRoot(prevExtract)
+    if (!prevRoot) throw new Error('上一个版本 zip 里找不到包根')
+    const prevFiles = listProgramFiles(prevRoot)
+    const changed = []
+    const removed = []
+    for (const [rel, info] of Object.entries(files)) {
+      const before = prevFiles[rel]
+      if (!before || before.sha256 !== info.sha256) changed.push(rel)
+    }
+    for (const rel of Object.keys(prevFiles)) if (!files[rel]) removed.push(rel)
+    console.log('差量：变化/新增 ' + changed.length + ' 个文件，删除 ' + removed.length + ' 个文件')
+    if (!changed.length && !removed.length) { console.log('差量：新旧程序文件完全一样，不发差量包'); return null }
+    const deltaStage = path.join(work, 'delta')
+    fs.mkdirSync(deltaStage, { recursive: true })
+    for (const rel of changed) {
+      const dst = path.join(deltaStage, ...rel.split('/'))
+      fs.mkdirSync(path.dirname(dst), { recursive: true })
+      fs.copyFileSync(path.join(stageDir, ...rel.split('/')), dst)
+    }
+    const deltaFile = 'CoRead-' + manifest.version + '-delta.zip'
+    const deltaPath = path.join(work, deltaFile)
+    const ps = "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:COREAD_DELTA_STAGE, $env:COREAD_DELTA_ZIP)"
+    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      env: { ...process.env, COREAD_DELTA_STAGE: deltaStage, COREAD_DELTA_ZIP: deltaPath }, stdio: 'inherit',
+    })
+    const stat = fs.statSync(deltaPath)
+    const sha256 = sha256File(deltaPath)
+    const objectName = prefix + deltaFile
+    console.log('上传差量包 ' + objectName + '（' + (stat.size / 1e6).toFixed(2) + ' MB）…')
+    await client.put(objectName, deltaPath, {
+      mime: 'application/zip',
+      headers: { 'Cache-Control': 'public, max-age=31536000, immutable' },
+    })
+    const dhead = await client.head(objectName)
+    const remoteSize = Number(dhead?.res?.headers?.['content-length'])
+    if (remoteSize !== stat.size) throw new Error('差量包上传后大小对不上：本地 ' + stat.size + '，OSS ' + remoteSize)
+    console.log('差量包已上传并核对通过（from ' + prevVersion + '，变化 ' + changed.length + ' 个文件）')
+    return { from: prevVersion, file: deltaFile, size: stat.size, sha256, changed: changed.length, removed: removed.length }
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true })
+  }
+}
+
 async function main() {
   const { zipPath, extensionVersion, manifest } = await buildManifest()
-  const manifestText = JSON.stringify(manifest, null, 2) + '\n'
-  const extensionRelease = buildExtensionRelease(extensionVersion, manifest)
-  const extensionText = JSON.stringify(extensionRelease, null, 2) + '\n'
-  const packageObject = packageManifestObjectName(manifest.version)
-  const extensionObject = extensionReleaseObjectName(extensionVersion)
-  const manifestObject = prefix + 'latest.json'
+  const stageDir = process.env.COREAD_STAGE_DIR || path.join(repoRoot, 'installer', 'build', 'portable')
+  if (!fs.existsSync(path.join(stageDir, 'internal', 'tray.ps1'))) {
+    fail('找不到打包暂存目录（' + stageDir + '，应含 internal\\tray.ps1）。请先跑打包脚本，或设 COREAD_STAGE_DIR。')
+  }
+  const files = listProgramFiles(stageDir)
   console.log('准备发布 ' + manifest.file + '（' + (manifest.size / 1e6).toFixed(1) + ' MB）；扩展 ' + extensionVersion + ' → Windows 程序 ' + manifest.version)
   console.log('sha256 ' + manifest.sha256)
+  console.log('程序文件清单：' + Object.keys(files).length + ' 个文件（将随 packages 清单一起签名）')
   if (dryRun) {
-    console.log('（dry-run：不签名、不上传；下面每份 JSON 都各配一个同名 .sig）')
-    console.log('安装包清单 ' + packageObject + '：')
-    console.log(manifestText.trimEnd())
-    console.log('配套清单 ' + extensionObject + '：')
-    console.log(extensionText.trimEnd())
-    console.log('latest.json：')
-    console.log(manifestText.trimEnd())
+    console.log('（dry-run：不签名、不上传、不生成差量包）')
+    console.log('latest.json / 配套清单的 desktop 字段：')
+    console.log(JSON.stringify(manifest, null, 2))
+    console.log('安装包清单 ' + packageManifestObjectName(manifest.version) + ' = 上面这份 + files（' + Object.keys(files).length + ' 个文件，略）')
     return
   }
 
@@ -128,6 +234,7 @@ async function main() {
   }
   // 阿里云控制台写的“地域”是 cn-beijing；ali-oss 要的是它的地域节点写法 oss-cn-beijing。两种都收。
   const region = String(rawRegion).startsWith('oss-') ? String(rawRegion) : 'oss-' + rawRegion
+  const bucketUrl = 'https://' + bucket + '.' + region + '.aliyuncs.com'
   const { default: OSS } = await import('ali-oss')
   const client = new OSS({ region, accessKeyId, accessKeySecret, bucket, secure: true })
 
@@ -147,6 +254,23 @@ async function main() {
   }
   console.log('ZIP 已上传并核对通过')
 
+  // 差量包（可选）：失败了只警告，这次就只发全量。要赶在写清单之前，清单里的 delta 才有值。
+  let delta = null
+  try {
+    delta = await buildAndUploadDelta({ client, bucketUrl, manifest, files, stageDir })
+  } catch (error) {
+    console.warn('差量包生成/上传失败（本次退回全量更新）：' + ((error && error.message) || error))
+  }
+  if (delta) manifest.delta = { from: delta.from, file: delta.file, size: delta.size, sha256: delta.sha256 }
+
+  const manifestText = JSON.stringify(manifest, null, 2) + '\n'
+  const packageText = JSON.stringify({ ...manifest, files }) + '\n'
+  const extensionRelease = buildExtensionRelease(extensionVersion, manifest)
+  const extensionText = JSON.stringify(extensionRelease, null, 2) + '\n'
+  const packageObject = packageManifestObjectName(manifest.version)
+  const extensionObject = extensionReleaseObjectName(extensionVersion)
+  const manifestObject = prefix + 'latest.json'
+
   // 签名先于清单上传：客户端任何时刻看到新清单时，对应签名必定已经在。反之（清单先到、签名还是旧版）
   // 只会让新客户端验签失败、安全地拒绝更新，但没必要制造那几秒的失败窗口。
   async function putSignature(objectName, text) {
@@ -165,8 +289,8 @@ async function main() {
   }
 
   console.log('上传安装包清单与签名 ' + packageObject + ' …')
-  await putSignature(packageObject, manifestText)
-  await putManifest(packageObject, manifestText)
+  await putSignature(packageObject, packageText)
+  await putManifest(packageObject, packageText)
 
   console.log('上传配套清单与签名 ' + extensionObject + '（扩展 ' + extensionVersion + ' → Windows 程序 ' + manifest.version + '）…')
   await putSignature(extensionObject, extensionText)
@@ -178,8 +302,9 @@ async function main() {
 
   console.log('发布完成：')
   for (const object of [zipObject, packageObject, extensionObject, manifestObject]) {
-    console.log('  https://' + bucket + '.' + region + '.aliyuncs.com/' + object)
+    console.log('  ' + bucketUrl + '/' + object)
   }
+  if (delta) console.log('  ' + bucketUrl + '/' + prefix + delta.file + '（差量包，from ' + delta.from + '）')
 }
 if (import.meta.main) {
   main().catch(error => {

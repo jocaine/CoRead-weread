@@ -26,6 +26,9 @@
 param(
   [Parameter(Mandatory = $true)][string]$Root,
   [string]$Zip = '',
+  # 2026-12 增量更新：-Delta 表示 $Zip 是差量包（CoRead-<版本>-delta.zip，只含相对路径的变更文件），
+  # 核对与替换都改走「目标文件清单 files」（signed packages 清单里）；不带 -Delta 就是原来的完整便携包。
+  [switch]$Delta,
   # 测试时指向本地模拟发布源；正式使用保持默认（签名仍须由内置公钥验证，换源不能伪造官方包）。
   [string]$ReleaseBase = 'https://coread.oss-cn-beijing.aliyuncs.com/releases/'
 )
@@ -123,8 +126,13 @@ if ($curVer) { Say "当前版本：$curVer" }
 # 任何一步不过就 Fail：不动旧程序、不解压、不执行包里的任何东西。
 Say "`n[校验] 正在核对更新包签名与 SHA-256…"
 $leafName = Split-Path $Zip -Leaf
-$nameMatch = [regex]::Match($leafName, '^CoRead-(\d+\.\d+\.\d+)-portable\.zip$')
-if (-not $nameMatch.Success) { Fail "更新包文件名不是官方格式（CoRead-<版本>-portable.zip）：$leafName" }
+if ($Delta) {
+  $nameMatch = [regex]::Match($leafName, '^CoRead-(\d+\.\d+\.\d+)-delta\.zip$')
+  if (-not $nameMatch.Success) { Fail "差量包文件名不是官方格式（CoRead-<版本>-delta.zip）：$leafName" }
+} else {
+  $nameMatch = [regex]::Match($leafName, '^CoRead-(\d+\.\d+\.\d+)-portable\.zip$')
+  if (-not $nameMatch.Success) { Fail "更新包文件名不是官方格式（CoRead-<版本>-portable.zip）：$leafName" }
+}
 $pkgVersion = $nameMatch.Groups[1].Value
 $manifestUrl = $ReleaseBase.TrimEnd('/') + '/packages/' + $pkgVersion + '.json'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
@@ -145,14 +153,32 @@ try {
 if (-not $sigOk) { Fail "更新包清单签名不对：这不是用 CoRead 发布私钥签出的版本，已拒绝更新。`n  请从官方渠道重新下载。" }
 $manifestText = [Text.Encoding]::UTF8.GetString($manifestBytes)
 try { $manifest = $manifestText | ConvertFrom-Json } catch { Fail '官方发布清单不是合法 JSON，已拒绝更新。' }
-if ([string]$manifest.version -ne $pkgVersion -or [string]$manifest.file -ne $leafName) { Fail '发布清单里的版本/文件名与更新包对不上，已拒绝更新。' }
-$expectedHash = ([string]$manifest.sha256).ToLowerInvariant()
-if ($expectedHash -notmatch '^[0-9a-f]{64}$') { Fail '发布清单里的 SHA-256 格式不对，已拒绝更新。' }
-$actualSize = (Get-Item -LiteralPath $Zip).Length
-if ($null -ne $manifest.size -and [long]$manifest.size -ne [long]$actualSize) { Fail "更新包大小与官方清单对不上（清单 $($manifest.size) 字节，实际 $actualSize 字节），可能没下完或被替换，已拒绝更新。" }
-$actualHash = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($actualHash -ne $expectedHash) { Fail "更新包 SHA-256 与官方清单不一致，已拒绝更新。`n  清单：$expectedHash`n  实际：$actualHash`n  请从官方渠道重新下载。" }
-Say "签名有效，SHA-256 与官方清单一致：$actualHash"
+
+# 目标文件清单（只在差量模式用）：files 把「相对路径 → 目标 sha256/size」列全，签在同一个 packages 清单里。
+$targetFiles = @{}
+if ($Delta) {
+  if (-not $manifest.delta) { Fail '这份发布清单没有差量更新信息，不能用差量包。请改下完整便携包。' }
+  if ([string]$manifest.delta.file -ne $leafName) { Fail '发布清单里的差量包文件名与手头这个对不上，已拒绝更新。' }
+  if ([string]$manifest.delta.from -ne $curVer) { Fail "这个差量包只能从 $($manifest.delta.from) 升上来（当前是 $curVer），请改下完整便携包。" }
+  if (-not $manifest.files) { Fail '发布清单缺少目标文件清单（files），不能用差量包。' }
+  foreach ($prop in $manifest.files.PSObject.Properties) { $targetFiles[$prop.Name] = $prop.Value }
+  if ($targetFiles.Count -eq 0) { Fail '发布清单的目标文件清单是空的，不能用差量包。' }
+  $expectedHash = ([string]$manifest.delta.sha256).ToLowerInvariant()
+  if ($expectedHash -notmatch '^[0-9a-f]{64}$') { Fail '差量包清单里的 SHA-256 格式不对，已拒绝更新。' }
+  $actualSize = (Get-Item -LiteralPath $Zip).Length
+  if ([long]$manifest.delta.size -ne [long]$actualSize) { Fail "差量包大小与官方清单对不上（清单 $($manifest.delta.size) 字节，实际 $actualSize 字节），可能没下完或被替换，已拒绝更新。" }
+  $actualHash = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($actualHash -ne $expectedHash) { Fail "差量包 SHA-256 与官方清单不一致，已拒绝更新。`n  清单：$expectedHash`n  实际：$actualHash`n  请重新下载更新。" }
+} else {
+  if ([string]$manifest.version -ne $pkgVersion -or [string]$manifest.file -ne $leafName) { Fail '发布清单里的版本/文件名与更新包对不上，已拒绝更新。' }
+  $expectedHash = ([string]$manifest.sha256).ToLowerInvariant()
+  if ($expectedHash -notmatch '^[0-9a-f]{64}$') { Fail '发布清单里的 SHA-256 格式不对，已拒绝更新。' }
+  $actualSize = (Get-Item -LiteralPath $Zip).Length
+  if ($null -ne $manifest.size -and [long]$manifest.size -ne [long]$actualSize) { Fail "更新包大小与官方清单对不上（清单 $($manifest.size) 字节，实际 $actualSize 字节），可能没下完或被替换，已拒绝更新。" }
+  $actualHash = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($actualHash -ne $expectedHash) { Fail "更新包 SHA-256 与官方清单不一致，已拒绝更新。`n  清单：$expectedHash`n  实际：$actualHash`n  请从官方渠道重新下载。" }
+}
+Say ("签名有效，SHA-256 与官方清单一致：" + $actualHash + $(if ($Delta) { '（差量包）' } else { '' }))
 
 
 # ── 3. 解压到临时目录（先解压、先校验，之后才动老文件）────────────────
@@ -175,23 +201,33 @@ try {
 }
 Step "已解压到临时目录"
 
-# 2026-12 起便携包 zip 里多了一层顶层文件夹 CoRead-<版本>\（用户解压时得到一个文件夹，而不是散落一桌的文件）。
-# 这里同时认两种形状：新包 = $tmp\CoRead-<版本>\internal\...；2.0.6 及更早的老包 = $tmp\internal\...。
-# 找到真正的「包根」后，后面所有源文件路径都从 $pkgRoot 取；$tmp 只负责解压与收尾清理。
 $pkgRoot = $tmp
-if (-not (Test-Path -LiteralPath (Join-Path $pkgRoot 'internal\tray.ps1'))) {
-  $topDirs = @(Get-ChildItem -LiteralPath $tmp -Directory -Force -EA SilentlyContinue)
-  if ($topDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $topDirs[0].FullName 'internal\tray.ps1'))) { $pkgRoot = $topDirs[0].FullName }
-}
-
-# ── 4. 校验解压结果像个 CoRead 包，并读出新版本号 ─────────────────────
-foreach ($need in @('internal\tray.ps1', 'extension\manifest.json', 'Start-CoRead.vbs')) {
-  if (-not (Test-Path -LiteralPath (Join-Path $pkgRoot $need))) {
-    Fail "这个 zip 不像是 CoRead 便携包（缺少 $need）。`n  请确认下载的是 CoRead-<版本>-portable.zip。"
+if ($Delta) {
+  # 差量包：条目就是相对安装目录的路径（internal\...、extension\...、根文件），没有顶层 CoRead-<版本>\ 文件夹。
+  # 只接受目标清单（files）里列出的文件；多出来的东西直接拒绝。
+  foreach ($f in @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Force -EA SilentlyContinue)) {
+    $rel = $f.FullName.Substring($tmp.Length + 1).Replace('\', '/')
+    if (-not $targetFiles.ContainsKey($rel)) { Fail "差量包里有目标文件清单之外的文件，已拒绝更新：$rel" }
   }
+  $newVer = [string]$manifest.version
+  if (-not $newVer) { Fail '发布清单里读不到目标版本号，中止。' }
+} else {
+  # 2026-12 起便携包 zip 里多了一层顶层文件夹 CoRead-<版本>\（用户解压时得到一个文件夹，而不是散落一桌的文件）。
+  # 这里同时认两种形状：新包 = $tmp\CoRead-<版本>\internal\...；2.0.6 及更早的老包 = $tmp\internal\...。
+  # 找到真正的「包根」后，后面所有源文件路径都从 $pkgRoot 取；$tmp 只负责解压与收尾清理。
+  if (-not (Test-Path -LiteralPath (Join-Path $pkgRoot 'internal\tray.ps1'))) {
+    $topDirs = @(Get-ChildItem -LiteralPath $tmp -Directory -Force -EA SilentlyContinue)
+    if ($topDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $topDirs[0].FullName 'internal\tray.ps1'))) { $pkgRoot = $topDirs[0].FullName }
+  }
+  # ── 4. 校验解压结果像个 CoRead 包，并读出新版本号 ─────────────────────
+  foreach ($need in @('internal\tray.ps1', 'extension\manifest.json', 'Start-CoRead.vbs')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $pkgRoot $need))) {
+      Fail "这个 zip 不像是 CoRead 便携包（缺少 $need）。`n  请确认下载的是 CoRead-<版本>-portable.zip。"
+    }
+  }
+  $newVer = Get-PkgVersion $pkgRoot
+  if (-not $newVer) { Fail "新包里读不到版本号，中止。" }
 }
-$newVer = Get-PkgVersion $pkgRoot
-if (-not $newVer) { Fail "新包里读不到版本号，中止。" }
 Say "新版本：$newVer"
 if ($curVer -and $newVer -eq $curVer) { Say "  （和当前版本号一样：这会是一次同版本覆盖）" }
 if ($curVer -and ([version]($newVer + '.0') -lt [version]($curVer + '.0'))) {
@@ -241,15 +277,38 @@ if ($wasRunning) {
 # 最常见的占用者：浏览器还开着（它会盯着 unpacked 插件的目录）。
 Say "`n[3/6] 检查程序文件是否被占用…"
 $toRemove = New-Object System.Collections.Generic.List[string]
-foreach ($d in $PROG_DIRS) {
-  $full = Join-Path $root $d
-  if (Test-Path -LiteralPath $full) {
-    foreach ($f in @(Get-ChildItem -LiteralPath $full -Recurse -File -Force -EA SilentlyContinue)) { $toRemove.Add($f.FullName) }
+if ($Delta) {
+  # 差量模式只动真的会变的文件：要覆盖的目标 + 本地比新清单多出来（会被删掉）的旧程序文件
+  foreach ($f in @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Force -EA SilentlyContinue)) {
+    $rel = $f.FullName.Substring($tmp.Length + 1).Replace('\', '/')
+    $dstFull = Join-Path $root ($rel.Replace('/', '\'))
+    if (Test-Path -LiteralPath $dstFull) { $toRemove.Add($dstFull) }
   }
-}
-foreach ($f in ($PROG_ROOT_FILES + $OBSOLETE_ROOT_FILES)) {
-  $full = Join-Path $root $f
-  if (Test-Path -LiteralPath $full) { $toRemove.Add($full) }
+  foreach ($d in $PROG_DIRS) {
+    $full = Join-Path $root $d
+    if (-not (Test-Path -LiteralPath $full)) { continue }
+    foreach ($f in @(Get-ChildItem -LiteralPath $full -Recurse -File -Force -EA SilentlyContinue)) {
+      $rel = $f.FullName.Substring($root.Length + 1).Replace('\', '/')
+      if (-not $targetFiles.ContainsKey($rel)) { $toRemove.Add($f.FullName) }
+    }
+  }
+  foreach ($f in ($PROG_ROOT_FILES + $OBSOLETE_ROOT_FILES)) {
+    $full = Join-Path $root $f
+    if (-not (Test-Path -LiteralPath $full)) { continue }
+    if (-not $targetFiles.ContainsKey($f)) { $toRemove.Add($full) }
+  }
+  $toRemove = @($toRemove | Sort-Object -Unique)
+} else {
+  foreach ($d in $PROG_DIRS) {
+    $full = Join-Path $root $d
+    if (Test-Path -LiteralPath $full) {
+      foreach ($f in @(Get-ChildItem -LiteralPath $full -Recurse -File -Force -EA SilentlyContinue)) { $toRemove.Add($f.FullName) }
+    }
+  }
+  foreach ($f in ($PROG_ROOT_FILES + $OBSOLETE_ROOT_FILES)) {
+    $full = Join-Path $root $f
+    if (Test-Path -LiteralPath $full) { $toRemove.Add($full) }
+  }
 }
 $locked = @()
 foreach ($f in $toRemove) {
@@ -270,23 +329,35 @@ Step "待替换 $($toRemove.Count) 个文件，没有占用"
 # ── 7. 替换：程序那几格整体换掉，data\ 与 logs\ 只补不覆盖 ────────────
 Say "`n[4/6] 正在替换程序文件…"
 $script:replacementStarted = $true
-foreach ($d in $PROG_DIRS) {
-  $full = Join-Path $root $d
-  if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Recurse -Force }
-}
-foreach ($f in ($PROG_ROOT_FILES + $OBSOLETE_ROOT_FILES)) {
-  $full = Join-Path $root $f
-  if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Force }
-}
-foreach ($d in $PROG_DIRS) {
-  $src = Join-Path $pkgRoot $d
-  $dst = Join-Path $root $d
-  if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force }
-  else { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
-}
-foreach ($f in $PROG_ROOT_FILES) {
-  $src = Join-Path $pkgRoot $f
-  if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $root $f) -Force }
+if ($Delta) {
+  # 差量：先删掉本次要覆盖/淘汰的旧文件，再把差量包里的文件按相对路径盖进去。
+  foreach ($f in @($toRemove)) { if (Test-Path -LiteralPath $f -PathType Leaf) { Remove-Item -LiteralPath $f -Force -EA SilentlyContinue } }
+  foreach ($f in @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Force)) {
+    $rel = $f.FullName.Substring($tmp.Length + 1)
+    $dst = Join-Path $root $rel
+    $dstDir = Split-Path $dst -Parent
+    if (-not (Test-Path -LiteralPath $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
+    Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
+  }
+} else {
+  foreach ($d in $PROG_DIRS) {
+    $full = Join-Path $root $d
+    if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Recurse -Force }
+  }
+  foreach ($f in ($PROG_ROOT_FILES + $OBSOLETE_ROOT_FILES)) {
+    $full = Join-Path $root $f
+    if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Force }
+  }
+  foreach ($d in $PROG_DIRS) {
+    $src = Join-Path $pkgRoot $d
+    $dst = Join-Path $root $d
+    if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force }
+    else { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
+  }
+  foreach ($f in $PROG_ROOT_FILES) {
+    $src = Join-Path $pkgRoot $f
+    if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $root $f) -Force }
+  }
 }
 # 用户数据：只在不存在的补空壳，绝不往里写、绝不删
 $dataSrc = Join-Path $pkgRoot 'data'
@@ -319,28 +390,41 @@ function Get-ContentHash([string]$file) {
 
 # ── 8. 复核：新包里的文件是不是都落地了，版本号对不对 ──────────────────
 Say "`n[5/6] 核对安装文件是否与更新包一致…"
-$packageFiles = New-Object System.Collections.Generic.List[string]
-foreach ($d in $PROG_DIRS) {
-  $src = Join-Path $pkgRoot $d
-  if (-not (Test-Path -LiteralPath $src)) { continue }
-  foreach ($f in @(Get-ChildItem -LiteralPath $src -Recurse -File -Force)) {
-    $packageFiles.Add($f.FullName.Substring($pkgRoot.Length + 1))
+if ($Delta) {
+  $verifyList = New-Object System.Collections.Generic.List[string]
+  foreach ($key in $targetFiles.Keys) { $verifyList.Add([string]$key) }
+} else {
+  $packageFiles = New-Object System.Collections.Generic.List[string]
+  foreach ($d in $PROG_DIRS) {
+    $src = Join-Path $pkgRoot $d
+    if (-not (Test-Path -LiteralPath $src)) { continue }
+    foreach ($f in @(Get-ChildItem -LiteralPath $src -Recurse -File -Force)) {
+      $packageFiles.Add($f.FullName.Substring($pkgRoot.Length + 1))
+    }
   }
-}
-foreach ($f in $PROG_ROOT_FILES) {
-  if (Test-Path -LiteralPath (Join-Path $pkgRoot $f)) { $packageFiles.Add($f) }
+  foreach ($f in $PROG_ROOT_FILES) {
+    if (Test-Path -LiteralPath (Join-Path $pkgRoot $f)) { $packageFiles.Add($f) }
+  }
+  $verifyList = $packageFiles
 }
 $badFiles = @()
 $verifiedCount = 0
-foreach ($rel in $packageFiles) {
-  $src = Join-Path $pkgRoot $rel
-  $dst = Join-Path $root $rel
+foreach ($rel in $verifyList) {
+  $relWin = ([string]$rel).Replace('/', '\')
+  $dst = Join-Path $root $relWin
   if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) { $badFiles += $rel; continue }
   # 比较文件内容，不能只看文件存在或版本号；同版本覆盖也能明确确认安装结果。
-  if ((Get-ContentHash $src) -ne (Get-ContentHash $dst)) {
-    $badFiles += $rel
-  } else { $verifiedCount++ }
-  if (($verifiedCount % 100) -eq 0) { Step "已核对 $verifiedCount / $($packageFiles.Count) 个程序文件…" }
+  if ($Delta) {
+    # 差量模式：每个目标文件都要与发布清单 files 里的 sha256 一致（不只看差量包里那几个）
+    if (((Get-ContentHash $dst).Replace('-', '').ToLowerInvariant()) -ne ([string]$targetFiles[$rel].sha256).ToLowerInvariant()) {
+      $badFiles += $rel
+    } else { $verifiedCount++ }
+  } else {
+    if ((Get-ContentHash (Join-Path $pkgRoot $rel)) -ne (Get-ContentHash $dst)) {
+      $badFiles += $rel
+    } else { $verifiedCount++ }
+  }
+  if (($verifiedCount % 100) -eq 0) { Step "已核对 $verifiedCount / $($verifyList.Count) 个程序文件…" }
 }
 if ($badFiles.Count) {
   $badFiles | Select-Object -First 8 | ForEach-Object { Say "  文件不一致或缺失：$_" }

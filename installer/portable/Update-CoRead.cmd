@@ -41,7 +41,7 @@ copy /y "%~dp0internal\release-public-key.xml" "%WORKDIR%\release-public-key.xml
 if errorlevel 1 goto :copyfail
 
 rem %~1 = the zip the user dropped on us (may be empty)
-start "CoRead update" cmd /c ""%WORKDIR%\Update-CoRead.cmd" --work "%~dp0." "%~1""
+start "CoRead update" cmd /c ""%WORKDIR%\Update-CoRead.cmd" --work "%~dp0." "%~1" "%~2""
 exit /b 0
 
 :copyfail
@@ -54,7 +54,13 @@ exit /b 1
 
 rem ---- temp copy: do the real work ------------------------------------------
 :work
+if /i "%~3"=="--delta" goto :workdelta
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0update.ps1" -Root "%~2" -Zip "%~3"
+goto :after
+:workdelta
+rem %~4 = delta zip; update.ps1 checks it against the signed packages manifest (delta.from must equal installed version)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0update.ps1" -Root "%~2" -Zip "%~4" -Delta
+:after
 if errorlevel 1 (
   echo.
   echo  Update failed. Read the message above.

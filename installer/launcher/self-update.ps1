@@ -218,7 +218,24 @@ try {
   if ($expectedSize -le 0) { throw '发布清单里的文件大小不对。' }
   $expectedHash = ([string]$desktop.sha256).ToLowerInvariant()
   if ($expectedHash -notmatch '^[0-9a-f]{64}$') { throw '发布清单里的 SHA-256 格式不对。' }
+  # 2026-12 增量更新：配套清单的 desktop.delta 若写明「可从当前版本应用」，就只下差量包（小得多）；
+  # 否则（老版本没有 delta、或本机版本不是它写的那个基线）照旧下完整便携包。
+  $mode = 'full'
+  $downloadFile = $expectedFile
   $zipUrl = $base + '/' + $expectedFile
+  $delta = $desktop.delta
+  if ($delta -and ([string]$delta.from -eq $currentVersion)) {
+    $deltaFile = [string]$delta.file
+    $deltaHash = ([string]$delta.sha256).ToLowerInvariant()
+    $deltaSize = [long]$delta.size
+    if ($deltaFile -match '^CoRead-\d+\.\d+\.\d+-delta\.zip$' -and $deltaHash -match '^[0-9a-f]{64}$' -and $deltaSize -gt 0) {
+      $mode = 'delta'
+      $downloadFile = $deltaFile
+      $zipUrl = $base + '/' + $deltaFile
+      $expectedSize = $deltaSize
+      $expectedHash = $deltaHash
+    }
+  }
 
   if ((Compare-DesktopVersion $newVersion $currentVersion) -le 0) {
     Write-UpdateLog "已是最新版本：当前 $currentVersion，发布清单 $newVersion（本机不比清单旧，不更新）"
@@ -252,11 +269,11 @@ try {
   # ── 3. 下载 zip 到临时目录 ─────────────────────────────────────────────
   $dir = if ($DownloadDir) { $DownloadDir } else { Join-Path $env:TEMP 'coread-selfupdate' }
   if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-  $zipPath = Join-Path $dir $expectedFile
+  $zipPath = Join-Path $dir $downloadFile
   if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
   $script:zipPath = $zipPath
 
-  Set-Status ("正在下载 CoRead $newVersion（" + [math]::Round($expectedSize / 1MB, 1) + " MB）…") 0
+  if ($mode -eq 'delta') { Set-Status ("正在下载 CoRead $newVersion 的差量包（" + [math]::Round($expectedSize / 1MB, 2) + " MB，只含变更文件）…") 0 } else { Set-Status ("正在下载 CoRead $newVersion（" + [math]::Round($expectedSize / 1MB, 1) + " MB）…") 0 }
   $wc = New-Object System.Net.WebClient
   try {
     $wc.Headers.Add('User-Agent', 'CoRead-SelfUpdate')
@@ -296,7 +313,11 @@ try {
   if (-not (Test-Path -LiteralPath $updater)) { throw '这个文件夹里没有 Update-CoRead.cmd，无法自动更新。请手动解压一份完整的新包。' }
   Write-UpdateLog "下载完成并通过校验：$zipPath（$actualHash）"
   Set-Status '下载完成，正在启动更新程序（新窗口会显示替换进度；会先等 CoRead 保存记忆）…' 1000
-  Start-Process -FilePath $updater -ArgumentList ('"' + $zipPath + '"') | Out-Null
+  if ($mode -eq 'delta') {
+    Start-Process -FilePath $updater -ArgumentList ('--delta "' + $zipPath + '"') | Out-Null
+  } else {
+    Start-Process -FilePath $updater -ArgumentList ('"' + $zipPath + '"') | Out-Null
+  }
   # 已交给更新器：它还要用这个 zip，从这里开始即使出错也不能删它
   $script:zipPath = ''
   if (-not $Silent) {
