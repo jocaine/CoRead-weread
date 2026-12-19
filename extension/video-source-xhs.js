@@ -210,10 +210,28 @@
         // 正文优先用 note.desc（先剔掉话题标签）；**不能拿标题兜底**（2026-12-14 用户实报：
         // 很多图文笔记的 desc 是空的或只有话题，干货全画在图片里。描述长度不能证明图片里没正文，
         // 因此只要有图片就识图，纯照片由 OCR 自己返回空文本。
-        const text = stripTopics(page.text)
-        const images = Array.isArray(page.images) ? page.images.filter(function (url) {
-          return /^https?:\/\//i.test(String(url || ''))
-        }) : []
+        const imagesOf = function (p) {
+          return Array.isArray(p.images) ? p.images.filter(function (url) {
+            return /^https?:\/\//i.test(String(url || ''))
+          }) : []
+        }
+        let text = stripTopics(page.text)
+        let images = imagesOf(page)
+        // 从信息流点开笔记时，页面状态可能先落一份只有封面、没有描述的占位数据，详情随后才补齐。
+        // 见到这种半截笔记先等一拍（最多 1.5 秒）再重新读：侧栏会把第一次读到的结果记下来，
+        // 之后不会再问页面；不等就会把封面这一张当成整条笔记的全部图片
+        // （2026-12-19 实报：16 张图的笔记只识别了第一张的 254 字）。
+        for (let attempt = 0; attempt < 5 && !text && images.length <= 1; attempt++) {
+          await new Promise(function (resolve) { setTimeout(resolve, 300) })
+          if (window.CoReadVideoUrl.xhsId(location.href) !== noteId) return { ok: false, loading: true }
+          const again = await requestPageData()
+          if (again?.ok && again.noteId !== noteId) return { ok: false, loading: true }
+          if (again?.ok && again.kind === 'note') {
+            page = again
+            text = stripTopics(page.text)
+            images = imagesOf(page)
+          }
+        }
         if (!text && !images.length) {
           return { ok: false, error: '这条图文笔记的正文在图片里，读不到文字（也没取到图片地址）' }
         }

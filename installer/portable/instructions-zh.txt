@@ -249,6 +249,9 @@ CoRead 详细说明与故障排查
   1. 托盘右键 →「退出 CoRead」
   2. 浏览器扩展页把 CoRead 移除
   3. 删掉整个 CoRead 文件夹
+  （可选）便携包第一次启动时会在当前用户的注册表登记一个 coread:// 链接，
+  供扩展的「连接与更新」页上的「启动 CoRead」「打开程序文件夹」两个入口使用。
+  它不常驻、不开机自启；想清干净可删掉 HKCU\Software\Classes\coread 这一项。
 
   注意：3 会连你的阅读记录一起删掉（就是上面 ★ 标的 data\ 文件夹）。
   想留着就先复制一份 data\。
@@ -256,8 +259,11 @@ CoRead 详细说明与故障排查
 
 【怎么升级到新版本】
 
-  下一版起（包里带 Update-CoRead.cmd 的版本）：
-  把新下载的 zip **拖到包根的 Update-CoRead.cmd 上**，或双击它、在弹出的框里选 zip。
+  最省事：右键托盘图标 →「检查更新（下载后装回这个文件夹）」。
+  它会在自己的小窗口里向发布源要最新版本清单（先验签）→ 下载 → 核对大小与
+  SHA-256 → 交给下面同一个 Update-CoRead.cmd。下载的 zip 只放在 %TEMP%\coread-selfupdate。
+
+  也可以手动：把新下载的 zip **拖到包根的 Update-CoRead.cmd 上**，或双击它、在弹出的框里选 zip。
   它会：先让 CoRead 停下来（会先存记忆）→ 校验新包 → 把 internal\ extension\
   assets\ builtin\ 与根入口文件整体换成新版的 → 核对文件内容 → 报告结果。
 

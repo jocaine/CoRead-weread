@@ -64,14 +64,9 @@ test('语音合成页提供本机朗读语速选项，并用扩展存储记住�
   assert.equal(helpers.normalizeTtsSpeed(undefined), 1)
 })
 
-test('工具语音页：懒人模式关着时，附属设置（自动划线口令）折叠且不可聚焦', () => {
-  assert.match(html, /id="voice-dependent"[^>]*aria-hidden="true"[^>]*inert/)
-  assert.match(html, /id="voice-lazy"[^>]*aria-controls="voice-dependent"/)
-  // 开关状态一变，同步折叠、inert 与 aria-hidden
-  assert.match(sidebarSource, /dependent\.classList\.toggle\('is-open', on\)/)
-  assert.match(sidebarSource, /dependent\.toggleAttribute\('inert', !on\)/)
-  assert.match(sidebarSource, /dependent\.setAttribute\('aria-hidden', String\(!on\)\)/)
-  // 语音输入页按「语音输入 / 朗读」分组，懒人模式是顶上的第一组
+test('工具语音页：只保留懒人模式与语音输入、朗读分组，不再出现自动划线口令', () => {
+  assert.doesNotMatch(html, /voice-quote-trigger|自动划线口令/)
+  assert.doesNotMatch(sidebarSource, /VOICE_QUOTE_TRIGGER|voiceQuoteTrigger/)
   assert.match(html, /class="voice-section-title">语音输入</)
   assert.match(html, /class="voice-section-title">朗读</)
 })

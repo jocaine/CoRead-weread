@@ -69,6 +69,11 @@ export function normalizeReplyAnnotations(value, { store, conv, normalizeConv = 
  * 原回复/成稿整篇确实也在对话历史里，但那是"上一轮 AI 说了什么"，模型未必把注释里的半句和
  * 它对应起来——尤其成稿几千字、历史被截断的时候。这里直接给选中处前后各 240 字，够它认出指代。
  */
+/** 带读正文里的 [原文] 只是句尾定位标记，不是给模型看的资料。原始消息与注释保持不变，仅在组装本轮模型输入时清除。 */
+export function plainReadingText(value) {
+  return String(value || '').replace(/[ \t]*\[原文\](?:[ \t]*\n)?/g, '')
+}
+
 const CONTEXT_CHARS = 240
 const CONTEXT_TOTAL = 12000
 
@@ -82,7 +87,7 @@ function aroundOf(annotation) {
   const from = Math.max(0, start - CONTEXT_CHARS)
   const to = Math.min(full.length, end + CONTEXT_CHARS)
   // 短原文（如往后读的交代）直接给整段，别让人只看到半句
-  return (from > 0 ? '…' : '') + full.slice(from, to) + (to < full.length ? '…' : '')
+  return (from > 0 ? '…' : '') + plainReadingText(full.slice(from, to)) + (to < full.length ? '…' : '')
 }
 
 // 原文只从保存的结果取，不信任浏览器传来的额外材料；同一结果只补一次。
@@ -93,7 +98,7 @@ export function withReplyAnnotations(content, annotations, { store } = {}) {
     const around = budget > 0 ? aroundOf(a).slice(0, budget) : ''
     budget -= around.length
     return {
-      index: i + 1, id: a.id, text: a.text, ...(around ? { around } : {}), comment: a.comment,
+      index: i + 1, id: a.id, text: plainReadingText(a.text), ...(around ? { around } : {}), comment: a.comment,
       source: { messageId: a.source.messageId, startOffset: a.source.startOffset, endOffset: a.source.endOffset,
         ...(a.source.format === 'onward-source-v1' ? { format: a.source.format, sourceUnitId: a.source.sourceUnitId } : {}) },
     }
@@ -135,7 +140,7 @@ function guidedReadingSources(annotations, store) {
       let coverage = ''
       if (src.blockId === 'source-full') {
         if (String(reading.sourceText) !== src.text) continue
-        originalText = String(reading.sourceText)
+        originalText = plainReadingText(String(reading.sourceText))
         key = 'source-full'
         coverage = '用户选择了本次带读的原文。'
       } else {
@@ -146,14 +151,14 @@ function guidedReadingSources(annotations, store) {
           const sourceBlock = blocks.find(item => item.id === `source-${sectionIndex[1]}`)
           if (sourceBlock) {
             key = sourceBlock.id
-            originalText = sourceBlock.text
+            originalText = plainReadingText(sourceBlock.text)
             coverage = src.blockId.startsWith('source-')
               ? '用户直接选择的原文片段。'
               : `对应讲解片区“${sourceBlock.title || ''}”的原文。`
           }
         } else if (src.blockId === 'intro') {
           key = 'source-full'
-          originalText = String(reading.sourceText)
+          originalText = plainReadingText(String(reading.sourceText))
           coverage = '对应带读引入的本次原文范围。'
         }
       }
@@ -163,9 +168,9 @@ function guidedReadingSources(annotations, store) {
         if (src.blockId.startsWith('source-') && !existing.coverage.includes('直接选择')) {
           existing.coverage = '用户选择的讲解对应此片区，并直接选择了其中原文。'
         }
-        existing.annotations.push({ blockId: src.blockId, text: annotation.text })
+        existing.annotations.push({ blockId: src.blockId, text: plainReadingText(annotation.text) })
       } else {
-        excerpts.set(key, { originalText, coverage, annotations: [{ blockId: src.blockId, text: annotation.text }] })
+        excerpts.set(key, { originalText, coverage, annotations: [{ blockId: src.blockId, text: plainReadingText(annotation.text) }] })
       }
     }
     for (const excerptData of excerpts.values()) {
@@ -218,8 +223,8 @@ function onwardSources(annotations, store) {
         && (wanted.has(Number(u.id)) || parts.some(p => p.kind === u.kind) || wantedKinds.has(u.kind)))
       sources.push({ messageId: id, source: reading.source || {},
         mappings: [
-          ...parts.map(p => ({ text: message.content.slice(p.start, p.end), kind: p.kind, sourceIds: p.sourceIds })),
-          ...directSources.map(a => ({ text: a.text, kind: unitById.get(Number(a.source.sourceUnitId))?.kind || 'covered',
+          ...parts.map(p => ({ text: plainReadingText(message.content.slice(p.start, p.end)), kind: p.kind, sourceIds: p.sourceIds })),
+          ...directSources.map(a => ({ text: plainReadingText(a.text), kind: unitById.get(Number(a.source.sourceUnitId))?.kind || 'covered',
             sourceIds: [Number(a.source.sourceUnitId)], directlySelected: true })),
         ],
         excerpts: excerpts.map(u => ({ ...u, directlyMapped: wanted.has(Number(u.id)),
@@ -229,7 +234,7 @@ function onwardSources(annotations, store) {
     } else {
       sources.push({ messageId: id, source: reading.source || {},
         ...(typeof reading.coveredSourceText === 'string'
-          ? { originalText: reading.coveredSourceText, legacy: '旧结果没有逐句映射，提供已保存的代读覆盖原文。' }
+          ? { originalText: plainReadingText(reading.coveredSourceText), legacy: '旧结果没有逐句映射，提供已保存的代读覆盖原文。' }
           : { unavailable: '这条旧结果没有保存代读覆盖的原文，不能声称已核对原文；请用户补充原文或重新代读。' }) })
     }
   }

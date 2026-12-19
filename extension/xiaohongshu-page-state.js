@@ -252,7 +252,8 @@
         ok: true,
         boardId: id,
         title: String(unref(details.name) || document.title || '').trim(),
-        hasMore: !!unref(entry && (entry.hasMore ?? entry.has_more)),
+        hasMore: unref(entry && (entry.hasMore ?? entry.has_more)),
+        allNotesRecognized: Array.isArray(notes) && notes.length === list.length,
         notes: list,
         loading: !list.length,
       }

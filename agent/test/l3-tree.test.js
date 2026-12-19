@@ -13,6 +13,14 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
+
+test('事实核查清单在脑图与详情中显示为事实，不生成总步收节点', () => {
+  const tree = buildTraceTree([{ type: 'verification-plan', raw: '验：2019年开放时间', chars: 14, verify: ['2019年开放时间'] }], { question: '原问题' })
+  const html = renderTreeHtml({ tree })
+  assert.match(html, /待联网核查/)
+  assert.match(html, /2019年开放时间/)
+  assert.doesNotMatch(html, /① R1 草稿|① R1 骨架/)
+})
 import { traceHeader } from '../lib/l3-trace.js'
 
 test('检索证据保留到脑图和文字记录，未使用节点也显示，详情不带材料原文', () => {

@@ -22,19 +22,19 @@ export function nextFavoritePollMinutes(minutes = FAVORITE_POLL_MINUTES, random 
 }
 
 /**
- * 下一次自动检查的延迟：平时按用户设的间隔；如果定时任务开着、时段外还有待读，
- * 就把下一次检查挪到窗口开始时（取较早者），避免“间隔很长 → 每次都撞在高峰里”永远读不到。
+ * 下一次自动检查取常规间隔和下一次时段开始中较早的一个。
+ * 即使尚未发现待读，也要进时段检查一次，否则较长的间隔可能反复跳过整个时段。
  */
-export function nextAlarmDelayMinutes({ pollMinutes = FAVORITE_POLL_MINUTES, schedule = null, waiting = false, now = new Date(), random = Math.random } = {}) {
-  let delay = nextFavoritePollMinutes(pollMinutes, random)
-  if (!waiting || !schedule?.enabled || AUTO.isWithinAutoReadWindow(schedule, now)) return delay
-  const at = AUTO.nextAllowedAt(schedule, now)
-  if (!at) return delay
+export function nextAlarmDelayMinutes({ pollMinutes = FAVORITE_POLL_MINUTES, schedule = null, now = new Date(), random = Math.random } = {}) {
+  const delay = nextFavoritePollMinutes(pollMinutes, random)
+  const range = AUTO.normalizeSchedule(schedule)
+  if (!range.enabled) return delay
+  const start = AUTO.parseClock(range.start)
+  const at = new Date(now)
+  at.setHours(Math.floor(start / 60), start % 60, 0, 0)
+  if (at <= now) at.setDate(at.getDate() + 1)
   const until = (at.getTime() - now.getTime()) / 60000
-  if (!Number.isFinite(until)) return delay
-  // +0.1 分钟（6 秒）保证闹钟落在窗口开始之后，而不是卡在边界上。
-  delay = Math.min(delay, Math.max(0.1, until + 0.1))
-  return Number(delay.toFixed(2))
+  return Math.min(delay, Math.max(0.5, Math.ceil(until * 100) / 100))
 }
 
 const BILI_RISK_CODES = new Set(['-101', '-352', '-412', '-509', '-799', 'login'])
@@ -65,6 +65,7 @@ export function installFavoriteBackground(site = 'bilibili') {
   const itemId = item => bili ? item.bvid : item.id
   const metaKey = id => dy ? 'dy_' + id : xhs ? 'xhs_' + id : id
   let busy = false
+  let preparingId = ''
   const read = async () => (await chrome.storage.local.get(key))[key] || null
   const save = state => chrome.storage.local.set({ [key]: state })
   const readAutoSettings = async () => {
@@ -120,7 +121,7 @@ export function installFavoriteBackground(site = 'bilibili') {
       const result = await rpc(tab, { action: 'coreadFavoritePage', folderId: id, page })
       title = result.title || title
       for (const item of result.items) items.set(item.bvid, item)
-      if (!result.more) return { title, items: [...items.values()] }
+      if (!result.more) return { title, items: [...items.values()], complete: result.more === false }
     }
     throw Error('收藏夹超过本次检查的 2000 项上限，请绑定一个较小的专用收藏夹')
   }
@@ -175,11 +176,15 @@ export function installFavoriteBackground(site = 'bilibili') {
     return host('/video-meta', { entries, onlyMissing })
   }
   /** 把下一次检查排成一次性闹钟：间隔随机浮动，不再用固定 2 分钟的周期闹钟。 */
-  async function scheduleNext() {
+  async function scheduleNext(previousSchedule) {
     const [state, settings] = await Promise.all([read(), readAutoSettings()])
     if (!state || state.paused) { await chrome.alarms.clear(alarmName); return }
-    const waiting = Object.values(state.jobs || {}).some(job => job.status === 'waiting')
-    const delay = nextAlarmDelayMinutes({ pollMinutes: settings.pollMinutes, schedule: settings.schedule, waiting })
+    const now = new Date()
+    const justAllowed = previousSchedule && !AUTO.isWithinAutoReadWindow(previousSchedule, now)
+      && AUTO.isWithinAutoReadWindow(settings.schedule, now)
+      && Object.values(state.jobs || {}).some(job => job.status === 'waiting')
+    const delay = justAllowed ? 0.5
+      : nextAlarmDelayMinutes({ pollMinutes: settings.pollMinutes, schedule: settings.schedule, now })
     await chrome.alarms.create(alarmName, { delayInMinutes: delay })
   }
 
@@ -194,7 +199,6 @@ export function installFavoriteBackground(site = 'bilibili') {
         for (const job of Object.values(state.jobs)) job.retryAt = 0
       }
       state.lastAttemptAt = Date.now()
-      const settings = await readAutoSettings()
       // 主程序没起来时不访问站点，也不丢掉待处理项。
       const history = await host('/video-conversations')
       if (!Array.isArray(history.videos)) throw Error('CoRead 视频列表返回异常')
@@ -214,33 +218,76 @@ export function installFavoriteBackground(site = 'bilibili') {
           console.warn('[CoRead favorite] 旧视频补封面失败，下次检查再试', error)
         }
       }
+      const previousCheckAt = state.checkedAt
       state.title = found.title || state.title
       state.checkedAt = Date.now()
       delete state.paused
+      const existing = new Map(history.videos.map(v => [v.key, v]))
+      const itemIds = found.items.map(itemId)
+      delete state.itemIds
+      delete state.noteIds
+      const pastBoardTail = new Set()
+      if (found.complete) {
+        // 只用确认读全的清单判断移出。列表没加载完时，没看到的作品可能还在后面。
+        const present = new Set(itemIds)
+        for (const [id, job] of Object.entries(state.jobs)) {
+          if (!present.has(id)) job.status = 'removed'
+        }
+        if (found.ordered) {
+          // 对按加入顺序展示的清单，用上次完整清单的尾项作分界；
+          // 尾项找不到时无法判断哪些旧内容移到了这条分界之后。
+          const previousTail = state.boardTailId
+          const boundary = previousTail ? itemIds.indexOf(previousTail) : -1
+          if (boundary >= 0) {
+            for (const id of itemIds.slice(boundary + 1)) pastBoardTail.add(id)
+          }
+          state.boardTailId = itemIds.at(-1) || ''
+        }
+      }
       for (const item of found.items) {
         const id = itemId(item)
+        const prior = Object.hasOwn(state.jobs, id) ? state.jobs[id] : null
+        // 旧版没存逐条收藏时间。升级后的第一次检查，只把上次检查之后的收藏判为重新加入。
+        const newerCollection = bili && item.addedAt > (prior?.addedAt || previousCheckAt || state.checkedAt)
         // 合并而不是只换 url：小红书刷新时会带回新的 token/签名地址；没带的时候要保留旧的，
         // 否则每轮都会被列表里的裸地址冲掉，之前点卡片拿到的签名就白拿了。
-        if (!Object.hasOwn(state.jobs, id)) state.jobs[id] = { ...item, status: 'waiting' }
-        else if (!bili) Object.assign(state.jobs[id], item)
+        if (newerCollection || prior?.status === 'removed' || (prior && pastBoardTail.has(id))) {
+          state.jobs[id] = { ...prior, ...item, status: 'waiting',
+            readdedAt: newerCollection ? item.addedAt : state.checkedAt, retryAt: 0, error: '' }
+        } else if (!prior) state.jobs[id] = { ...item, status: 'waiting' }
+        else if (!bili) Object.assign(prior, item)
+        else if (item.addedAt && !prior.addedAt) prior.addedAt = item.addedAt
+      }
+      for (const job of Object.values(state.jobs)) {
+        if (job.status !== 'waiting') continue
+        const previous = existing.get('video_' + metaKey(itemId(job)))
+        const queuedAt = Math.max(job.readdedAt || 0, job.requestedAt || 0)
+        if (previous && (!queuedAt || (previous.pendingSince || previous.updatedAt) >= queuedAt)) job.status = 'existing'
       }
       state.error = ''
       await save(state)
       // 定时任务：自动检查发现的新收藏只在用户设定的时段内代读；手动点「立即检查」（retryNow）不受限制。
       // 窗口放在检查完之后再判断：检查本身可能跨过窗口开始的那几秒。
-      const canAutoRead = retryNow || AUTO.isWithinAutoReadWindow(settings.schedule, new Date())
+      const canAutoRead = async () => retryNow || AUTO.isWithinAutoReadWindow((await readAutoSettings()).schedule)
       // 时段外只检查、记录新收藏，不代读：不打开笔记页、不调用模型（不花高峰价）。
-      if (!canAutoRead) return
+      if (!await canAutoRead()) return
+      if (!Object.values(state.jobs).some(job => job.status === 'waiting')) {
+        return !found.complete
+          ? (xhs ? '专辑清单尚未确认读全。' : '收藏清单尚未确认读全。')
+          : Object.values(state.jobs).some(job => job.status === 'ignored')
+          ? '检查完成，没有待代读的收藏。绑定时跳过的已有收藏仍保留在收藏夹。'
+          : '检查完成，没有待代读的收藏。'
+      }
       // 每轮只交一支；前一支处理完才交下一支，避免一次收藏很多导致主程序堆积。
-      if (history.videos.some(v => v.pending)) return
-      const existing = new Set(history.videos.map(v => v.key))
+      if (history.videos.some(v => v.pending)) return '已有一项正在代读，其余收藏继续排队。'
       for (const job of Object.values(state.jobs)) {
         if (job.status !== 'waiting') continue
         const metadataId = metaKey(itemId(job))
         const conversation = 'video_' + metadataId
-        if (existing.has(conversation)) { job.status = 'existing'; continue }
         if (job.retryAt > Date.now()) continue
         try {
+          preparingId = itemId(job)
+          notifyPreparing()
           const src = dy ? await readDouyinFavorite(job) : xhs ? await readXhsFavoriteNote(job, state)
             : await bilibiliVideoSource(tab, job)
           const title = src.title || job.title
@@ -249,6 +296,8 @@ export function installFavoriteBackground(site = 'bilibili') {
             throw Error('请从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用图文笔记代读')
           }
           await persistMeta({ [metadataId]: { cover: src.cover, duration: src.duration, owner: src.owner } })
+          // 取正文或转写可能花几分钟，提交前按最新设置再确认一次。
+          if (!await canAutoRead()) return
           await host('/chat', { content: (scope === 'note' ? (dy ? '图文代读' : '笔记代读') : '视频代读') + '\n\n' + title,
             bookId: conversation, bookTitle: title,
             guidedReading: { version: 1, input: '', scope, text: src.text, title,
@@ -258,15 +307,17 @@ export function installFavoriteBackground(site = 'bilibili') {
           job.error = ''
           // 缓存这次真正打开成功的签名地址：下次重读不用再点卡片，也方便用户手动打开
           if (src.noteUrl) job.noteUrl = src.noteUrl
+          await save(state)
+          return `已提交「${title}」代读。`
         } catch (e) {
           job.error = String(e.message || e)
           job.retryAt = Date.now() + 30 * 60 * 1000
           // 平台明确拦截（安全限制/要求登录/风控）时先停掉自动检查，别让下一轮接着撞。
           if (e?.risk) state.paused = { at: Date.now(), reason: String(e.message || e) }
         }
-        break
+        await save(state)
+        return
       }
-      await save(state)
     } catch (e) {
       if (state) {
         state.error = String(e.message || e)
@@ -276,13 +327,20 @@ export function installFavoriteBackground(site = 'bilibili') {
       }
     }
   }
+  function notifyPreparing() {
+    chrome.runtime.sendMessage?.({ action: 'coreadFavoritePreparing', site, id: preparingId })?.catch(() => {})
+  }
   async function poll(retryNow = false) {
     if (busy) return
     busy = true
     // 多个平台可能同时触发检查，依次确认本机有没有正在代读的任务。
     const next = runningPoll.then(() => pollOnce(retryNow))
     runningPoll = next.catch(() => {})
-    try { await next } finally {
+    try { return await next } finally {
+      if (preparingId) {
+        preparingId = ''
+        notifyPreparing()
+      }
       // 这一轮结束后统一决定下一次：被平台要求处理就清掉闹钟（等用户「立即检查」），
       // 否则 24–36 分钟后随机再来一次。
       try { await scheduleNext() } catch {}
@@ -294,16 +352,16 @@ export function installFavoriteBackground(site = 'bilibili') {
       // 上一次检查时本机服务不在，留下的是旧错误；用户重新打开设置页时服务若已起来，
       // 就把这条错误清掉（只查 /ping，不访问收藏夹），避免一直显示“未响应”。
       const state = await read()
-      if (state && /本机服务未响应/.test(String(state.error || '')) && await hostReachable()) {
+      if (!busy && state && /本机服务未响应/.test(String(state.error || '')) && await hostReachable() && !busy) {
         state.error = ''
         await save(state)
       }
-      return { ok: true, state: await read(), busy }
+      return { ok: true, state: await read(), busy, preparingId }
     }
     if (busy) throw Error('正在检查收藏夹，请稍后再试')
     if (msg.operation === 'check') {
-      await poll(true)
-      return { ok: true, state: await read() }
+      const outcome = await poll(true)
+      return { ok: true, state: await read(), outcome }
     }
     busy = true
     try {
@@ -324,6 +382,7 @@ export function installFavoriteBackground(site = 'bilibili') {
         ? { ...previous.jobs[itemId(item)], ...item }
         : { ...item, status: msg.includeExisting ? 'waiting' : 'ignored' }]))
       const state = { ...target, title: found.title, jobs, checkedAt: Date.now(), lastAttemptAt: Date.now(), error: '' }
+      if (found.ordered) state.boardTailId = found.items.length ? itemId(found.items.at(-1)) : ''
       await save(state)
       await scheduleNext()
       return { ok: true, state }
@@ -346,10 +405,13 @@ export function installFavoriteBackground(site = 'bilibili') {
     if (!await chrome.alarms.get(alarmName)) await scheduleNext()
   }
   chrome.runtime.onStartup.addListener(restore)
-  chrome.runtime.onInstalled.addListener(restore)
+  chrome.runtime.onInstalled.addListener(() => { void scheduleNext().catch(() => {}) })
   // 用户改了检查间隔/定时设置：马上按新间隔重排下一次检查（三个平台各自有一份闹钟）。
   chrome.storage.onChanged?.addListener?.((changes, area) => {
-    if (area === 'local' && changes[AUTO.KEY]) void scheduleNext().catch(() => {})
+    if (area === 'local' && changes[AUTO.KEY]) {
+      const previous = AUTO.normalizeSettings(changes[AUTO.KEY].oldValue)
+      void scheduleNext(previous.schedule).catch(() => {})
+    }
   })
   void restore()
   return () => poll(true)

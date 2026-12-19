@@ -1,5 +1,9 @@
 export const extensionReleaseNotes = [
   {
+    version: '2.0.3',
+    changes: ['「连接与更新」新增「启动 CoRead」「打开程序文件夹」两个本机入口；下载 Windows 程序前先验证官方清单签名。'],
+  },
+  {
     version: '2.0.2',
     changes: ['「连接与更新」会按当前扩展版本查找配套的 Windows 程序版本，并下载该版本对应的安装包。'],
   },

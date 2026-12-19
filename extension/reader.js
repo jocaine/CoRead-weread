@@ -1,10 +1,10 @@
 import { readingLineRects, lineBottomAbove, pagePercent, pagePercentClamp, pagePercentOffset, setFlagTop, setFlagLeft, placeAiFlag, alignFlagConnector } from './reading-line-geometry.js'
 import { createOnwardProgress } from './reader-onward-progress.js'
 import { readOnwardChunk } from './reader-onward.js'
-import { findUniqueText, collectSearchBook, findApproximateText } from './reader-search.js'
-import { expandRangeToSentence } from './voice-quote-match.js'
+import { findUniqueText } from './reader-search.js'
 import { confirmReadingDelete } from './reading-delete.js'
 import { readingInsetBox } from './reading-inset-position.js'
+import { visibleSelectionBounds, placeSelectionTip } from './selection-tip-position.js'
 /**
  * CoRead 阅读器：读 PDF，划词翻译，译文按字符偏移锚回原文。
  *
@@ -69,6 +69,18 @@ const MAX_SCALE = 4
 const RENDER_MARGIN = '900px 0px'
 const MAX_CONCURRENT_RENDERS = 2
 const STORE_PREFIX = 'rd:book:'
+/** 没打开书（书库/初始空白页）时浏览器标签上的默认标题，与 reader.html 的 <title> 一致 */
+const READER_TAB_TITLE = 'CoRead 阅读器'
+/**
+ * 浏览器标签页的标题：开着某本书时显示书名，回到书库或打开失败时恢复默认。
+ * 为什么不能只写 HTML 的 <title>：<title> 只在页面加载时读一次，之后换书、回书库
+ * 都不会变；标签栏会一直是“CoRead 阅读器”，开着多本书时根本认不出哪个是哪个。
+ * 书名优先用 PDF 自带的标题元数据（state.bookTitle），取不到就用文件名（state.name）。
+ */
+function setReaderTabTitle(bookTitle) {
+  const title = String(bookTitle || '').replace(/\s+/g, ' ').trim()
+  document.title = title ? title + ' · ' + READER_TAB_TITLE : READER_TAB_TITLE
+}
 /**
  * 「代读结果提示」记在本地的两件事（2026-12）：
  *   · 收起过哪几条结果条（只藏小条，覆盖段标记仍留着）——用户按 ✕ 是有意的，刷新后别又冒出来；
@@ -88,14 +100,6 @@ const READINGS_RETRY_MAX = 4
  * 没有这条记录的阅读器页面**不响应**这些命令，免得先答一句「未找到」把真正干活的页面盖掉。
  */
 const ENTRY_SCOPED_COMMANDS = new Set(['reveal', 'remove', 'reference', 'retranslate', 'precise', 'toggle', 'showTranslation'])
-/**
- * 语音找原文用的整本书检索文字缓存（见 reader-search.js 的 collectSearchBook）。
- * 只服务"正在读的这一本"；换书/关书时清掉。整本提取只在"当前页附近没找到"时
- * 才按需发生，不在打开书时预热——大部分语音引用的是眼前这一段。
- */
-let voiceSearchCache = { doc: null, promise: null, model: null }
-/** 语音找原文的请求级去重（见 voiceQuote）：同一条命令会从侧栏直发和后台广播各到一次 */
-const voiceQuoteRequests = new Map()
 /**
  * 参考线：滚动区顶端往下让 8px。
  *
@@ -697,6 +701,8 @@ function askDelete(title, message) {
 /** 从书库打开：把原件取回来（不用再选文件） */
 async function openFromLibrary(book) {
   toast('正在从书库读取 ' + (book.name || '') + '…')
+  // 先把书名写上标签：取书 / 解析可能要等一会儿，标签栏不该一直停在默认名
+  if (book && book.name) setReaderTabTitle(book.name)
   // 打开期间置位：这段时间 `hasBook()` 还是 false，而对侧栏来说
   // **"正在打开"和"没有书"必须区分**（见 readerBookInfo 的注释）
   state.loadingBook = true
@@ -875,6 +881,8 @@ async function sha256Hex(bytes) {
 
 async function openFile(file) {
   if (!file) return
+  // 选完文件就有文件名了：读文件之前先把标签标题写对
+  setReaderTabTitle(file.name)
   try {
     const bytes = new Uint8Array(await file.arrayBuffer())
     await openBytes(bytes, file.name)          // 本地打开的会顺手存进书库
@@ -901,6 +909,8 @@ async function openBytes(bytes, name, opts = {}) {
   closeDoc()
   state.name = name || '未命名.pdf'
   els.name.textContent = state.name
+  // 书名一拿到就先写进标签：不等 PDF 解析完，用户就能在标签栏认出打开的是哪一本
+  setReaderTabTitle(state.name)
   setToolbar('pdf')
   setEmptyVisible(false)
   els.status.textContent = '正在打开…'
@@ -1153,6 +1163,8 @@ async function loadDocument(bytes, name) {
     if (title) state.bookTitle = title
   } catch {}
   if (!state.bookTitle) state.bookTitle = state.name
+  // PDF 元数据里的完整书名已经读到：把标签从文件名换成真正的书名
+  setReaderTabTitle(state.bookTitle)
   els.pages.classList.toggle('rd-ebook-pages', !!doc.format)
   els.box.disabled = !!doc.format
   els.box.title = doc.format ? '电子书可直接选字翻译，无需框选识别' : '在页面上框选识别或翻译'
@@ -1280,6 +1292,8 @@ async function loadDocument(bytes, name) {
 
 function closeDoc() {
   flushSave()
+  // 关书 / 换书 / 打开失败都先回到默认标题，打开新书时再由 openBytes 写入新书名
+  setReaderTabTitle('')
   const hadBook = hasBook()
   cancelRestore('换书 / 关书')       // 换书时别让上一本的落位纠偏继续拽滚动条
   clearLinkHover()                  // 上一本的链接高亮不能留给下一本
@@ -1297,7 +1311,6 @@ function closeDoc() {
   state.doc = null
   state.pages = []
   state.bookTitle = ''
-  voiceSearchCache = { doc: null, promise: null, model: null }
   state.entries = []
   // 换书就换一份"已引用的段落"（下划线按书算，别把上一本的画到这一本上）
   state.refsSeen = []
@@ -2419,19 +2432,21 @@ function placeTipAt(node, rect) {
   // 先显形再量尺寸（hidden 时 offsetWidth 恒为 0，量出来会把位置算错）
   const w = node.offsetWidth || 120
   const h = node.offsetHeight || 32
-  let left = rect.left + rect.width / 2 - w / 2
-  let top = rect.top - h - 8
-  if (top < 8) top = rect.bottom + 8
-  // 纵向上也夹进视口：框很大时"摆到框下方"会掉出屏幕（框选动作条尤其容易）
-  top = Math.max(8, Math.min(window.innerHeight - h - 8, top))
-  left = Math.max(8, Math.min(window.innerWidth - w - 8, left))
-  node.style.left = left + 'px'
-  node.style.top = top + 'px'
+  const pos = placeSelectionTip({
+    anchor: rect, size: { width: w, height: h },
+    viewport: { width: window.innerWidth, height: window.innerHeight },
+  })
+  node.style.left = pos.left + 'px'
+  node.style.top = pos.top + 'px'
 }
 
 function showTipAt(range) {
-  const rect = range.getBoundingClientRect()
-  if (!rect || (!rect.width && !rect.height)) { hideTip(); return }
+  const viewport = { width: window.innerWidth, height: window.innerHeight }
+  const raw = typeof range.getClientRects === 'function' ? Array.from(range.getClientRects()) : [range.getBoundingClientRect()]
+  // Range 横跨多页/很多行时，getBoundingClientRect 的顶边可能在屏幕上方、底边在屏幕下方。
+  // 拿整块包围框去摆，动作条会被"放下方再夹进视口"一路夹到最底。只按当前真正看得见的选区摆。
+  const rect = visibleSelectionBounds(raw, viewport)
+  if (!rect) { hideTip(); return }
   els.tipTranslate.textContent = '翻译'
   els.tipTranslate.title = '翻译选中的这段'
   // PDF 这条路原先只有翻译与复制，想只引不翻的人没有入口（2026-11 用户要求补上）。
@@ -2594,201 +2609,6 @@ async function referenceSelection() {
     toast('设为引用失败：' + ((res && res.error && res.error.message) || '原因未知'), true)
   }
   return res || { ok: false }
-}
-
-// ── 语音找原文并设为引用（懒人模式，2026-12）──────────────────────────────────
-/**
- * 整本书的检索文字：只有当前页附近没找到时才调用，首次逐页 getTextContent，
- * 之后复用；换书后自动作废。同一本书同时被问两次时共用同一个 Promise，不重复解析。
- */
-function getVoiceSearchModel() {
-  const doc = state.doc
-  if (!doc || doc.format) return Promise.resolve(null)
-  if (voiceSearchCache.doc === doc) {
-    if (voiceSearchCache.model) return Promise.resolve(voiceSearchCache.model)
-    if (voiceSearchCache.promise) return voiceSearchCache.promise
-  }
-  const promise = collectSearchBook(doc, () => state.doc === doc).then((model) => {
-    if (state.doc === doc) voiceSearchCache = { doc, promise: null, model }
-    return model
-  }).catch((e) => {
-    if (voiceSearchCache.doc === doc) voiceSearchCache = { doc: null, promise: null, model: null }
-    throw e
-  })
-  voiceSearchCache = { doc, promise, model: null }
-  return promise
-}
-
-/**
- * 当前页附近几页的检索文字（±2 页）。只取这几页的文字层，代价很小；
- * 语音提到的大多是眼前或刚翻过的段落，先用这份找，找不到再整本找。
- */
-async function getNearbyVoiceSearchModel(current) {
-  const doc = state.doc
-  if (!doc || doc.format) return null
-  const cur = Math.max(1, Math.trunc(Number(current) || 1))
-  const from = Math.max(1, cur - 2)
-  const to = Math.min(doc.numPages, cur + 2)
-  const model = await collectSearchBook(doc, () => state.doc === doc, { from, to })
-  return model && !model.cancelled ? model : null
-}
-
-/** 一组锚点 → 可读原文（已渲染走文字层，没渲染现取 pdf.js 文字；都有空格修正）。 */
-async function textOfAnchors(anchors) {
-  const parts = []
-  for (const a of anchors || []) {
-    const src = await pageTextAt(a.page)
-    if (!src) continue
-    const t = src.slice(a.start, a.end)
-    if (t) parts.push(t)
-  }
-  return joinSlices(parts)
-}
-
-/**
- * 把语音匹配到的字面范围扩到它所在的整句。
- *
- * 为什么不能只信匹配窗口：语音只说/模糊记得半句时，Dice 分数最高的往往就是那一小段，
- * 于是书页上只划出"有一对年轻情侣，"这种几字碎片。这里在原句所在页的 raw 文本里
- * 找句首/句尾，把首段往前扩、末段往后扩；跨页时中间段保持不动。
- */
-async function expandQuoteAnchors(anchors) {
-  const list = (Array.isArray(anchors) ? anchors : [])
-    .map((a) => ({ page: a.page, start: a.start, end: a.end }))
-  if (!list.length) return list
-  const first = list[0]
-  const last = list[list.length - 1]
-  const rawOf = async (num) => {
-    const src = await pageTextAt(num)
-    return src ? String(src.raw || '') : ''
-  }
-  try {
-    if (first.page === last.page) {
-      const raw = await rawOf(first.page)
-      if (raw) {
-        const r = expandRangeToSentence(raw, first.start, first.end)
-        first.start = r.start
-        first.end = r.end
-      }
-      return list
-    }
-    const rawFirst = await rawOf(first.page)
-    if (rawFirst) {
-      const r = expandRangeToSentence(rawFirst, first.start, first.end, { forward: false })
-      first.start = r.start
-    }
-    const rawLast = await rawOf(last.page)
-    if (rawLast) {
-      const r = expandRangeToSentence(rawLast, last.start, last.end, { backward: false })
-      last.end = r.end
-    }
-  } catch {}
-  return list
-}
-
-/** 把一段已定位的原文报给共读侧、设为当前引用，并在本地立即画线。 */
-async function setVoiceReference(source, anchors) {
-  const context = await contextAround(anchors)
-  let res
-  try {
-    res = await callBackground({
-      action: 'setTranslationRef',
-      original: source,
-      ...(context ? { context } : {}),
-      url: 'reader://' + state.hash + (state.name ? '#' + state.name : ''),
-      pageTitle: state.name,
-      bookId: currentBookId(),
-      bookTitle: state.bookTitle || state.name || '',
-    })
-  } catch (e) {
-    res = { ok: false, error: { message: String((e && e.message) || e) } }
-  }
-  if (res && res.ok) {
-    // 与划词「设为引用」同一条乐观更新：书页绿线立刻出现，不等 SSE 回来
-    rememberRef({ source, translation: '', kind: 'text', anchors }, '')
-    scheduleSave()
-  }
-  return res || { ok: false }
-}
-
-/**
- * 语音内容 → 书里最像的一段 → 设为引用（返回给侧栏，让它在自动发送前选中）。
- * 只处理有文字层的 PDF：没有文字层的页整本检索串为空/极短，findApproximateText 会报 no-text。
- */
-async function voiceQuote(msg) {
-  const rid = String((msg && msg.requestId) || '')
-  if (!rid) return voiceQuoteNow(msg)
-  const seen = voiceQuoteRequests.get(rid)
-  if (seen) return seen.result || seen.promise
-  const promise = voiceQuoteNow(msg).then((result) => {
-    const now = Date.now()
-    for (const [k, v] of voiceQuoteRequests) {
-      if (now - v.at > 60000) voiceQuoteRequests.delete(k)
-    }
-    voiceQuoteRequests.set(rid, { at: now, result })
-    while (voiceQuoteRequests.size > 12) voiceQuoteRequests.delete(voiceQuoteRequests.keys().next().value)
-    return result
-  }, (err) => {
-    voiceQuoteRequests.delete(rid)
-    throw err
-  })
-  voiceQuoteRequests.set(rid, { at: Date.now(), promise })
-  return promise
-}
-
-async function voiceQuoteNow(msg) {
-  const transcript = String((msg && msg.transcript) || '').trim()
-  if (!transcript) return { ok: false, found: false, error: { message: '没有语音内容' } }
-  if (!hasBook()) return { ok: true, found: false, reason: 'no-book' }
-  if (state.doc.format) return { ok: true, found: false, reason: 'not-pdf' }
-  const cur = currentPage()
-  let hit = null
-  // 先只搜当前页附近几页：语音引用的大多是眼前这一段，不必每次解析整本书
-  try {
-    const near = await getNearbyVoiceSearchModel(cur)
-    if (near) {
-      hit = findApproximateText(near, transcript, { preferPages: [cur] })
-      // 附近没有才回退整本；附近已经"有但分不清"（ambiguous）就按歧义处理，不再扩大范围
-      if (!hit.found && hit.reason !== 'missing' && hit.reason !== 'no-text') {
-        return { ok: true, found: false, reason: hit.reason }
-      }
-    }
-  } catch {}
-  if (!hit || !hit.found) {
-    let model
-    try {
-      model = await getVoiceSearchModel()
-    } catch (e) {
-      return { ok: true, found: false, reason: 'search-failed', detail: String((e && e.message) || e) }
-    }
-    if (!model || model.cancelled) return { ok: true, found: false, reason: 'cancelled' }
-    hit = findApproximateText(model, transcript, { preferPages: [cur] })
-  }
-  if (!hit.found) return { ok: true, found: false, reason: hit.reason }
-
-  // 命中的窗口常常只是半句：先扩到所在整句，再拿它当引用
-  const anchors = await expandQuoteAnchors(hit.anchors)
-  const source = String(await textOfAnchors(anchors)).trim()
-  if (!source) return { ok: true, found: false, reason: 'empty-source' }
-
-  const res = await setVoiceReference(source, anchors)
-  if (!res.ok) return { ok: false, found: false, error: res.error || { message: '设为引用失败' } }
-
-  // 就在当前页：闪一下定位标记让用户看见机器划到哪；不在当前页就不抢滚动位置
-  if (anchors.some(a => a.page === cur)) scrollToAnchor(anchors[0], anchors)
-  return {
-    ok: true,
-    found: true,
-    quote: {
-      bookId: currentBookId(),
-      bookTitle: state.bookTitle || state.name || '',
-      selectedText: source,
-      sourceUrl: 'reader://' + state.hash + (state.name ? '#' + state.name : ''),
-      anchors,
-      page: anchors[0].page,
-      score: hit.score,
-    },
-  }
 }
 
 // ── 框选识别 / 翻译（扫描件 / 图片页）──────────────────────────────────────────
@@ -4067,6 +3887,8 @@ const onwardRuns = new Map()
 let selectedOnwardRun = ''
 const activeOnwardRuns = () => [...onwardRuns.values()].filter(run =>
   run.bookId === currentBookId() && Date.now() - run.updatedAt < 300000)
+// AI 交代（自主代读的几句话）上「添加到对话」的注释：草稿、侧栏待接手、已发送三路合起来画角标。
+let onwardNoteAnnotations = []
 const onwardView = createOnwardProgress({
   getActiveRuns: activeOnwardRuns,
   onSelectRun: runId => {
@@ -4077,6 +3899,7 @@ const onwardView = createOnwardProgress({
   container: document.body, getBookId: currentBookId, mountResult: mountReadingResult,
   onDelete: deleteOnwardResult, onError: message => toast(message, true),
   onAddToConversation: addOnwardToConversation,
+  getAnnotations: () => onwardNoteAnnotations,
   getPage: page => state.pages[page - 1], resolveAnchor,
   // 页边轨道/起点小旗被点：读到哪儿就带用户看哪儿（2026-12-10 用户要的"点线即到"）
   onJump: anchor => { if (anchor) scrollToAnchor(anchor) },
@@ -4089,6 +3912,32 @@ const onwardView = createOnwardProgress({
   // 页边小旗互相避让（段落代读 × 自主代读重叠时上下错开）
   onLayout: layoutAiFlags,
 })
+const isOnwardHandoffAnnotation = value => value?.source?.format === 'onward-handoff-v1' && typeof value.id === 'string'
+async function reloadOnwardNoteAnnotations() {
+  try {
+    const all = await chrome.storage.local.get(null)
+    const byId = new Map()
+    for (const list of Object.values(all.replyCommentDraftsV1 || {})) {
+      if (!Array.isArray(list)) continue
+      for (const annotation of list) if (isOnwardHandoffAnnotation(annotation)) byId.set(annotation.id, annotation)
+    }
+    for (const [key, value] of Object.entries(all)) {
+      if (key.startsWith('readingComment:') && isOnwardHandoffAnnotation(value?.annotation)) {
+        if (value.remove) byId.delete(value.annotation.id)
+        else byId.set(value.annotation.id, value.annotation)
+      } else if (key.startsWith('replyCommentSent:') && isOnwardHandoffAnnotation(value)) {
+        if (!byId.has(value.id)) byId.set(value.id, value)
+      }
+    }
+    onwardNoteAnnotations = [...byId.values()]
+    onwardView.refreshAnnotations()
+  } catch (e) { console.warn('[CoRead] 交代注释读取失败', e) }
+}
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area !== 'local') return
+  if (Object.keys(changes).some(key => key === 'replyCommentDraftsV1' || key.startsWith('readingComment:') || key.startsWith('replyCommentSent:'))) void reloadOnwardNoteAnnotations()
+})
+void reloadOnwardNoteAnnotations()
 function updateOnwardRun(data) {
   if (!data || data.bookId !== currentBookId()) return
   // 真正的进度到了，先把提交时那颗「等待中」圆点撤掉，避免和进度自己的起点圆点重合。
@@ -5265,8 +5114,6 @@ async function onReaderCommand(msg) {
     // msg.quote = 用户在侧栏译文里划出来的那一段（见 reader-notes.js 的划选共读）
     return await setAsReference(e, msg.quote)
   }
-  // 语音找原文（懒人模式）：成功时自己完成"设为引用"，只把结果回给侧栏
-  if (type === 'voiceQuote') return await voiceQuote(msg)
   if (type === 'retranslate') return await retranslateEntry(msg.id, msg.text)
   // 精译（2026-10-24）：开思考重译，慢但更准；toggle 在快速版/精译版之间切换
   if (type === 'precise') return await preciseTranslateEntry(msg.id)
@@ -5922,8 +5769,6 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
      */
     // 多本书同时开着时，让正确的阅读器回答，避免另一页抢先回报失败。
     if (msg.type === 'locate' && msg.bookId && msg.bookId !== currentBookId()) return
-    // 语音找原文同样是"当前这本"的事：不是这本书的阅读器不响应（否则会抢答）
-    if (msg.type === 'voiceQuote' && msg.bookId && msg.bookId !== currentBookId()) return
     if (msg.id && ENTRY_SCOPED_COMMANDS.has(msg.type) && !state.entries.some((e) => e.id === msg.id)) return
     // ⚠️ 必须带 catch：onReaderCommand 里一旦抛错（不是 return ok:false），
     // Promise 会静默 reject，sendResponse 永不执行 —— 后台的 await 只能超时，
@@ -6428,6 +6273,8 @@ async function handleOpenParam() {
     // 用户会以为跳错了（2026-11 用户反馈的那条路）。
     const chapter = Number(u.searchParams.get('chapter')) || 0
     // 等书库列表回来：从书库打开要那份元信息（书名、页数）才好看
+    const pendingName = u.searchParams.get('name') || ''
+    if (pendingName) setReaderTabTitle(pendingName)
     await loadLibrary().catch(() => {})
     const hit = (state.library || []).find((b) => String(b.hash).toLowerCase() === hash)
     await openFromLibrary(hit || { hash, name: u.searchParams.get('name') || '未命名.pdf' })

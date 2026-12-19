@@ -55,6 +55,8 @@ test('专辑状态：读得到笔记列表和签名 token', () => {
   assert.equal(data.boardId, BOARD_ID)
   assert.equal(data.title, 'coread')
   assert.equal(data.loading, false)
+  assert.equal(data.hasMore, false)
+  assert.equal(data.allNotesRecognized, true)
   // vm 里造的数组原型和外面不同，转成外层对象再比
   assert.deepEqual(JSON.parse(JSON.stringify(data.notes)), [{
     noteId: NOTE_ID,
@@ -104,4 +106,6 @@ test('专辑状态：结构变了不硬报错，返回空列表让隔离世界�
   assert.equal(data.ok, true)
   assert.equal(data.loading, true)
   assert.equal(data.notes.length, 0)
+  assert.notEqual(data.hasMore, false)
+  assert.equal(data.allNotesRecognized, false)
 })

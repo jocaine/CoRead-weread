@@ -8,11 +8,16 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 
 import {
-  compareVersions, extensionReleaseUrl, fetchDesktopRelease, parseDesktopRelease,
+  compareVersions, extensionReleaseUrl, fetchDesktopRelease, packageManifestUrl, parseDesktopRelease,
   parseExtensionRelease, portablePackageName, selectDesktopUpdate,
 } from '../desktop-update.js'
 
 const sha256 = 'a'.repeat(64)
+
+// 用当前发布私钥签出的固定测试夹具（私钥不入库，签名只用于单测验签路径）。
+const SIGNED_RELEASE_TEXT = "{\n  \"extensionVersion\": \"2.0.2\",\n  \"desktop\": {\n    \"version\": \"2.0.4\",\n    \"file\": \"CoRead-2.0.4-portable.zip\",\n    \"size\": 348010607,\n    \"sha256\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n  }\n}\n"
+const SIGNED_RELEASE_SIG = "OnsQi+rzZNsgpd35cu1pIqNbGcXFCGXy8X4N1CLEHUJrJUtc+N64s8FG0I2ipRk4OLlm34BEHbyzyPFu5Xxu2hSY/4k4+w6K5uTH6HKALUNds1HuU+n8A2YgmgWaQiu2la5sxvD2JXVS6WqcixMHpECzrlghAkdhzG+FVkQSyhdZ8Qmjr/s/zDEvWXwD1lDVfKmgthXhunnraYr0/2WREb34jqyIH7zcS17A5yMaOPxjh43WthKBO5MPKD8cFHW3Jnzo0JHhibGgh1IYOosKVF1oKi/c1C93oOOieW+x3wwQhEqqDgGrU6eFLS0AkKHVd8+ehcReYFMUpnU5qzq1lO89jUTOjOLyah8D8+1U+MlIwF7272U2AlCvIpy/8Am+G9J66x9qd8TydbXayAWCNStlxyA/uWuk5uHkUkEertW7naLrYsbFmwXqBvPRUSjzg3KOrUt3PVZ8haDx9Snl6ZscZUJxSTovst45LW9WVID5iqTqbcFbSaSsrgLL7aBpalkNYmHoUfKKpWMqNMAdE8wHrOvJPb47ZW3hqVD3TKoDyvoLGb8eQryjSwVYSqP4TNwiZtdQtmLaNcJJZ582NqsStmknqGr+JSGp82/0becr7KBr9bA4YbzirXRkYtUJ6uL0G5PAMqIGcPiF2EEggBDqJlGAM+6Ob4hssCFZGYo="
+
 
 function manifest(overrides = {}) {
   return {
@@ -88,22 +93,23 @@ test('parseExtensionRelease 只接受与当前扩展版本一致、且字段齐�
   assert.throws(() => parseExtensionRelease(null, '2.0.2'), /前端版本号/)
 })
 
-test('fetchDesktopRelease 用扩展自己的版本号请求配套清单，而不是 latest.json', async () => {
+test('fetchDesktopRelease 用扩展自己的版本号请求配套清单，并先验证 .sig 签名', async () => {
   const originalFetch = globalThis.fetch
   const calls = []
   globalThis.fetch = async (url, options) => {
-    calls.push({ url: String(url), options })
-    return {
-      ok: true,
-      json: async () => ({ extensionVersion: '2.0.2', desktop: manifest({ version: '2.0.4', file: 'CoRead-2.0.4-portable.zip' }) }),
-    }
+    const u = String(url)
+    calls.push({ url: u, options })
+    if (u.endsWith('.sig')) return { ok: true, text: async () => SIGNED_RELEASE_SIG + '\n' }
+    return { ok: true, text: async () => SIGNED_RELEASE_TEXT }
   }
   try {
     const release = await fetchDesktopRelease('2.0.2')
-    assert.equal(calls.length, 1)
+    assert.equal(calls.length, 2)
     assert.equal(calls[0].url, extensionReleaseUrl('2.0.2'))
+    assert.equal(calls[1].url, extensionReleaseUrl('2.0.2') + '.sig')
     assert.ok(!calls[0].url.endsWith('/latest.json'))
     assert.equal(calls[0].options.cache, 'no-store')
+    assert.equal(calls[1].options.cache, 'no-store')
     assert.equal(release.version, '2.0.4')
     assert.equal(release.file, 'CoRead-2.0.4-portable.zip')
     assert.ok(release.url.endsWith('/releases/CoRead-2.0.4-portable.zip'))
@@ -112,16 +118,30 @@ test('fetchDesktopRelease 用扩展自己的版本号请求配套清单，而不
   }
 })
 
-test('fetchDesktopRelease 拿不到配套清单或版本对不上时报错，不拿 latest.json 顶替', async () => {
+test('fetchDesktopRelease 遇到缺签名、坏签名、被改过的清单都拒绝，不拿 latest.json 顶替', async () => {
   const originalFetch = globalThis.fetch
+  const serve = (manifestResponse, sigResponse) => {
+    globalThis.fetch = async (url) => String(url).endsWith('.sig') ? sigResponse() : manifestResponse()
+  }
   try {
-    globalThis.fetch = async () => ({ ok: false, status: 404 })
+    serve(() => ({ ok: false, status: 404 }), () => ({ ok: true, text: async () => SIGNED_RELEASE_SIG }))
     await assert.rejects(() => fetchDesktopRelease('2.0.2'), /配套清单/)
-    globalThis.fetch = async () => ({ ok: true, json: async () => ({ extensionVersion: '2.0.1', desktop: manifest() }) })
-    await assert.rejects(() => fetchDesktopRelease('2.0.2'), /不是当前扩展版本/)
+    serve(() => ({ ok: true, text: async () => SIGNED_RELEASE_TEXT }), () => ({ ok: false, status: 404 }))
+    await assert.rejects(() => fetchDesktopRelease('2.0.2'), /签名/)
+    // 清单被改了一个字符：签名对不上，必须在解析前拒绝
+    serve(() => ({ ok: true, text: async () => SIGNED_RELEASE_TEXT.replace('2.0.4', '9.9.9') }), () => ({ ok: true, text: async () => SIGNED_RELEASE_SIG }))
+    await assert.rejects(() => fetchDesktopRelease('2.0.2'), /签名校验失败/)
+    // 签名有效但内容对应的不是当前扩展版本：验签通过后仍由 parseExtensionRelease 拒绝
+    serve(() => ({ ok: true, text: async () => SIGNED_RELEASE_TEXT }), () => ({ ok: true, text: async () => SIGNED_RELEASE_SIG }))
+    await assert.rejects(() => fetchDesktopRelease('2.0.3'), /不是当前扩展版本/)
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+test('packageManifestUrl 按版本给出 update.ps1 要验签的安装包清单地址', () => {
+  assert.equal(packageManifestUrl('2.0.4'), 'https://coread.oss-cn-beijing.aliyuncs.com/releases/packages/2.0.4.json')
+  assert.throws(() => packageManifestUrl('../latest'), /版本号/)
 })
 
 test('设置页用扩展自己的版本号去查配套清单', () => {

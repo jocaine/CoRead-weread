@@ -7,6 +7,56 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { syncVideoMeta, syncVideoViewed } from '../lib/video-meta.js'
 
+test('视频追问完成后独立于代读结果标记未读，侧栏真正显示回复后才清除', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec(`CREATE TABLE messages (id INTEGER PRIMARY KEY, conv TEXT, role TEXT, status TEXT, reply_to INTEGER, payload TEXT);
+      INSERT INTO messages VALUES
+        (1, 'video_BV1', 'assistant', 'ok', 10, '{"guidedReading":{}}'),
+        (2, 'video_BV1', 'assistant', 'ok', 11, NULL),
+        (3, 'video_BV1', 'assistant', 'failed', 12, NULL),
+        (4, 'video_BV1', 'assistant', 'ok', 13, '{"guidedReading":{}}'),
+        (5, 'video_BV2', 'assistant', 'ok', 14, NULL);`)
+    const receiver = fs.readFileSync(new URL('../../receiver/index.js', import.meta.url), 'utf8')
+    const replyQuery = receiver.match(/const latestReply = store\.db\.prepare\(\s*"([^"]+)"/)?.[1]
+    assert.ok(replyQuery)
+    const replyId = db.prepare(replyQuery).get('video_BV1').id
+    assert.equal(replyId, 2)
+
+    const source = fs.readFileSync(new URL('../../extension/sidebar.js', import.meta.url), 'utf8')
+    const block = source.slice(source.indexOf('function videoResultIsUnread('), source.indexOf("window.addEventListener('storage',", source.indexOf('function videoResultIsUnread(')))
+    const local = new Map([['coread-video-viewed:1', '1']])
+    const document = { visibilityState: 'hidden', addEventListener() {}, getElementById() {} }
+    const target = { dataset: { book: 'video_BV1', messageId: String(replyId) }, isConnected: true }
+    let onIntersection, currentBook = 'video_BV1'
+    const context = vm.createContext({
+      localStorage: { getItem: k => local.get(k), setItem: (k, v) => local.set(k, v) },
+      document, target, msgInCurrentContext: el => el.dataset.book === currentBook,
+      IntersectionObserver: class {
+        constructor(fn) { onIntersection = fn }
+        observe() {}
+        unobserve() {}
+      },
+      syncVideoState: () => syncVideoViewed(db, [...local.keys()].map(k => Number(k.split(':')[1]))),
+    })
+    vm.runInContext(block, context)
+    vm.runInContext('observeVideoReply(target)', context)
+    const unread = () => vm.runInContext('videoResultIsUnread(target.dataset.messageId)', context)
+    const intersect = height => onIntersection([{ target, intersectionRect: { height } }])
+    intersect(20)
+    assert.equal(unread(), true, '隐藏时回复完成仍未读，即使代读结果已看过')
+    document.visibilityState = 'visible'
+    intersect(0)
+    currentBook = 'video_BV2'
+    intersect(20)
+    assert.equal(unread(), true, '回复在可见区域以外或切到另一场对话时保持未读')
+    currentBook = 'video_BV1'
+    intersect(20)
+    assert.equal(unread(), false)
+    assert.deepEqual(syncVideoViewed(db), [1, 2], '继续复用原有的本机已读记录')
+  } finally { db.close() }
+})
+
 test('封面与已读状态在清空浏览器副本后仍从本机恢复，旧副本不会盖掉新地址', async () => {
   const db = new DatabaseSync(':memory:')
   db.exec('CREATE TABLE messages (id INTEGER PRIMARY KEY, conv TEXT, role TEXT)')

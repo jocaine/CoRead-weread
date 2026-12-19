@@ -4,8 +4,10 @@
  * 由 service_worker.js 调用 installTranslateBackground() 装配。不写 DOM：
  * 遮罩框选、裁剪、气泡都在 translate-overlay.js（按需注入的 content script）里。
  *
- * 模型配置的唯一真源是 CoRead 的 agent/api-config.json（经 receiver GET /api-config），
- * 本模块每次调用前读一次并更新本地缓存；receiver 没起来时退回缓存，翻译仍可用。
+ * 模型配置的唯一真源是 CoRead 的 data/config/api-config.json，只由本机服务（receiver）读取。
+ * 本模块不接触 API Key、不直连模型域名：翻译/识图请求统一 POST 给 receiver 的
+ * /translate/chat，由本机服务代发上游。因此扩展不需要 host permission（没有“授权访问
+ * 模型域名”），本地存储里也不再留 Key 的副本。
  *
  * 消息协议（content script / 侧栏翻译面板 → 本模块，全部走 chrome.runtime.sendMessage）：
  *   { action: 'getTranslateStatus' }          → { ok, status }   面板状态（不含 API Key）
@@ -21,25 +23,22 @@
 import './video-url.js'
 
 import {
-  API_CONFIG_PATH,
   IMAGE_PROMPT,
   RECEIVER_URL,
   RECOGNIZE_PROMPT,
   RETRY_PROMPT,
   RETRY_RECOGNIZE_PROMPT,
   STORE_KEYS,
+  TRANSLATE_CHAT_PATH,
+  TRANSLATE_STATUS_PATH,
   TRANSLATE_SYSTEM_PROMPT,
   TRANSLATE_SYSTEM_PROMPT_OCR,
-  buildChatBody,
   buildImageContent,
   buildRelocatePrompt,
   buildTextContent,
   buildTranslateContent,
-  chatCompletionsUrl,
-  classifyFetchError,
   classifyHttpError,
   extractReplyText,
-  originPattern,
   parseRecognized,
   parseRelocateReply,
   parseTranslation,
@@ -47,7 +46,10 @@ import {
   relocateSnippet,
 } from './translate-protocol.js'
 
-const UPSTREAM_TIMEOUT_MS = 60_000
+/** 等本机服务回话的时限：本机服务自己给上游 60 秒，这里必须比它长。 */
+const RECEIVER_CHAT_TIMEOUT_MS = 75_000
+/** 旧版把含 API Key 的整份配置缓存在扩展本地；现在不再需要，启动时清掉遗留副本。 */
+const LEGACY_CONFIG_KEY = 'stConfig'
 const MAX_TEXT_CHARS = 6000
 /**
  * 问"最后那个阅读器标签页开着哪本书"的上限（2026-10-27）。
@@ -66,13 +68,6 @@ const LAST_READER_PROBE_MS = 500
 const PRECISE_MAX_TOKENS = 16384
 const ACTION_TITLE = 'CoRead'
 const OVERLAY_FILE = 'translate-overlay.js'
-
-// 连通性探测用的地址：用来回答「是浏览器整体上不了网，还是只有这个模型地址不通」。
-// 2026-10-24 从 www.gstatic.com 换成百度：gstatic 是 Google 域名，国内本来就不一定通，
-// 通不了时结论会变成"本机外网整体不通"——把真正的原因（系统代理/VPN 指向了一个没在跑
-// 的端口）盖掉。百度是国内的，通不了才更可能真的是浏览器上不了网。
-const PROBE_URL = 'https://www.baidu.com/robots.txt'
-const PROBE_TIMEOUT_MS = 5000
 
 const HANDLERS = {
   getTranslateStatus,
@@ -102,6 +97,8 @@ const HANDLERS = {
 
 /** 由 service_worker.js 调用一次。 */
 export function installTranslateBackground() {
+  // 模型调用改走本机服务后，扩展不再持有 Key；把旧版缓存从 chrome.storage.local 清掉。
+  try { chrome.storage.local.remove(LEGACY_CONFIG_KEY).catch(() => {}) } catch {}
   chrome.commands.onCommand.addListener(async (command) => {
     // 阅读器页面：快捷键转成命令发过去。
     // 不能指望页面自己监听按键 —— 侧栏（或别的面板）有焦点时，按键根本到不了页面。
@@ -319,86 +316,24 @@ async function readEnabled() {
 }
 
 /**
- * 配置以 CoRead 的 agent/api-config.json 为唯一真源（经 receiver 读取），每次调用先读真源
- * 并刷新本地缓存；receiver 没起来时退回缓存。
- * 翻译与识图用「模型 API 配置 → 翻译与识图」这一组（visionBase/visionKey/visionModel）：
- * 已填写的项覆盖对话模型同名项，未填写的项沿用对话模型的值。
+ * 工具箱状态：翻译开关和“配没配、用哪个模型”来自本机服务；不含地址与 Key。
+ * 模型调用所需的地址、Key 全在 receiver 进程里，扩展只问状态，不拿配置。
  */
-async function readConfig() {
+async function getTranslateStatus() {
   const enabled = await readEnabled()
-  const store = await chrome.storage.local.get([STORE_KEYS.config])
-  const cached = store[STORE_KEYS.config] || {}
-
-  let live = null
+  let configured = false
+  let model = ''
   let syncError = ''
   try {
-    const resp = await fetch(RECEIVER_URL + API_CONFIG_PATH)
+    const resp = await fetch(RECEIVER_URL + TRANSLATE_STATUS_PATH)
     if (!resp.ok) throw new Error('HTTP ' + resp.status)
     const data = await resp.json()
-    const vision = data?.vision?.custom && typeof data.vision.custom === 'object'
-      ? {
-          apiBase: String(data.vision.custom.apiBase ?? '').trim().replace(/\/+$/, ''),
-          apiKey: String(data.vision.custom.apiKey ?? '').trim(),
-          model: String(data.vision.custom.model ?? '').trim(),
-        }
-      : null
-    // 对话模型没配、但「翻译与识图」自己配齐了地址与 Key，也算有可用配置：
-    // 以前覆盖项存在扩展本地能单独用，搬进服务端配置后这条不能被「对话模型未配置」挡死。
-    const chatReady = !!(data && data.apiBase && data.apiKey)
-    const visionReady = !!(data?.vision?.effective?.apiBase && data?.vision?.effective?.apiKey)
-    if (chatReady || visionReady) {
-      live = {
-        apiBase: String(data.apiBase ?? '').trim(),
-        apiKey: String(data.apiKey ?? '').trim(),
-        model: String(data.model ?? '').trim(),
-        vision,
-        syncedAt: Date.now(),
-      }
-      await chrome.storage.local.set({ [STORE_KEYS.config]: live })
-    } else {
-      syncError = '尚未配置模型 API'
-    }
+    const st = data && data.status && typeof data.status === 'object' ? data.status : {}
+    configured = st.configured === true
+    model = String(st.model || '')
+    syncError = String(st.syncError || '')
   } catch {
     syncError = 'CoRead 本机服务未连接'
-  }
-
-  const base = live || {
-    apiBase: String(cached.apiBase ?? '').trim(),
-    apiKey: String(cached.apiKey ?? '').trim(),
-    model: String(cached.model ?? '').trim(),
-    vision: cached.vision && typeof cached.vision === 'object' ? cached.vision : null,
-  }
-  const baseModel = String(base.model ?? '').trim()
-  const baseApiBase = String(base.apiBase ?? '').trim()
-  const vision = base.vision && typeof base.vision === 'object' ? base.vision : {}
-  const visionApiBase = String(vision.apiBase ?? '').trim().replace(/\/+$/, '')
-  const visionApiKey = String(vision.apiKey ?? '').trim()
-  const visionModel = String(vision.model ?? '').trim()
-  return {
-    enabled,
-    apiBase: visionApiBase || baseApiBase,
-    apiKey: visionApiKey || String(base.apiKey ?? '').trim(),
-    model: visionModel || baseModel,
-    baseApiBase,
-    baseModel,
-    override: { apiBase: !!visionApiBase, apiKey: !!visionApiKey, model: !!visionModel },
-    fromCache: !live,
-    syncError,
-  }
-}
-
-/** 侧栏工具箱用的状态。不含 API Key。 */
-async function getTranslateStatus() {
-  const cfg = await readConfig()
-  let origin = ''
-  let granted = false
-  if (cfg.apiBase) {
-    try {
-      origin = originPattern(cfg.apiBase)
-      granted = await chrome.permissions.contains({ origins: [origin] })
-    } catch {
-      origin = ''
-    }
   }
 
   // 当前页已记录的译文条数（「贴回本页译文」按钮的角标）
@@ -423,18 +358,10 @@ async function getTranslateStatus() {
   return {
     ok: true,
     status: {
-      enabled: cfg.enabled,
-      apiBase: cfg.apiBase,
-      baseApiBase: cfg.baseApiBase,
-      origin,
-      granted,
-      configured: !!(cfg.apiBase && cfg.apiKey),
-      model: cfg.model,
-      baseModel: cfg.baseModel,
-      override: cfg.override,
-      usingOverride: !!(cfg.override.apiBase || cfg.override.apiKey || cfg.override.model),
-      fromCache: cfg.fromCache,
-      syncError: cfg.syncError,
+      enabled,
+      configured,
+      model,
+      syncError,
       pageUrl,
       recordTotal,
       recordError,
@@ -446,56 +373,46 @@ async function getTranslateStatus() {
 // ── 调用模型 ──────────────────────────────────────────────────────────────────
 
 /**
- * 模型请求失败后补做的一次连通性探测：拿一个与模型服务无关的公共端点试一下。
- *
- * 为什么需要：浏览器对「DNS 失败 / 端口不通 / 地址缺协议头 / 被系统代理挡住」只回同一句
- * Failed to fetch，光看那句话无法判断该去修配置还是修网络。探测结果让文案能直接说清楚：
- *   · 探测也失败 → 连别的外网也不通（常见元凶：系统代理指向了一个没在跑的端口）
- *   · 探测成功   → 网络整体是通的，问题只在这个模型地址（域名/端口/被单独拦）
- * 只在出错路径上跑一次，正常翻译完全不受影响；探测失败也不上报，只当没探到。
- *
- * @returns {Promise<string>} 结论句子；探不出来时返回空串
+ * 把一次模型请求交给本机服务（receiver POST /translate/chat）。
+ * 真正的模型地址、Key、上游请求都在 receiver 进程里：扩展不接触 Key，也不直连模型域名。
+ * 返回 { ok:true, status, body } = 本机服务已拿到上游的 HTTP 响应（成功与否看 status）；
+ * 返回 { ok:false, error } = 本机服务没跑、请求被拒、或根本没连上上游。
  */
-async function probeInternet() {
+async function postTranslateChat(payload) {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
+  const timer = setTimeout(() => controller.abort(), RECEIVER_CHAT_TIMEOUT_MS)
+  let resp
   try {
-    await fetch(PROBE_URL, { method: 'GET', signal: controller.signal, cache: 'no-store' })
-    return '但浏览器访问其它网站是通的：问题在这个模型地址，或代理规则把它拦了'
+    resp = await fetch(RECEIVER_URL + TRANSLATE_CHAT_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    })
   } catch (e) {
-    const nm = String(e?.name ?? '')
-    if (nm === 'AbortError') return '浏览器访问其它网站也超时：当前很可能整体上不了网（看下系统代理/VPN 指向的端口是否在运行）'
-    return '浏览器访问其它网站也失败：当前很可能整体上不了网（看下系统代理/VPN 指向的端口是否在运行）'
+    if (e?.name === 'AbortError') return fail('TIMEOUT', '本机服务长时间没有返回翻译结果，请重试')
+    return fail('LOCAL_SERVICE', 'CoRead 本机服务未连接，无法调用模型。请确认托盘程序正在运行', String(e?.message || e))
   } finally {
     clearTimeout(timer)
   }
+  let data = null
+  try { data = await resp.json() } catch {}
+  if (!resp.ok || !data || typeof data !== 'object') {
+    return fail('LOCAL_SERVICE', '本机服务未能完成翻译请求（HTTP ' + resp.status + '）')
+  }
+  if (data.ok !== true) {
+    const err = data.error && typeof data.error === 'object' ? data.error : {}
+    return fail(err.code || 'LOCAL_SERVICE', err.message || '本机服务未能完成翻译请求', err.detail || '')
+  }
+  return { ok: true, status: Number(data.status) || 0, body: typeof data.body === 'string' ? data.body : '' }
 }
 
 /** 上一次请求时上游是否拒了 thinking / response_format。拒过就不再发，免得每次都白跑 400。 */
 let thinkingRejected = false
 let jsonModeRejected = false
 
-/** 发一次 chat/completions（超时/网络异常原样抛给调用方，它要带着地址分类）。 */
-async function postChat(target, apiKey, opts) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS)
-  try {
-    return await fetch(target, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + apiKey,
-      },
-      body: JSON.stringify(buildChatBody(opts)),
-      signal: controller.signal,
-    })
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
 /**
- * 发一次模型请求，取回正文。
+ * 发一次模型请求，取回正文。请求经本机服务转发，这里只保留降级顺序与回复解析。
  *
  * 2026-11 为「重译结果格式不正确」这条报错改过三处（现场见 translate-protocol.js 的
  * buildChatBody 注释）：
@@ -513,43 +430,20 @@ async function postChat(target, apiKey, opts) {
  *   字段，模型会先推一遍再答，短段约 5 秒、1900 字长段约 25 秒。只有「精译」传 false。
  */
 async function chat({ content, system = '', maxTokens = 8192, jsonMode = true, noThinking = true }) {
-  const cfg = await readConfig()
-  if (!cfg.apiBase || !cfg.apiKey) {
-    return fail('NOT_CONFIGURED', '尚未配置模型 API。请在侧栏「⋯ → 模型 API 配置」的「翻译与识图」页填写地址与 Key')
-  }
-  if (!cfg.model) {
-    return fail('NOT_CONFIGURED', '未指定模型。请在侧栏「⋯ → 模型 API 配置 → 翻译与识图」中填写模型名')
-  }
-
-  // 模型域名需在可选权限中授权，否则 fetch 会被浏览器拦截（表现为 Failed to fetch）
-  try {
-    const pattern = originPattern(cfg.apiBase)
-    const granted = await chrome.permissions.contains({ origins: [pattern] })
-    if (!granted) {
-      return fail('NEED_GRANT', '尚未授权访问模型域名 ' + pattern + '。请在侧栏「⋯ → 工具箱 → 翻译」点击「授权访问模型域名」', pattern)
-    }
-  } catch {}
-
-  const target = chatCompletionsUrl(cfg.apiBase)
   // 降级顺序见 translate-protocol.js 的 planChatAttempts（纯函数、有单测）：
   // 第一发按调用方的要求（精译要的就是 noThinking:false = 不传 thinking 字段）；
   // 本来关着思考的，才需要第二发去试"开思考"。
   const attempts = planChatAttempts({ jsonMode, noThinking, jsonModeRejected, thinkingRejected })
 
-  let resp
+  let resp = null
   let body = ''
   let okAt = -1
   for (let i = 0; i < attempts.length; i++) {
     const opt = attempts[i]
-    try {
-      resp = await postChat(target, cfg.apiKey, { model: cfg.model, content, system, maxTokens, ...opt })
-    } catch (e) {
-      // 带上 target：浏览器对 DNS 失败 / 端口不通 / 地址缺协议头 / 被系统代理挡住都只回一句
-      // Failed to fetch，没有这个地址与这次探测，就无法区分是「配置写错了」还是「网络到不了」。
-      return { ok: false, error: classifyFetchError(e, target, await probeInternet()) }
-    }
-    body = await resp.text()
-    if (resp.ok) { okAt = i; break }
+    resp = await postTranslateChat({ content, system, maxTokens, jsonMode: opt.jsonMode, noThinking: opt.noThinking })
+    if (!resp.ok) return resp
+    body = resp.body
+    if (resp.status >= 200 && resp.status < 300) { okAt = i; break }
     // 只在"还有备选、且像是字段不被认"时才降级：400 是这一类的典型表现
     if (resp.status !== 400 || i === attempts.length - 1) break
   }
@@ -562,7 +456,7 @@ async function chat({ content, system = '', maxTokens = 8192, jsonMode = true, n
       if (attempts[i].jsonMode && !good.jsonMode) jsonModeRejected = true
     }
   }
-  if (!resp.ok) return { ok: false, error: classifyHttpError(resp.status, body) }
+  if (!resp || resp.status < 200 || resp.status >= 300) return { ok: false, error: classifyHttpError(resp ? resp.status : 0, body) }
 
   let payload
   try {
@@ -590,7 +484,7 @@ async function chat({ content, system = '', maxTokens = 8192, jsonMode = true, n
  *
  * 为什么不直接 export chat：图片必须放在 user 消息的内容数组里（见 buildImageContent），
  * 而且这条路只认纯文本输出（jsonMode: false，模型直接回正文、不要求 JSON）。
- * 配置、域名授权、上游错误分类全部沿用翻译那套，不新开一条配置来源。
+ * 配置来源、本机服务转发、上游错误分类全部沿用翻译那套，不新开一条配置来源。
  */
 export async function visionChat({ prompt, dataUrl, maxTokens = 4096 }) {
   return chat({ content: buildImageContent(prompt, dataUrl), maxTokens, jsonMode: false })
@@ -1194,10 +1088,6 @@ async function readerCommand(msg) {
     // 只有 reference 用得上；漏掉它的话阅读器只能退回"整卡"，表现是"划了半句、
     // 进引用的却是整页译文"——而且不报错。转发是白名单式的，所以新增字段必须加成这里。
     quote: msg && msg.quote,
-    // 语音找原文（懒人模式）：整段语音转写。只给 voiceQuote 用；同样必须白名单转发。
-    transcript: msg && msg.transcript,
-    // 同一条命令从"侧栏直发"和"后台广播"各到阅读器一次，用请求号去重（见 reader.js voiceQuote）
-    requestId: msg && msg.requestId,
     /**
      * bookId：**删除引用时**要带上它（forgetRef）。
      *

@@ -9,6 +9,8 @@
 // 扩展拿自己 manifest 的版本号去取对应的那一份。这样 Windows 程序继续发新版时，
 // 已有配套清单的扩展仍然只会看到自己配套的那个版本；只有它那份清单被更新才变化。
 // 只认 latest.json 的旧版扩展（2.0.1 及更早）仍由 latest.json 得到最新 Windows 程序。
+import { verifyReleaseSignature, signatureUrlFor } from './release-verify.js'
+
 const releaseBase = 'https://coread.oss-cn-beijing.aliyuncs.com/releases/'
 const versionPattern = /^\d+\.\d+\.\d+$/
 const sha256Pattern = /^[0-9a-f]{64}$/
@@ -57,6 +59,13 @@ export function extensionReleaseUrl(extensionVersion) {
   return releaseBase + 'extensions/' + version + '.json'
 }
 
+// 每个 Windows 安装包各自一份清单（update.ps1 按压缩包文件名里的版本号取它验签）。
+export function packageManifestUrl(version) {
+  const v = String(version || '')
+  if (!versionPattern.test(v)) throw new Error('Windows 程序版本号不合法')
+  return releaseBase + 'packages/' + v + '.json'
+}
+
 /**
  * 校验“扩展版本 → Windows 程序发布信息”的配套清单。
  *
@@ -75,10 +84,28 @@ export function parseExtensionRelease(value, extensionVersion) {
 }
 
 export async function fetchDesktopRelease(extensionVersion) {
-  const response = await fetch(extensionReleaseUrl(extensionVersion), {
+  const url = extensionReleaseUrl(extensionVersion)
+  const response = await fetch(url, {
     cache: 'no-store',
     signal: AbortSignal.timeout(8000),
   })
   if (!response.ok) throw new Error('无法读取当前扩展版本的配套清单')
-  return parseExtensionRelease(await response.json(), extensionVersion).desktop
+  // 验签覆盖的是服务器返回的**原始文本字节**；先验签再 JSON.parse，
+  // 不能先解析再重新序列化（字段顺序、空白变了签名就对不上）。
+  const text = await response.text()
+  let sigResponse
+  try {
+    sigResponse = await fetch(signatureUrlFor(url), {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(8000),
+    })
+  } catch { throw new Error('无法读取当前扩展版本的配套清单签名') }
+  if (!sigResponse.ok) throw new Error('无法读取当前扩展版本的配套清单签名')
+  const signature = await sigResponse.text()
+  if (!(await verifyReleaseSignature(text, signature))) {
+    throw new Error('配套清单签名校验失败，已拒绝这份更新信息')
+  }
+  let value
+  try { value = JSON.parse(text) } catch { throw new Error('配套清单不是合法 JSON') }
+  return parseExtensionRelease(value, extensionVersion).desktop
 }

@@ -122,29 +122,6 @@
   color: var(--co-text-3);
 }
 .voice-summary { margin: 0; }
-.voice-dependent {
-  display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  visibility: hidden;
-  transition: grid-template-rows 180ms cubic-bezier(.4, 0, .2, 1), opacity 120ms ease-out, visibility 0s linear 180ms;
-}
-.voice-dependent.is-open {
-  grid-template-rows: 1fr;
-  opacity: 1;
-  visibility: visible;
-  transition: grid-template-rows 180ms cubic-bezier(.4, 0, .2, 1), opacity 120ms ease-out, visibility 0s;
-}
-.voice-dependent-inner { overflow: hidden; min-height: 0; }
-.voice-dependent-card {
-  margin-top: 12px;
-  padding: 12px;
-  border-radius: 12px;
-  background: var(--co-surface);
-}
-.voice-dependent-card .api-input { background: var(--co-canvas); }
-.voice-dependent-card .voice-label { margin-bottom: 6px; }
-.voice-dependent-card .voice-note { margin-top: 6px; }
 .voice-button {
   min-height: 32px;
   padding: 4px 12px;
@@ -285,5 +262,5 @@
   #speech-mic, .voice-button, .voice-link { min-width: 44px; min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  #speech-mic, .speech-panel button, .voice-button, .segmented-option span, .voice-dependent { transition: none; }
+  #speech-mic, .speech-panel button, .voice-button, .segmented-option span { transition: none; }
 }

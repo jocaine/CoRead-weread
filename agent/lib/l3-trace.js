@@ -75,6 +75,9 @@ export function renderTraceEvent(evt) {
     case 'note':
       return `\n> ${str(e.text)}\n`
 
+    case 'verification-plan':
+      return `\n## ① 待联网核查的事实（不是回答草稿）\n\n- 待查：${(e.verify || []).length} 项\n\n${fence(e.raw)}\n`
+
     case 'draft': {
       const dirs = Array.isArray(e.directions) ? e.directions : []
       const verify = Array.isArray(e.verify) ? e.verify : []
@@ -220,7 +223,7 @@ export function renderTraceEvent(evt) {
         '',
         e.kid
           ? `## ${h(3)} 回归汇总 · ${str(e.kid)}（并成一段中转记录往上传，用户看不到）`
-          : '## ③ R4 的输入（草稿 + 全部报告；用户看不到这一块）',
+          : String(e.message || '').includes('【原始草稿】') ? '## ③ R4 的输入（草稿 + 全部报告；历史记录）' : '## ③ 最终回答输入（搜索结果 + 旧讨论）',
         '',
         fence(e.message),
         '',

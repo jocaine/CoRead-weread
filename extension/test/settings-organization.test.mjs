@@ -52,6 +52,17 @@ test('manifest 新增语音输入快捷键；后台与侧栏之间有唯一的�
   assert.match(sidebarSource, /Alt\+V 被 Chrome 占用/)
 })
 
+test('工具箱页签按产品重要度排序：自动代读 → 随身共读 → 翻译 → 语音输入 → 快捷键，默认落在自动代读', () => {
+  const start = html.indexOf('id="tb-tabs"')
+  const end = html.indexOf('</div>', start)
+  const tabs = [...html.slice(start, end).matchAll(/<button class="tb-tab([^"]*)" data-tab="([^"]+)"/g)]
+    .map(m => ({ on: m[1].includes('on'), tab: m[2] }))
+  assert.deepEqual(tabs.map(t => t.tab), ['reading', 'qq', 'translate', 'voice', 'shortcuts'])
+  assert.ok(tabs[0].on, '默认选中的应是第一项自动代读')
+  assert.ok(tabs.slice(1).every(t => !t.on), '其他页签不应默认选中')
+  assert.match(sidebarSource, /getElementById\('mm-toolbox'\)[^\n]*openToolbox\('reading'\)/)
+})
+
 test('懒人模式的开关、自动发送与自动朗读都有接线', () => {
   assert.match(speechSource, /async function microphone\(input, button, options = \{\}\)/)
   assert.match(speechSource, /options\.autoSend/)

@@ -1,0 +1,158 @@
+/**
+ * 翻译 / 识图的模型调用（本机服务侧）。
+ *
+ * 2026-12 起，扩展不再自己拿 API Key 直连模型域名：它把要翻译的内容 POST 给
+ * receiver 的 /translate/chat，由这里用「模型 API 配置 → 翻译与识图」这一组配置
+ * （visionBase/visionKey/visionModel，未填的项沿用对话模型）请求上游。
+ *
+ * 这样做的两个直接结果：
+ *   1. 扩展不需要为模型域名申请 host permission，工具箱里不再有“授权访问模型域名”；
+ *   2. API Key 只留在本机 data/config 一处，扩展的存储里与请求体里都不再出现 Key。
+ *
+ * 本模块每次调用前重读配置（与以前一样，改完配置无需重启）；不打印、不返回 Key。
+ */
+import { resolveApiConfig, resolveVisionConfig, API_CONFIG_FILE, ENV_FILE } from './api-config.js'
+import { buildChatBody, chatCompletionsUrl } from '../../extension/translate-protocol.js'
+
+/** 单次上游请求的时限。扩展侧另有更长的接收时限，避免它先于这里放弃。 */
+export const TRANSLATE_UPSTREAM_TIMEOUT_MS = 60_000
+
+/** 同一次请求最多接受的内容块（正常只有「文字」或「文字 + 一张图」两块）。 */
+const MAX_CONTENT_PARTS = 8
+
+/** 把扩展发来的 content 收成已知形状：字符串，或 text / image_url 的内容块数组。 */
+function sanitizeContent(content) {
+  if (typeof content === 'string') return content.trim() ? content : null
+  if (!Array.isArray(content) || content.length === 0 || content.length > MAX_CONTENT_PARTS) return null
+  const parts = []
+  for (const part of content) {
+    if (!part || typeof part !== 'object') return null
+    if (part.type === 'text' && typeof part.text === 'string') {
+      parts.push({ type: 'text', text: part.text })
+    } else if (part.type === 'image_url' && typeof part.image_url?.url === 'string') {
+      const url = part.image_url.url
+      // 截图走 data:image/…；也允许模型服务能从公网取的图片地址。其它一律不收。
+      if (!/^data:image\/[A-Za-z0-9.+-]+;base64,/i.test(url) && !/^https?:\/\//i.test(url)) return null
+      parts.push({ type: 'image_url', image_url: { url } })
+    } else {
+      return null
+    }
+  }
+  return parts
+}
+
+/**
+ * 校验扩展提交的请求。只收本接口需要的五个字段，其余忽略。
+ * @returns {{ok: true, value: object} | {ok: false, error: string}}
+ */
+export function validateTranslateChatInput(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return { ok: false, error: '请求内容无效' }
+  const content = sanitizeContent(data.content)
+  if (!content) return { ok: false, error: '待翻译内容为空或格式不对' }
+  const system = data.system == null ? '' : String(data.system)
+  if (system.length > 20_000) return { ok: false, error: '系统提示过长' }
+  let maxTokens = 8192
+  if (data.maxTokens != null) {
+    const n = Number(data.maxTokens)
+    if (!Number.isFinite(n)) return { ok: false, error: 'maxTokens 无效' }
+    maxTokens = Math.min(32768, Math.max(1, Math.trunc(n)))
+  }
+  return {
+    ok: true,
+    value: {
+      content,
+      system,
+      maxTokens,
+      jsonMode: data.jsonMode !== false,
+      noThinking: data.noThinking !== false,
+    },
+  }
+}
+
+/**
+ * 把 Node fetch 的失败讲成人能看懂的诊断。与浏览器那句笼统的 Failed to fetch 不同，
+ * Node 会把真正的原因放在 err.cause.code 里（ENOTFOUND / ECONNREFUSED / 证书错误…）。
+ * @returns {{code: string, message: string, detail: string}}
+ */
+export function classifyNodeFetchError(err, target = '') {
+  const name = String(err?.name ?? '')
+  const cause = err?.cause
+  const causeCode = String(cause?.code || err?.code || '')
+  const msg = String(err?.message ?? err ?? '')
+  const where = target ? '，请求地址 ' + target : ''
+  const detail = [name, causeCode, msg, cause?.message, target ? 'target=' + target : ''].filter(Boolean).join(' | ')
+  if (name === 'AbortError' || causeCode === 'ABORT_ERR' || /abort/i.test(msg)) {
+    return { code: 'TIMEOUT', message: '模型服务在时限内未响应（超时），请重试或更换模型', detail }
+  }
+  const known = /^(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EPIPE|ENETDOWN|EACCES|ERR_TLS_CERT_ALTNAME_INVALID|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|CERT_HAS_EXPIRED|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)$/
+  if (known.test(causeCode) || name === 'TypeError') {
+    return {
+      code: 'NETWORK',
+      message: '无法连接模型服务' + where + (causeCode ? '（' + causeCode + '）' : '')
+        + '。请检查「模型 API 配置 → 翻译与识图」里的 API 地址与这台电脑的网络',
+      detail,
+    }
+  }
+  return { code: 'UNKNOWN', message: '请求失败：' + msg + where, detail }
+}
+
+/**
+ * 用当前生效的「翻译与识图」配置发一次上游请求。
+ * @param {object} data 扩展提交的 { content, system, maxTokens, jsonMode, noThinking }
+ * @param {object} [deps] 测试注入：fetchImpl / env / configFile / envFile / timeoutMs
+ * @returns {Promise<{ok: true, status: number, body: string} | {ok: false, error: {code: string, message: string, detail?: string}}>}
+ */
+export async function runTranslateChat(data, deps = {}) {
+  const v = validateTranslateChatInput(data)
+  if (!v.ok) return { ok: false, error: { code: 'BAD_REQUEST', message: v.error } }
+  const {
+    fetchImpl = fetch,
+    env = process.env,
+    configFile = API_CONFIG_FILE,
+    envFile = ENV_FILE,
+    timeoutMs = TRANSLATE_UPSTREAM_TIMEOUT_MS,
+  } = deps
+
+  const effective = resolveVisionConfig(env, configFile, envFile).effective
+  if (!effective.apiBase || !effective.apiKey) {
+    return { ok: false, error: { code: 'NOT_CONFIGURED', message: '尚未配置模型 API。请在侧栏「⋯ → 模型 API 配置」的「翻译与识图」页填写地址与 Key' } }
+  }
+  const target = chatCompletionsUrl(effective.apiBase)
+  const payload = buildChatBody({ model: effective.model, ...v.value })
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const resp = await fetchImpl(target, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + effective.apiKey },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    })
+    let body = ''
+    try { body = await resp.text() } catch (e) {
+      return { ok: false, error: classifyNodeFetchError(e, target) }
+    }
+    return { ok: true, status: Number(resp.status) || 0, body }
+  } catch (e) {
+    return { ok: false, error: classifyNodeFetchError(e, target) }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * 工具箱状态需要的非敏感信息：配没配、用哪个模型。不含地址与 Key。
+ * configured 的判断与 runTranslateChat 完全同源（resolveVisionConfig().effective）。
+ */
+export function translateStatus(env = process.env, configFile = API_CONFIG_FILE, envFile = ENV_FILE) {
+  const chat = resolveApiConfig(env, configFile, envFile)
+  const effective = resolveVisionConfig(env, configFile, envFile).effective
+  const configured = !!(effective.apiBase && effective.apiKey)
+  return {
+    configured,
+    model: effective.model || '',
+    baseModel: chat.model || '',
+    syncError: configured ? '' : '尚未配置模型 API',
+  }
+}

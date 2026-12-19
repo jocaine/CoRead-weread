@@ -35,6 +35,9 @@ export async function completionOnce({
   model,
   system,
   prompt,
+  messages = [{ role: 'user', content: prompt }],
+  signal,
+  allowReasoningFallback = true,
   maxTokens = 2048,
   temperature = 0,
 }) {
@@ -49,12 +52,12 @@ export async function completionOnce({
         headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
         body: JSON.stringify({
           model,
-          messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }],
+          messages: [{ role: 'system', content: system }, ...messages],
           max_tokens: budget,
           temperature,
           tool_choice: 'none',
         }),
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       })
     } finally {
       clearTimeout(timer)
@@ -78,7 +81,7 @@ export async function completionOnce({
     }
 
     // 非截断：content 优先；为空则回退 reasoning_content（少数推理模型把回复放那里）
-    const text = String(msg?.content || msg?.reasoning_content || '').trim()
+    const text = String(msg?.content || (allowReasoningFallback ? msg?.reasoning_content : '') || '').trim()
     if (!text) throw new Error('模型无回应：' + JSON.stringify(data || {}).slice(0, 200))
     return { ok: true, truncated: false, text }
   }

@@ -25,7 +25,9 @@
 
 param(
   [Parameter(Mandatory = $true)][string]$Root,
-  [string]$Zip = ''
+  [string]$Zip = '',
+  # 测试时指向本地模拟发布源；正式使用保持默认（签名仍须由内置公钥验证，换源不能伪造官方包）。
+  [string]$ReleaseBase = 'https://coread.oss-cn-beijing.aliyuncs.com/releases/'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,6 +52,16 @@ function Fail($m) {
 }
 
 trap { Fail ("发生错误：" + $_.Exception.Message) }
+
+function Get-RemoteBytes([string]$Url) {
+  # 返回原始字节（验签必须基于服务器给的原始文本，不能先转成对象再序列化）。
+  $wc = New-Object System.Net.WebClient
+  try {
+    $wc.Headers.Add('User-Agent', 'CoRead-Updater')
+    return ,$wc.DownloadData($Url)
+  } finally { $wc.Dispose() }
+}
+
 Set-UpdateTitle '正在更新'
 
 # 程序自己占的格与文件（更新时整体替换）。判断依据 = 打包白名单，不是猜：
@@ -105,6 +117,43 @@ if (-not (Test-Path -LiteralPath $Zip)) { Fail "找不到这个文件：$Zip" }
 $Zip = (Resolve-Path -LiteralPath $Zip).Path
 Say "新版本包：$Zip"
 if ($curVer) { Say "当前版本：$curVer" }
+
+# ── 2.5 先验官方签名，再核对更新包指纹（在解压、停机之前）────────────────
+# 信任链：更新器内置公钥 → 验证官方清单签名 → 清单里的 SHA-256/大小 → 核对这个 zip。
+# 任何一步不过就 Fail：不动旧程序、不解压、不执行包里的任何东西。
+Say "`n[校验] 正在核对更新包签名与 SHA-256…"
+$leafName = Split-Path $Zip -Leaf
+$nameMatch = [regex]::Match($leafName, '^CoRead-(\d+\.\d+\.\d+)-portable\.zip$')
+if (-not $nameMatch.Success) { Fail "更新包文件名不是官方格式（CoRead-<版本>-portable.zip）：$leafName" }
+$pkgVersion = $nameMatch.Groups[1].Value
+$manifestUrl = $ReleaseBase.TrimEnd('/') + '/packages/' + $pkgVersion + '.json'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+try {
+  $manifestBytes = Get-RemoteBytes $manifestUrl
+  $sigText = [Text.Encoding]::ASCII.GetString((Get-RemoteBytes ($manifestUrl + '.sig'))).Trim()
+} catch { Fail "无法获取官方发布清单或签名（需要联网）：$($_.Exception.Message)" }
+$keyFile = Join-Path $PSScriptRoot 'release-public-key.xml'
+if (-not (Test-Path -LiteralPath $keyFile)) { Fail '更新器缺少内置发布公钥 release-public-key.xml，无法校验更新包。' }
+try {
+  $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider
+  $rsa.FromXmlString(([IO.File]::ReadAllText($keyFile, [Text.Encoding]::UTF8)))
+  $sigBytes = [Convert]::FromBase64String($sigText)
+  $halg = [System.Security.Cryptography.CryptoConfig]::MapNameToOID('SHA256')
+  $sigOk = $rsa.VerifyData($manifestBytes, $halg, $sigBytes)
+  $rsa.Dispose()
+} catch { Fail "签名校验过程出错：$($_.Exception.Message)" }
+if (-not $sigOk) { Fail "更新包清单签名不对：这不是用 CoRead 发布私钥签出的版本，已拒绝更新。`n  请从官方渠道重新下载。" }
+$manifestText = [Text.Encoding]::UTF8.GetString($manifestBytes)
+try { $manifest = $manifestText | ConvertFrom-Json } catch { Fail '官方发布清单不是合法 JSON，已拒绝更新。' }
+if ([string]$manifest.version -ne $pkgVersion -or [string]$manifest.file -ne $leafName) { Fail '发布清单里的版本/文件名与更新包对不上，已拒绝更新。' }
+$expectedHash = ([string]$manifest.sha256).ToLowerInvariant()
+if ($expectedHash -notmatch '^[0-9a-f]{64}$') { Fail '发布清单里的 SHA-256 格式不对，已拒绝更新。' }
+$actualSize = (Get-Item -LiteralPath $Zip).Length
+if ($null -ne $manifest.size -and [long]$manifest.size -ne [long]$actualSize) { Fail "更新包大小与官方清单对不上（清单 $($manifest.size) 字节，实际 $actualSize 字节），可能没下完或被替换，已拒绝更新。" }
+$actualHash = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actualHash -ne $expectedHash) { Fail "更新包 SHA-256 与官方清单不一致，已拒绝更新。`n  清单：$expectedHash`n  实际：$actualHash`n  请从官方渠道重新下载。" }
+Say "签名有效，SHA-256 与官方清单一致：$actualHash"
+
 
 # ── 3. 解压到临时目录（先解压、先校验，之后才动老文件）────────────────
 # 顺序很重要：半个下坏的 zip 不该把用户唯一的程序目录清掉。

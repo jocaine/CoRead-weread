@@ -38,7 +38,7 @@ test('同一个小红书专辑的图文、视频分别送入代读，与 B 站�
   const token = id => 'tk-' + id.slice(0, 8)
   // 真实的专辑列表返回带签名的地址；裸 /explore 地址会被平台 302 到 404
   const noteUrl = id => xhsNoteUrl(id, token(id))
-  let items = [], nextTab = 0, noteVersion = 0
+  let items = [], nextTab = 0, noteVersion = 0, complete = true
   globalThis.chrome = {
     storage: { local: {
       get: async key => structuredClone({ [key]: store[key] }),
@@ -55,7 +55,7 @@ test('同一个小红书专辑的图文、视频分别送入代读，与 B 站�
       get: async id => tabs.get(id),
       remove: async id => tabs.delete(id),
       sendMessage: async (id, msg) => {
-        if (msg.action === 'coreadXhsFavoritePage') return { ok: true, title: '待读专辑', items }
+        if (msg.action === 'coreadXhsFavoritePage') return { ok: true, title: '待读专辑', items, complete, ordered: complete }
         assert.equal(msg.action, 'coreadXhsNote')
         const [noteId] = tabs.get(id).url.match(/[a-f0-9]{24}/)
         assert.equal(tabs.get(id).url, noteUrl(noteId))
@@ -108,6 +108,41 @@ test('同一个小红书专辑的图文、视频分别送入代读，与 B 站�
       ['video_xhs_' + ids[0], 'note', '图文正文', noteUrl(ids[0])],
       ['video_xhs_' + ids[1], 'video', '视频字幕', noteUrl(ids[1])],
     ])
+    const [first, second] = items
+    const job = () => store.coreadXhsFavoriteBinding.jobs[ids[0]]
+    complete = false
+    items = [second]
+    await command('check')
+    items = [first, second]
+    await command('check')
+    assert.equal(job().status, 'submitted', '只读到部分列表时，没看到的笔记不能算移出')
+    complete = true
+    items = [second]
+    await command('check')
+    assert.equal(job().status, 'removed')
+    items = [first, second]
+    await command('check')
+    assert.equal(job().status, 'waiting', '已经代读过的笔记重新加入后也排队')
+    assert.equal(requests.length, 2, '上一条正在代读时先排队')
+    history[1].pending = false
+    await command('check')
+    assert.equal(requests.length, 3)
+    assert.equal(requests[2].bookId, requests[0].bookId, '重新代读仍保存在原对话里')
+    history[2].pending = false
+    await command('check')
+    assert.equal(requests.length, 3, '同一次加入只提交一遍')
+    // 两次检查都能看到这篇笔记，但它加回时被挪到了上次尾项之后。
+    complete = false
+    items = [second, first]
+    await command('check')
+    assert.equal(requests.length, 3, '部分清单即使顺序有变化，也不能触发重读')
+    complete = true
+    assert.match((await command('check')).outcome, /已提交/)
+    assert.equal(requests.length, 4)
+    assert.equal(requests[3].bookId, requests[0].bookId)
+    history[3].pending = false
+    await command('check')
+    assert.equal(requests.length, 4, '上次尾项随完整检查更新，下一轮不再重读')
     assert.equal(tabs.size, 0, '关闭扩展自动打开的标签页')
     assert.equal((await command('unbind')).state, null)
     assert.equal(store.coreadFavoriteBinding.id, '123')
@@ -193,7 +228,7 @@ test('专辑列表没给签名时，退回点卡片拿签名地址再代读', as
 test('抖音绑定跳过存量、新增视频转写后仅提交一次并关闭后台页', async () => {
   const oldChrome = globalThis.chrome, oldFetch = globalThis.fetch
   const store = {}, posts = [], tabs = new Map()
-  let listener, nextId = 0, offscreen = false
+  let listener, nextId = 0, offscreen = false, complete = false
   const item = id => ({ id, title: '抖音收藏视频', url: 'https://www.douyin.com/video/' + id })
   const items = [item('7520239167684250943')]
   const event = { addListener() {}, removeListener() {} }
@@ -218,9 +253,9 @@ test('抖音绑定跳过存量、新增视频转写后仅提交一次并关闭�
       assert.equal(page.active, false)
       if (page.url.includes('showTab=favorite_collection')) {
         assert.deepEqual(args, ['全部收藏'])
-        return [{ result: { title: '全部收藏', items } }]
+        return [{ result: { title: '全部收藏', items, complete, ordered: complete } }]
       }
-      assert.equal(page.url, items[1].url)
+      assert.ok(items.some(item => page.url === item.url))
       assert.equal(page.muted, true)
       return [{ result: { address: 'https://test.douyinvod.com/clip.mp4', duration: 12 } }]
     } },
@@ -235,7 +270,7 @@ test('抖音绑定跳过存量、新增视频转写后仅提交一次并关闭�
       sendMessage: async msg => {
         assert.ok(offscreen)
         assert.equal(msg.action, 'coreadTranscribeFavorite')
-        assert.equal(msg.key, 'video_dy_' + items[1].id)
+        assert.ok(items.some(item => msg.key === 'video_dy_' + item.id))
         return { text: '转写正文' }
       },
     },
@@ -244,7 +279,7 @@ test('抖音绑定跳过存量、新增视频转写后仅提交一次并关闭�
   globalThis.fetch = async (url, init) => {
     if (url.includes('/video-transcript?')) return { ok: true, json: async () => ({ transcript: null }) }
     if (url.endsWith('/chat')) posts.push(JSON.parse(init.body))
-    return { ok: true, json: async () => ({ videos: [], entries: {} }) }
+    return { ok: true, json: async () => ({ videos: posts.map(p => ({ key: p.bookId })), entries: {} }) }
   }
   try {
     installFavoriteBackground('douyin')
@@ -259,6 +294,25 @@ test('抖音绑定跳过存量、新增视频转写后仅提交一次并关闭�
     assert.equal(posts[0].bookId, 'video_dy_' + items[1].id)
     assert.equal(posts[0].guidedReading.text, '转写正文')
     assert.equal(posts[0].guidedReading.sourceUrl, items[1].url)
+    const [second] = items.splice(1)
+    await command('check')
+    items.push(second)
+    await command('check')
+    assert.equal(posts.length, 1, '短暂没加载到该作品时保留原状态')
+    complete = true
+    items.pop()
+    await command('check')
+    items.push(second)
+    await command('check')
+    assert.equal(posts.length, 2, '读全后观察到移出和加回，提交一次')
+    await command('check')
+    assert.equal(posts.length, 2)
+    items.reverse()
+    assert.match((await command('check')).outcome, /已提交/)
+    assert.equal(posts.length, 3, '两轮都看到了同一作品，但移到上次尾项后会重新代读')
+    assert.equal(posts.at(-1).bookId, 'video_dy_' + items.at(-1).id)
+    await command('check')
+    assert.equal(posts.length, 3)
     assert.equal(tabs.size, 0)
     assert.equal(offscreen, false)
   } finally { globalThis.chrome = oldChrome; globalThis.fetch = oldFetch }
@@ -398,7 +452,7 @@ test('绑定、增量发现、关侧栏后自动提交、失败重试和重启�
     assert.equal((await command({ operation: 'bind', input: '123' })).ok, true)
     assert.equal(stored.coreadFavoriteBinding.jobs.BVold.status, 'ignored')
     items.push({ bvid: 'BVnew', title: '新视频' })
-    await command({ operation: 'check' })
+    assert.match((await command({ operation: 'check' })).outcome, /已提交/)
     assert.equal(posts.length, 1)
     assert.equal(metadata.BVnew.cover, 'https://example.test/new.jpg')
     assert.equal(metadata.BVnew.owner, '作者')
@@ -430,7 +484,7 @@ test('绑定、增量发现、关侧栏后自动提交、失败重试和重启�
     assert.equal(posts.length, 2, '远端已有记录时不能重复提交')
     history.push({ key: 'video_busy', pending: true })
     items.push({ bvid: 'BVlater', title: '排队视频' })
-    await command({ operation: 'check' })
+    assert.match((await command({ operation: 'check' })).outcome, /继续排队/)
     assert.equal(posts.length, 2, '已有视频在代读时等待')
     history = history.filter(v => !v.pending)
     alarmListener({ name: 'coreadFavoritePoll' })
@@ -452,6 +506,18 @@ test('绑定、增量发现、关侧栏后自动提交、失败重试和重启�
     await command({ operation: 'check' })
     assert.equal(stored.coreadFavoriteBinding.paused, undefined, '手动检查成功后恢复自动检查')
     assert.ok(alarms.get('coreadFavoritePoll'))
+    const beforeReread = posts.length
+    const recent = items.find(item => item.bvid === 'BVnew')
+    recent.addedAt = 1797400000000
+    stored.coreadFavoriteBinding.checkedAt = recent.addedAt + 10000
+    await command({ operation: 'check' })
+    assert.equal(posts.length, beforeReread, '给旧记录首次补录历史收藏时间时不重新提交')
+    recent.addedAt += 1000
+    assert.match((await command({ operation: 'check' })).outcome, /已提交/)
+    assert.equal(posts.length, beforeReread + 1, '两次清单中都有该视频，较新的收藏时间仍能触发重读')
+    assert.equal(posts.at(-1).bookId, 'video_BVnew')
+    await command({ operation: 'check' })
+    assert.equal(posts.length, beforeReread + 1, '同一收藏时间只触发一次')
   } finally { globalThis.chrome = oldChrome; globalThis.fetch = oldFetch }
 })
 

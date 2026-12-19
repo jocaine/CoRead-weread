@@ -129,7 +129,7 @@ export async function collectVideos(name) {
     }
     const root = contentList()
     if (!root) {
-      if (n >= 3 && emptyVideoText()) return { title: name, items: [] }
+      if (n >= 3 && emptyVideoText()) return { title: name, items: [], complete: true, ordered: true }
       continue
     }
     const items = new Map()
@@ -154,12 +154,16 @@ export async function collectVideos(name) {
       }
       if (!last) break
       stable = before === items.size ? stable + 1 : 0
-      if (stable >= 3) return { title: name, items: [...items.values()] }
+      if (stable >= 3) {
+        // 短时间没加载出更多作品，可能只是网络慢。只有页面确实显示到末尾才确认清单读全。
+        const complete = /(?:^|\n)\s*(?:暂无更多|没有更多了?|已经到底了?|已显示全部)[。！!…~～]*\s*(?:\n|$)/.test(list.innerText || '')
+        return { title: name, items: [...items.values()], complete, ordered: complete }
+      }
       last.scrollIntoView({ block: 'end' })
       await wait()
     }
     if (items.size) return { error: '收藏夹过大，请绑定较小的专用收藏夹' }
-    if (emptyVideoText()) return { title: name, items: [] }
+    if (emptyVideoText()) return { title: name, items: [], complete: true, ordered: true }
   }
   return { error: opened ? '没有读到抖音收藏里的作品' : '找不到这个抖音收藏夹，请核对完整名称' }
 }
@@ -223,6 +227,13 @@ export async function readDouyinNote(job, ocr = ocrNoteImages) {
   if (ocrImages) {
     const result = await ocr(images)
     if (!result?.ok) throw Error(result?.error || '图片文字识别失败')
+    // 有图没识别成功时不拿剩下的几张冒充整条图文（和侧栏 / 小红书收藏同口径）。
+    const failed = Array.isArray(result.images) ? result.images.filter(image => !image.ok) : []
+    if (failed.length) {
+      throw Error('有 ' + failed.length + ' 张图片没识别成功（'
+        + failed.map(image => '第 ' + image.index + ' 张：' + image.error).join('；')
+        + '），已停止本次代读，稍后重试')
+    }
     text = [desc, String(result.text || '').trim()].filter(Boolean).join('\n\n')
     if (!text) throw Error('图片里没有识别出文字（可能不是文字图）')
   }

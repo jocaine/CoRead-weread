@@ -1,13 +1,27 @@
 import { placeSourcePopover } from './source-popover-position.js'
 import { sentenceSourceAnchors, sourcePreviewParts, sourceReferenceCopy } from './reading-source-preview.js'
 import { confirmReadingDelete } from './reading-delete.js'
-import { noteInBlock, emphasisHtml, tocEntries } from './guided-reading-model.js'
+import { noteInBlock, notesInReadingOrder, emphasisHtml, tocEntries } from './guided-reading-model.js'
 
 const $ = id => document.getElementById(id)
-const id = Number(new URL(location.href).searchParams.get('id'))
-const embedded = new URL(location.href).searchParams.get('embedded') === '1'
+const pageParams = new URL(location.href).searchParams
+const id = Number(pageParams.get('id'))
+const embedded = pageParams.get('embedded') === '1'
 if (embedded) document.body.classList.add('in-place-result')
 const endpoint = `http://127.0.0.1:7239/guided-reading?id=${id}`
+
+/**
+ * 浏览器标签标题：显示这份代读对应的书 / 视频标题，而不是笼统的“代读”。
+ * 标题能先由列表页经 URL 带进来（打开瞬间就写对），结果取回后再用 result.title 校准。
+ */
+function setReadingTabTitle(title) {
+  const name = String(title || '').replace(/\s+/g, ' ').trim()
+  document.title = name ? name + ' · 代读 · CoRead' : '代读 · CoRead'
+}
+if (!embedded) {
+  const initialTitle = pageParams.get('title') || ''
+  if (initialTitle.trim()) setReadingTabTitle(initialTitle)
+}
 
 const stateKey = `guided-reading-view:${id}`
 let result, notes = [], pendingNote = null, selection = null, saving = false, view = {}
@@ -21,6 +35,12 @@ let sourceByN = new Map()
 // 角标跳走前的位置：{ scrollTop, marker }。左下角的「回到刚才的位置」据此滚回去。
 let jumpBack = null
 const make = (tag, className = '', text = '') => { const el = document.createElement(tag); el.className = className; el.textContent = text; return el }
+// 注释角标浮层：和侧栏 AI 回复气泡里的蓝色角标一样，固定在选区最后一个字的右上方。
+// 它是独立于正文的按钮层，不写进文字节点，所以不会改变备注/选区依赖的字符偏移。
+const noteBadgeLayer = make('div', 'note-badges')
+noteBadgeLayer.id = 'reading-note-badges'; noteBadgeLayer.hidden = true
+document.body.append(noteBadgeLayer)
+let noteBadgeNotes = [], noteBadgeFrame = 0
 const safeUrl = value => { try { const u = new URL(value); return /^https?:$/.test(u.protocol) ? u.href : '' } catch { return '' } }
 function persistView() { try { localStorage.setItem(stateKey, JSON.stringify(view)) } catch {} }
 function notice(text) { $('page-notice').textContent = text; $('page-notice').hidden = false; setTimeout(() => { $('page-notice').hidden = true }, 4000) }
@@ -84,6 +104,7 @@ new MutationObserver(() => {
 $('note-mic').addEventListener('click', startDialogVoice)
 $('note-dialog').addEventListener('close', () => {
   if ($('note-mic')?.dataset.state === 'recording') localSpeech.cancel()
+  syncActiveNoteBadge()
 })
 
 let pinnedPage = !embedded && view.page === 'reader' ? 'reader' : 'result', hoverTimer, leaveTimer, tabRestoreTimer, readerUrl = ''
@@ -120,7 +141,7 @@ function showPage(page, pin = false) {
   if (progress) progress.hidden = page !== 'result'
   if (page === 'result') paintProgress()
   if (page !== 'result') closeToc()
-  if (page !== 'result') hideJumpBack()
+  if (page !== 'result') { hideJumpBack(); noteBadgeLayer.hidden = true } else queueNoteBadges()
   syncTopbar()
   $('selection-note').hidden = true
   selection = null
@@ -171,6 +192,30 @@ async function request(options) {
 const docMenu = $('doc-menu'), docMenuBtn = $('doc-menu-btn')
 let docActionBusy = false
 let videoResultRevoked = false
+let leavingVideoResult = false
+
+/** 视频代读（视频 / 笔记 / 图文）：列表里的一项就是这场对话，也是这一份结果。 */
+const isVideoResult = () => /^video_/.test(String(result?.conversation || ''))
+
+/**
+ * 视频结果被删除或重新生成后直接退出（2026-12 用户定）：
+ * 不在这儿留一张“已删除 / 重读中”的空壳——独立标签页关掉自己，嵌在阅读器里的请宿主撤掉结果层。
+ * 列表那一项由主程序的 readings-changed 事件同步：删结果 → 该项消失；重新生成 → 变成不可点的「正在代读…」。
+ */
+function leaveVideoResult() {
+  videoResultRevoked = true
+  if (leavingVideoResult) return
+  leavingVideoResult = true
+  if (embedded) { parent.postMessage({ type: 'coread-reading-deleted', id }, '*'); return }
+  try {
+    chrome.tabs.getCurrent().then(tab => {
+      if (tab?.id) chrome.tabs.remove(tab.id).catch(() => window.close())
+      else window.close()
+    }).catch(() => window.close())
+  } catch { window.close() }
+  // 关标签页被拦住（极少见）时退回状态卡：至少不能把旧结果或空菜单留在屏幕上看。
+  setTimeout(() => showVideoRegenerating(), 800)
+}
 
 function showVideoRegenerating() {
   videoResultRevoked = true
@@ -185,7 +230,12 @@ if (resultEvents) {
   resultEvents.onmessage = event => {
     try {
       const message = JSON.parse(event.data)
-      if (message.type === 'readings-changed' && message.deletedIds?.includes(id)) showVideoRegenerating()
+      if (message.type !== 'readings-changed') return
+      const gone = message.deletedIds?.includes(id) || (message.deletedConversation && message.bookKey === result?.conversation)
+      if (!gone) return
+      // 视频：结果页和列表项是一一对应的——别处删了结果 / 删了列表项 / 重新生成，这里直接退出。
+      if (isVideoResult()) leaveVideoResult()
+      else showVideoRegenerating()
     } catch {}
   }
   window.addEventListener('pagehide', () => resultEvents.close(), { once: true })
@@ -211,15 +261,42 @@ async function runDocAction(action) {
   const items = [...(docMenu?.querySelectorAll('button') || [])]
   for (const item of items) item.disabled = true
   try {
+    if (action === 'export-pdf' || action === 'send-pdf' || action === 'send-html') {
+      const format = action === 'send-html' ? 'html' : 'pdf'
+      const label = format === 'html' ? '网页版 HTML' : 'PDF'
+      let targetQq = ''
+      if (action === 'send-pdf' || action === 'send-html') {
+        const input = window.prompt('输入对方的 QQ 号，把这份' + label + '发给对方：', '')
+        if (input == null) return
+        targetQq = String(input).trim()
+        if (!/^[1-9]\d{4,14}$/.test(targetQq)) { notice('请输入正确的 QQ 号。'); return }
+      }
+      const resp = await fetch('http://127.0.0.1:7239/guided-reading/export-reading', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: result.id, targetQq, format }),
+      })
+      const data = await resp.json().catch(() => null)
+      if (!resp.ok || !data?.ok) throw Error(data?.error || '导出失败，请确认 CoRead 正在运行。')
+      if (action === 'send-pdf' || action === 'send-html') notice('已把' + label + '发给 ' + targetQq + '。')
+      else {
+        notice('已导出 PDF：' + data.fileName)
+        if (typeof chrome !== 'undefined' && chrome.tabs?.create) chrome.tabs.create({ url: 'http://127.0.0.1:7239/exported-file?name=' + encodeURIComponent(data.fileName) })
+      }
+      return
+    }
     await request({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) })
     if (action === 'delete-result') {
       if (embedded) parent.postMessage({ type: 'coread-reading-deleted', id: result.id }, '*')
+      else if (isVideoResult()) { leaveVideoResult(); return }
       else $('reading-document').replaceChildren(loadCard('这份代读已删除', '可以回到原文页继续读，或从侧栏重新发起代读。'))
       if (docMenuBtn) docMenuBtn.hidden = true
       // 目录也一起撤掉：页面上已经没有可跳的段了。
       buildToc([])
       hideJumpBack()
-    } else if (result.reading?.scope === '整个视频') showVideoRegenerating()
+    } else if (isVideoResult()) {
+      // 视频代读重新生成：旧结果作废，直接退出；列表那一项由事件切成不可点的「正在代读…」。
+      if (embedded) parent.postMessage({ type: 'coread-reading-deleted', id: result.id }, '*')
+      else { leaveVideoResult(); return }
+    }
     else notice('已提交重新生成，成功后替换原标签')
   } catch (e) {
     notice(e.message)
@@ -300,13 +377,20 @@ if (appearance && appearancePanel) {
 
 function openNote(note) {
   pendingNote = { ...note }
-  $('note-title').textContent = note.id ? '编辑注释' : '添加到对话'
+  // 已发送的注释只供回看：它已经随提问交给 AI，不能在这里改字或移除（改的是别的消息）。
+  const sent = !!note.sent
+  $('note-title').textContent = sent ? '已发送的注释' : note.id ? '编辑注释' : '添加到对话'
   $('note-quote').textContent = note.quote
+  $('note-comment').readOnly = sent
   $('note-comment').value = note.comment || ''
   $('note-error').textContent = ''
-  $('note-delete').hidden = !note.id
+  $('note-delete').hidden = sent || !note.id
+  $('note-save').hidden = sent
+  $('note-cancel').textContent = sent ? '关闭' : '取消'
   $('selection-note').hidden = true
-  $('note-dialog').showModal(); $('note-comment').focus()
+  $('note-dialog').showModal()
+  if (!sent) $('note-comment').focus()
+  syncActiveNoteBadge()
 }
 
 /** 新版讲解块带 block.markdown，渲染加粗/斜体（规则与纯文本见 guided-reading-model.js）；原文块与旧结果保持纯文本。 */
@@ -377,17 +461,77 @@ const sourceTip = make('div', 'source-preview')
 sourceTip.id = 'reading-source-preview'
 sourceTip.setAttribute('role', 'dialog'); sourceTip.setAttribute('aria-label', '对应原文')
 sourceTip.hidden = true; document.body.append(sourceTip)
-let sourceTipOwner = null, sourceTipTimer, activeSourceMarks = []
+// 悬停 100ms 就弹（原来 280ms 体感明显发钝）；离开后留 160ms 让读者能把鼠标移进浮窗里选字/复制。
+const SOURCE_SHOW_DELAY = 100, SOURCE_HIDE_DELAY = 160
+let sourceTipOwner = null, sourceTipTimer = null, sourceTipShowTimer = null, hoveredSourceMark = null, activeSourceMarks = []
+/** 同一句会被加粗/斜体/引号拆成多个 .source-mark 片段；片段之间移动不算换目标。 */
+function sameSourceSentence(a, b) {
+  return !!a && !!b && a.dataset.sourceGroup === b.dataset.sourceGroup
+    && a.closest('.reading-copy') === b.closest('.reading-copy')
+}
+/** 当前选区是否落在讲解正文里（读者正在划选、准备点「添加到对话」）。 */
+function selectionInReadingCopy() {
+  const selected = document.getSelection?.()
+  if (!selected || selected.isCollapsed || !selected.rangeCount) return false
+  const node = selected.getRangeAt(0).commonAncestorContainer
+  const element = node.nodeType === 1 ? node : node.parentElement
+  return !!element?.closest?.('.reading-copy')
+}
+function selectionInSourceTip() {
+  const selected = document.getSelection?.()
+  if (!selected || selected.isCollapsed || !selected.rangeCount) return false
+  return sourceTip.contains(selected.getRangeAt(0).commonAncestorContainer)
+}
 function clearSourceHits() {
-  clearTimeout(sourceTipTimer)
+  clearTimeout(sourceTipTimer); clearTimeout(sourceTipShowTimer)
+  sourceTipTimer = null; sourceTipShowTimer = null
+  hoveredSourceMark = null
   sourceTipOwner?.setAttribute('aria-describedby', 'reading-source-help')
   for (const mark of activeSourceMarks) mark.classList.remove('is-source-active')
   activeSourceMarks = []
   sourceTipOwner = null; sourceTip.hidden = true
 }
-function scheduleSourceHide() { clearTimeout(sourceTipTimer); sourceTipTimer = setTimeout(clearSourceHits, 160) }
-function showSourcePreview(mark, block) {
+function scheduleSourceHide() {
+  clearTimeout(sourceTipShowTimer); sourceTipShowTimer = null
   clearTimeout(sourceTipTimer)
+  // 正在原文浮窗里选字/复制时不收：指针离开浮窗（没选区了）才走后面的 160ms 延时。
+  if (selectionInSourceTip()) { sourceTipTimer = null; return }
+  sourceTipTimer = setTimeout(() => { sourceTipTimer = null; clearSourceHits() }, SOURCE_HIDE_DELAY)
+}
+/**
+ * 悬停标黄句子等极短一小会儿再弹原文浮窗。
+ * 读者只是路过这句、要去点段尾的「添加到对话」时，浮窗不能半路弹出来盖住按钮；
+ * 停在同一句上才弹（2026-12-17 用户实报：鼠标一靠近按钮，按钮就不见了 / 点不到）。
+ * 这里的等待要短：280ms 会被读者感知成延迟/卡。另：重新进入时必须无条件撤掉之前排着的
+ * 「160ms 后收起」定时器——否则首次悬停时若指针短暂滑出又滑回，收起定时器会在新的显示
+ * 定时器到点前把两者一起清掉，浮窗就再也不出来（2026-12-18 用户实报：有时弹不出来）。
+ */
+function scheduleSourceShow(mark, block, previous = null) {
+  clearTimeout(sourceTipTimer); sourceTipTimer = null
+  if (selectionInReadingCopy() || selectionInSourceTip()) {
+    clearTimeout(sourceTipShowTimer); sourceTipShowTimer = null
+    return
+  }
+  // 这一句的浮窗已经开着：在它的高亮片段之间移动不重排、不重置计时。
+  if (!sourceTip.hidden && activeSourceMarks.includes(mark)) {
+    clearTimeout(sourceTipShowTimer); sourceTipShowTimer = null
+    return
+  }
+  // 同一句被强调标记拆成多个片段：等待期间跨片段移动保留原来的到点时间，不重新等一遍。
+  if (sameSourceSentence(previous, mark) && sourceTipShowTimer !== null) return
+  clearTimeout(sourceTipShowTimer)
+  sourceTipShowTimer = setTimeout(() => {
+    sourceTipShowTimer = null
+    const current = hoveredSourceMark
+    if (!sameSourceSentence(current, mark)) return
+    showSourcePreview(current, block)
+  }, SOURCE_SHOW_DELAY)
+}
+function showSourcePreview(mark, block) {
+  clearTimeout(sourceTipTimer); clearTimeout(sourceTipShowTimer)
+  sourceTipTimer = null; sourceTipShowTimer = null
+  // 正在讲解里划选文字时，悬停标黄句子不能弹原文浮窗：浮层会盖住选区/「添加到对话」。
+  if (selectionInReadingCopy() || selectionInSourceTip()) return
   if (activeSourceMarks.includes(mark) && !sourceTip.hidden) return
   const source = result.blocks.find(b => b.id === block.id.replace('section-', 'source-'))
   const ranges = mark.dataset.hits.split(',').map(n => source?.highlights?.[Number(n)]).filter(Boolean)
@@ -410,15 +554,23 @@ function showSourcePreview(mark, block) {
   }
   sourceTip.hidden = false
   mark.setAttribute('aria-describedby', 'reading-source-help ' + sourceTip.id)
-  if (!placeSourcePopover(sourceTip, activeSourceMarks)) clearSourceHits()
+  // 本段段尾的「添加到对话」不能被浮窗盖住：浮窗选位时把它让开。
+  const tools = mark.closest?.('.annotatable-block')?.querySelectorAll('.sec-tools button') || []
+  const avoid = [...tools].map(button => button.getBoundingClientRect()).filter(rect => rect.width > 0 && rect.height > 0)
+  if (!placeSourcePopover(sourceTip, activeSourceMarks, { avoid, placement: 'left' })) clearSourceHits()
 }
-sourceTip.addEventListener('pointerenter', () => clearTimeout(sourceTipTimer))
+sourceTip.addEventListener('pointerenter', () => {
+  clearTimeout(sourceTipTimer); sourceTipTimer = null
+  clearTimeout(sourceTipShowTimer); sourceTipShowTimer = null
+})
 sourceTip.addEventListener('pointerleave', scheduleSourceHide)
-sourceTip.addEventListener('focusin', () => clearTimeout(sourceTipTimer))
+sourceTip.addEventListener('focusin', () => { clearTimeout(sourceTipTimer); sourceTipTimer = null })
 document.addEventListener('keydown', e => { if (e.key === 'Escape') clearSourceHits() })
 document.addEventListener('pointerdown', e => { if (!sourceTip.contains(e.target) && !e.target.closest?.('.source-mark')) clearSourceHits() })
 document.addEventListener('scroll', e => { if (!sourceTip.contains(e.target)) clearSourceHits() }, true)
 window.addEventListener('resize', clearSourceHits)
+// 一在讲解正文里开始划选，就把可能还开着的原文浮窗收起；后面的悬停也不再弹。
+document.addEventListener('selectionchange', () => { if (selectionInReadingCopy()) clearSourceHits() })
 /**
  * 文内核查角标 [n]：只认这一份结果里真有的资料编号（validateReadingBite 已保证本段引用的
  * 都是本段核查材料里给的；这里再兜一层，旧数据/坏数据对不上就保持原样文字）。
@@ -489,6 +641,91 @@ function wrapNoteRange(root, start, end, noteId) {
   })
 }
 /**
+ * 注释角标：角标固定在选区最后一个字的右上方，不避让、不改变正文宽度（与侧栏同一套位置规则）。
+ * 最后一个字离开可读区域时只暂时隐藏角标；文字滚回来角标原位出现。
+ */
+function placeNoteBadge({ anchor, height, bounds }) {
+  if (!anchor || !bounds || anchor.top < bounds.top || anchor.bottom > bounds.bottom) return null
+  return { left: anchor.right + 2, top: anchor.top - height + 8 }
+}
+/** 同一条注释可能跨多个文字节点被拆成好几个 <mark>，角标只跟最后一个。 */
+function lastNoteMark(noteId) {
+  let last = null
+  for (const mark of document.querySelectorAll('.reading-copy mark[data-note]')) if (mark.dataset.note === noteId) last = mark
+  return last
+}
+/** 取最后一个字的位置矩形（跳过空白），拿不到（原文块收起/隐藏）就返回 null。 */
+function noteTailRect(mark) {
+  if (!mark?.isConnected) return null
+  const nodes = []
+  const walker = document.createTreeWalker(mark, NodeFilter.SHOW_TEXT)
+  while (walker.nextNode()) nodes.push(walker.currentNode)
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const node = nodes[i]
+    let end = node.data.length
+    while (end > 0 && /\s/.test(node.data[end - 1])) end--
+    if (!end) continue
+    const range = document.createRange()
+    range.setStart(node, end - 1); range.setEnd(node, end)
+    const rect = Array.from(range.getClientRects()).find(item => item.width > 0 && item.height > 0)
+    if (rect) return rect
+  }
+  return null
+}
+function positionNoteBadges() {
+  const badges = Array.from(noteBadgeLayer.children)
+  if (!badges.length || $('workspace')?.dataset.front !== 'result') { noteBadgeLayer.hidden = true; return }
+  const scroll = $('reading-scroll')
+  if (!scroll) { noteBadgeLayer.hidden = true; return }
+  const outer = scroll.getBoundingClientRect()
+  // 独立页的顶栏是浮在正文上的；角标滚到顶栏下面时跟着字一起藏，不画到顶栏上。
+  const topbar = document.querySelector('.topbar')
+  const topbarBottom = !embedded && topbar?.getClientRects().length ? topbar.getBoundingClientRect().bottom : 0
+  const bounds = { left: outer.left, right: outer.left + scroll.clientWidth,
+    top: Math.max(0, outer.top, topbarBottom), bottom: Math.min(innerHeight, outer.bottom) }
+  noteBadgeLayer.hidden = false
+  badges.forEach((badge, i) => {
+    const note = noteBadgeNotes[i]
+    const anchor = note ? noteTailRect(lastNoteMark(note.id)) : null
+    const placed = anchor && placeNoteBadge({ anchor, height: badge.offsetHeight || 26, bounds })
+    badge.hidden = !placed
+    if (!placed) return
+    badge.style.left = placed.left + 'px'; badge.style.top = placed.top + 'px'
+  })
+}
+function queueNoteBadges() {
+  if (noteBadgeFrame) return
+  noteBadgeFrame = requestAnimationFrame(() => { noteBadgeFrame = 0; positionNoteBadges() })
+}
+function syncActiveNoteBadge() {
+  const open = !!$('note-dialog')?.open
+  const active = open && pendingNote?.id ? pendingNote.id : ''
+  for (const badge of noteBadgeLayer.children) badge.classList.toggle('is-active', !!active && badge.dataset.noteId === active)
+  // 点角标打开注释时，它对应的原文范围亮起蓝色（与侧栏回复气泡里点角标一致）；关闭后熄灭。
+  for (const mark of document.querySelectorAll('.reading-copy mark[data-note]')) mark.classList.toggle('is-note-active', !!active && mark.dataset.note === active)
+}
+/** 重建角标按钮。编号按注释在结果页里的出现顺序，删掉前面一条后自动从 1 连续重排。 */
+function paintNoteBadges() {
+  noteBadgeNotes = notesInReadingOrder(notes, result?.blocks || [])
+  noteBadgeLayer.replaceChildren()
+  noteBadgeNotes.forEach((note, i) => {
+    const badge = make('button', 'note-badge', String(i + 1))
+    badge.type = 'button'
+    badge.dataset.noteId = note.id
+    badge.title = '查看或编辑这条注释'
+    badge.setAttribute('aria-label', (note.sent ? '查看' : '编辑') + '本条代读结果的第 ' + (i + 1) + ' 条评论')
+    badge.addEventListener('click', event => {
+      event.preventDefault()
+      const latest = notes.find(item => item.id === note.id)
+      if (latest) openNote({ ...latest, block: latest.block })
+    })
+    noteBadgeLayer.appendChild(badge)
+  })
+  noteBadgeLayer.hidden = !noteBadgeNotes.length
+  syncActiveNoteBadge()
+  positionNoteBadges()
+}
+/**
  * 原文块的两种标注画在同一次遍历里（2026-12-10 修"一个标识都没有了"）：
  *  - source-hit：正文 [原文] 对应的事实高亮：只在悬停/聚焦时出现；
  *  - source-cite：作者引述/转述的别人观点，浅色底 + 悬停显示谁说的/核查结论。
@@ -543,7 +780,7 @@ function paintNotes(block) {
   ui.list.replaceChildren()
   for (const note of notes.filter(n => noteInBlock(n, block))) {
     const button = make('button', 'saved-note')
-    button.textContent = '注释 · 已加入侧栏待发送'
+    button.textContent = note.sent ? '注释 · 已发送' : '注释 · 已加入侧栏待发送'
     button.addEventListener('click', () => openNote({ ...note, block: block.id }))
     ui.list.appendChild(button)
   }
@@ -563,10 +800,19 @@ function contentBlock(block) {
   if (String(block.id).startsWith('section-')) {
     copy.addEventListener('pointerover', event => {
       const mark = event.target.closest?.('.source-mark')
-      if (mark) showSourcePreview(mark, block)
+      if (!mark) return
+      const previous = hoveredSourceMark
+      hoveredSourceMark = mark
+      scheduleSourceShow(mark, block, previous)
     })
     copy.addEventListener('pointerout', event => {
-      if (event.target.closest?.('.source-mark') && !event.relatedTarget?.closest?.('.source-mark')) scheduleSourceHide()
+      const from = event.target.closest?.('.source-mark')
+      if (!from) return
+      const to = event.relatedTarget?.closest?.('.source-mark')
+      // 移到另一个标黄片段（或仍在同一句里）：不当作离开，由随后的 pointerover 接管目标。
+      if (to) return
+      if (hoveredSourceMark === from) hoveredSourceMark = null
+      scheduleSourceHide()
     })
     copy.addEventListener('focusin', event => {
       const mark = event.target.closest?.('.source-mark')
@@ -611,7 +857,7 @@ function loadCard(title, sub, actionLabel, onAction) {
 
 function render() {
   const article = $('reading-document'); article.replaceChildren()
-  document.title = result.title + ' · 代读 · CoRead'
+  setReadingTabTitle(result.title)
   sourceByN = new Map((result.sources || []).map(source => [Number(source.n), source]))
   // PDF 阅读器的结果带着覆盖锚点（页号）：把「读的是哪几页」也写进元信息，
   // 与书页上的覆盖段、结果小条对上（微信读书 / 文章页没有锚点，这一段自然为空）。
@@ -938,8 +1184,36 @@ window.addEventListener('resize', () => closeToc())
 function positionSelectionNote(x, y) {
   const button = $('selection-note')
   button.style.left = Math.max(8, Math.min(x, innerWidth - button.offsetWidth - 8)) + 'px'
-  const above = y - button.offsetHeight - 8
-  button.style.top = Math.max(8, Math.min(above >= 8 ? above : y + 8, innerHeight - button.offsetHeight - 8)) + 'px'
+  // 始终把按钮放在锚点上方；上方空间不够时只贴到视口顶边，不突然翻到锚点下方。
+  // 翻面会让滚动经过边界时按钮朝文字移动的反方向跳，读者看到的就不再是「跟着文字走」。
+  const top = y - button.offsetHeight - 8
+  button.style.top = Math.max(8, Math.min(top, innerHeight - button.offsetHeight - 8)) + 'px'
+}
+/**
+ * 滚轮滚动后把「添加到对话」浮钮重新贴到当前选区。
+ * 选区仍在讲解正文的可见范围内就跟着文字走；滚出去只暂时藏起按钮，不清掉待添加的选区，
+ * 滚回来仍会原位出现。弹窗开着时不再弹按钮（此时选区归弹窗管理）。
+ */
+function followSelectionNote() {
+  const button = $('selection-note')
+  if ($('note-dialog').open) return false
+  // 用划完时保存的 Range（浏览器里记录「从哪段文字到哪段文字」的对象），不再反查实时选区。
+  // 实时选区可能在滚动中丢掉或收起；只要读者没点别处，选中的原文还在 DOM 里就应该能找回按钮。
+  const range = selection?.range
+  if (!range || !range.startContainer?.isConnected || !range.endContainer?.isConnected) { button.hidden = true; return false }
+  const start = range.startContainer.nodeType === 3 ? range.startContainer.parentElement : range.startContainer
+  const blockEl = start?.closest?.('[data-block]')
+  if (!blockEl || selection.block !== blockEl.dataset.block) { button.hidden = true; return false }
+  const rect = range.getBoundingClientRect()
+  const scroller = blockEl.closest?.('#reading-scroll, #source-reader-scroll')
+  if (!scroller || rect.width <= 0 || rect.height <= 0) { button.hidden = true; return false }
+  const outer = scroller.getBoundingClientRect()
+  const left = Math.max(0, outer.left), right = Math.min(innerWidth, outer.right)
+  const top = Math.max(0, outer.top), bottom = Math.min(innerHeight, outer.bottom)
+  if (rect.right <= left || rect.left >= right || rect.bottom <= top || rect.top >= bottom) { button.hidden = true; return false }
+  button.hidden = false
+  positionSelectionNote(rect.left, rect.top)
+  return true
 }
 
 document.addEventListener('selectionchange', () => {
@@ -949,13 +1223,18 @@ document.addEventListener('selectionchange', () => {
   const start = range?.startContainer.nodeType === 3 ? range.startContainer.parentElement : range?.startContainer
   const end = range?.endContainer.nodeType === 3 ? range.endContainer.parentElement : range?.endContainer
   const blockEl = start?.closest?.('[data-block]')
-  if (!range || range.collapsed || !blockEl || blockEl !== end?.closest?.('[data-block]')) { selection = null; $('selection-note').hidden = true; return }
+  // 滚动时浏览器偶尔会收起实时选区；不能因此丢掉读者已经划好的内容。
+  // 真正放弃选区走显式的 pointerdown（点别处）/ Escape / 切页，不靠这个可能被滚动触发的事件。
+  if (!range || range.collapsed || !blockEl || blockEl !== end?.closest?.('[data-block]')) {
+    if (!selection) $('selection-note').hidden = true
+    return
+  }
   const block = result?.blocks.find(b => b.id === blockEl.dataset.block)
   if (!block) return
   const before = range.cloneRange(); before.selectNodeContents(blockEl); before.setEnd(range.startContainer, range.startOffset)
   const localStart = before.toString().length, quote = range.toString()
   const offset = block.start || 0
-  selection = { kind: block.kind, block: block.id, start: offset + localStart, end: offset + localStart + quote.length, quote }
+  selection = { kind: block.kind, block: block.id, start: offset + localStart, end: offset + localStart + quote.length, quote, range: range.cloneRange() }
   $('selection-note').hidden = !quote.trim()
   if (quote.trim()) {
     const rect = range.getBoundingClientRect()
@@ -963,17 +1242,32 @@ document.addEventListener('selectionchange', () => {
   }
 })
 document.addEventListener('mouseup', event => {
-  if (event.button === 0 && selection && !$('selection-note').hidden && !event.target.closest('#selection-note')) positionSelectionNote(event.clientX, event.clientY)
+  // 松手后仍以选区自身为锚点。旧实现用鼠标松手坐标重新放按钮，跨行划选时鼠标在末行、
+  // 下一次滚动却按首行定位，首帧就会反向跳一大截；统一用同一个 Range 锚点即可避免。
+  if (event.button === 0 && selection && !$('selection-note').hidden && !event.target.closest?.('#selection-note')) followSelectionNote()
 })
-// 滚动后旧位置已失效，收起浮钮，避免它停在与选中文字无关的位置。
-document.addEventListener('scroll', () => { $('selection-note').hidden = true }, true)
-window.addEventListener('resize', () => { $('selection-note').hidden = true; paintProgress() })
+// 点页面其它地方才算放弃这次选中文案；点浮钮本身不能清掉选区。
+document.addEventListener('pointerdown', event => {
+  if (event.target.closest?.('#selection-note')) return
+  selection = null
+  $('selection-note').hidden = true
+}, true)
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || $('note-dialog').open || !selection) return
+  selection = null
+  $('selection-note').hidden = true
+})
+// 滚动不再直接取消：让浮钮跟着被选文字重新落位，离开可见范围才暂时隐藏。
+document.addEventListener('scroll', followSelectionNote, true)
+window.addEventListener('resize', () => { $('selection-note').hidden = true; paintProgress(); queueNoteBadges() })
+// 展开「对应原文」、改字号或字体加载完成都会让文字换行，角标要跟着最后一个字重新落位。
+if (globalThis.ResizeObserver) new ResizeObserver(queueNoteBadges).observe($('reading-document'))
 $('selection-note').addEventListener('mousedown', e => e.preventDefault())
 $('selection-note').addEventListener('click', () => { if (selection) openNote(selection) })
 $('note-cancel').addEventListener('click', () => { if (!saving) $('note-dialog').close() })
 $('note-dialog').addEventListener('cancel', e => { if (saving) e.preventDefault() })
 async function saveNote(action) {
-  if (saving || !pendingNote) return
+  if (saving || !pendingNote || pendingNote.sent) return
   saving = true; $('note-error').textContent = ''
   for (const button of $('note-dialog').querySelectorAll('button')) button.disabled = true
   try {
@@ -997,6 +1291,7 @@ let scrollTimer
 $('reading-scroll').addEventListener('scroll', () => {
   paintProgress()
   syncTopbar()
+  queueNoteBadges()
   // 目录开着时跟着滚动标"现在读到哪一段"；关着就不算，省掉每帧的布局读取。
   if (toc.open) syncTocCurrent()
   // 手动滚回刚才的位置就把「回到刚才的位置」收起来（护栏期内是程序自己在滚，不算）。
@@ -1016,17 +1311,24 @@ async function refreshConversationNotes() {
   const scope = result.conversation.startsWith('__coread_free_') ? result.conversation : 'book:' + result.conversation
   const entries = new Map((all.replyCommentDraftsV1?.[scope] || []).map(a => [a.id, a]))
   for (const [key, value] of Object.entries(all)) {
-    if (!key.startsWith('readingComment:') || value.conversation !== result.conversation) continue
-    if (value.remove) entries.delete(value.annotation.id)
-    else entries.set(value.annotation.id, value.annotation)
+    if (key.startsWith('readingComment:') && value.conversation === result.conversation) {
+      if (value.remove) entries.delete(value.annotation.id)
+      else entries.set(value.annotation.id, value.annotation)
+    } else if (key.startsWith('replyCommentSent:') && value?.source?.messageId === result.id && value.source.format === 'guided-reading-text-v1') {
+      // 已发送的代读注释：侧栏发走后草稿里就没有了，但结果页上的角标应当和侧栏一样留在原处。
+      if (!entries.has(value.id)) entries.set(value.id, value)
+    }
   }
   notes = [...entries.values()].filter(a => a.source?.messageId === result.id && a.source.format === 'guided-reading-text-v1').map(a => {
     const block = result.blocks.find(b => b.id === a.source.blockId)
+    // 结果被重新生成/改动后，旧偏移不再对应当前文字：宁可不画，也不把角标高亮到别处。
+    if (!block || a.source.text !== block.text) return null
     const kind = a.source.blockId.startsWith('source-') ? 'source' : 'explanation'
     const offset = kind === 'source' ? block?.start || 0 : 0
-    return { id: a.id, annotation: a, kind, block: a.source.blockId, start: offset + a.source.startOffset, end: offset + a.source.endOffset, quote: a.text, comment: a.comment }
-  })
+    return { id: a.id, annotation: a, kind, block: a.source.blockId, start: offset + a.source.startOffset, end: offset + a.source.endOffset, quote: a.text, comment: a.comment, sent: !!a.sent }
+  }).filter(Boolean)
   for (const block of result.blocks) paintNotes(block)
+  paintNoteBadges()
 }
 chrome.storage.onChanged?.addListener((changes, area) => { if (area === 'local' && Object.keys(changes).some(k => k === 'replyCommentDraftsV1' || k.startsWith('readingComment:'))) refreshConversationNotes().catch(() => {}) })
 // ── 引述标注的小浮层：鼠标停上去（或 Tab 聚焦）才出现，离开/滚动就收起。

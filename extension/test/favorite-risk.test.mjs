@@ -72,18 +72,17 @@ test('定时窗口：按用户填的每天时段判断（含跨零点），并�
   assert.equal(AUTO.nextAllowedAt({ enabled: false, start: '18:00', end: '09:00' }, localAt(10, 0)).getTime(), localAt(10, 0).getTime())
 })
 
-test('下一次闹钟：待读且时段外时，若窗口比间隔更近就把检查挪到窗口开始', () => {
+test('下一次闹钟：若时段开始比常规检查更近，就在时段开始时检查', () => {
   const localAt = (h, m = 0) => new Date(2026, 11, 14, h, m, 0, 0)
   const overnight = { enabled: true, start: '18:00', end: '09:00' }
   // 本机 10:00：窗口 18:00 开（480 分钟后）；间隔 24 小时时应该等到窗口开始
-  assert.equal(nextAlarmDelayMinutes({ pollMinutes: 1440, schedule: overnight, waiting: true, now: localAt(10, 0), random: () => 0.5 }), 480.1)
+  assert.equal(nextAlarmDelayMinutes({ pollMinutes: 1440, schedule: overnight, now: localAt(10, 0), random: () => 0.5 }), 480)
   // 间隔 30 分钟更近：照常每 30 分钟检查
-  assert.equal(nextAlarmDelayMinutes({ pollMinutes: 30, schedule: overnight, waiting: true, now: localAt(10, 0), random: () => 0.5 }), 30)
-  // 没有待读：不动检查节奏
-  assert.equal(nextAlarmDelayMinutes({ pollMinutes: 1440, schedule: overnight, waiting: false, now: localAt(10, 0), random: () => 0.5 }), 1440)
-  // 定时关闭 / 当前已在时段内：不动
-  assert.equal(nextAlarmDelayMinutes({ pollMinutes: 1440, schedule: { ...overnight, enabled: false }, waiting: true, now: localAt(10, 0), random: () => 0.5 }), 1440)
-  assert.equal(nextAlarmDelayMinutes({ pollMinutes: 1440, schedule: overnight, waiting: true, now: localAt(20, 0), random: () => 0.5 }), 1440)
+  assert.equal(nextAlarmDelayMinutes({ pollMinutes: 30, schedule: overnight, now: localAt(10, 0), random: () => 0.5 }), 30)
+  assert.equal(nextAlarmDelayMinutes({ pollMinutes: 1440, schedule: { ...overnight, enabled: false }, now: localAt(10, 0), random: () => 0.5 }), 1440)
+  assert.equal(nextAlarmDelayMinutes({ pollMinutes: 1440, schedule: overnight, now: localAt(20, 0), random: () => 0.5 }), 1320)
+  const narrow = { enabled: true, start: '12:00', end: '12:05' }
+  assert.equal(nextAlarmDelayMinutes({ pollMinutes: 60, schedule: narrow, now: localAt(11, 40), random: () => 0.5 }), 20)
 })
 
 test('小红书安全限制/登录页能读出平台原因，普通页和 404 不误判', () => {
@@ -125,6 +124,7 @@ test('B 站登录失效与风控类错误会被识别', () => {
 function makeXhsEnv() {
   const tabs = new Map(), alarms = new Map(), store = {}, created = [], requests = []
   let listener, changeListener, nextTab = 0, albumItems = [], blockAlbum = false, blockNote = false, blockUrl = ERROR_URL, alarmListener
+  let beforeNote = async () => {}
   const ok = data => ({ ok: true, json: async () => data })
   globalThis.chrome = {
     storage: {
@@ -162,6 +162,7 @@ function makeXhsEnv() {
       sendMessage: async (id, msg) => {
         if (msg.action === 'coreadXhsFavoritePage') return { ok: true, title: '待读专辑', items: albumItems }
         assert.equal(msg.action, 'coreadXhsNote')
+        await beforeNote()
         const noteId = (tabs.get(id)?.url || '').match(/[a-f0-9]{24}/)?.[0]
         return { ok: true, kind: 'note', noteId, text: '图文正文', cover: 'https://example.test/x.jpg' }
       },
@@ -187,6 +188,7 @@ function makeXhsEnv() {
     album(items) { albumItems = items },
     blockAlbum(value, url = ERROR_URL) { blockAlbum = value; blockUrl = url },
     blockNote(value) { blockNote = value },
+    beforeNote(fn) { beforeNote = fn },
     install() { installFavoriteBackground('xiaohongshu') },
     setSettings(value) { return chrome.storage.local.set({ [AUTO.KEY]: value }) },
     command(operation, input, includeExisting = false) {
@@ -343,8 +345,25 @@ test('定时任务：时段外自动检查只记录不代读，时段内自动�
     assert.equal(env.store.coreadXhsFavoriteBinding.jobs[id2].status, 'waiting')
     // 把时段改到包含此刻：自动检查应读出剩下那一条
     await env.setSettings({ pollMinutes: 30, schedule: { enabled: true, start: toClock(hereStart), end: toClock(hereEnd) } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(env.alarms.get('coreadXhsFavoritePoll').delayInMinutes, 0.5, '现在已允许代读，尽快检查排队项')
+    env.beforeNote(() => env.setSettings({ pollMinutes: 30, schedule: { enabled: true, start: toClock(awayStart), end: toClock(awayEnd) } }))
     env.fireAlarm()
-    for (let i = 0; i < 400 && env.requests.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 2))
+    const waitForPoll = async () => {
+      for (let i = 0; i < 100; i++) {
+        if (!(await env.command('status')).busy) return
+        await new Promise(resolve => setTimeout(resolve, 2))
+      }
+      assert.fail('检查应结束')
+    }
+    await waitForPoll()
+    assert.equal(env.requests.length, 1, '取内容时改到时段外，后台不能提交')
+    assert.equal(env.store.coreadXhsFavoriteBinding.jobs[id2].status, 'waiting')
+
+    env.beforeNote(async () => {})
+    await env.setSettings({ pollMinutes: 30, schedule: { enabled: true, start: toClock(hereStart), end: toClock(hereEnd) } })
+    env.fireAlarm()
+    await waitForPoll()
     assert.equal(env.requests.length, 2, '时段内自动代读')
     assert.equal(env.store.coreadXhsFavoriteBinding.jobs[id2].status, 'submitted')
     assert.equal(env.requests[1].bookId, 'video_xhs_' + id2)

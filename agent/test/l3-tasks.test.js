@@ -19,7 +19,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  buildMaterials, buildDraftBrief, buildDispatchBrief, parseDraft, parseDraftTasks, buildTaskPrompt,
+  buildMaterials, buildFactCheckBrief, parseFactCheckPlan, buildDispatchBrief, parseDraft, parseDraftTasks, buildTaskPrompt,
   stripVerify, parseVerifyLines,
   parseReport, buildAggregateMessage, buildMergeMessage,
   coverageRatio, checkCoverage, renumberCitations, runTasksPipeline, TASK_LIMITS,
@@ -29,6 +29,7 @@ import { createGraph, addNode, addEdge, userParents } from '../lib/knowledge-gra
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SRC = fs.readFileSync(path.join(HERE, '..', 'index.js'), 'utf8')
 const LIB_SRC = fs.readFileSync(path.join(HERE, '..', 'lib', 'l3-tasks.js'), 'utf8')
+const REPLY_RULES = fs.readFileSync(path.join(HERE, '..', 'AGENT.md'), 'utf8')
 
 const NODE = (id, point) => ({
   id, point,
@@ -57,49 +58,40 @@ test('buildMaterials：超长截断并写明原文长度（截断要可见）', 
   assert.match(out, /材料过长已截断：原文 \d+ 字符/)
 })
 
-test('buildDraftBrief：机械档填空——先搭骨架，末尾附待查；不看命中标题', () => {
-  const out = buildDraftBrief()
-  assert.match(out, /解释顺序应适合讨论/)
-  assert.match(out, /按合理语境理解日常措辞/)
-  assert.match(out, /搭一张内部草稿/)
-  assert.match(out, /不是写回答/)
-  assert.doesNotMatch(out, /这一轮能接上的旧讨论/, '2026-10-29 起 R1 不看命中标题；派题那一步自己看候选目录')
-  assert.doesNotMatch(out, /K-1/, '不把内部编号带进 R1')
-  assert.doesNotMatch(out, /派题/, '派题是草稿之后单独一步，不塞在草稿说明里')
-  assert.match(out, /这道汤/, '形状例子必须换话题')
-  assert.match(out, /验：/, '"验"这一行是给搜索用的验证清单')
-  assert.match(out, /待查/, '验和链拆开：末尾单独一块待查')
-  assert.match(out, /一条一行/, '待查按事实逐条写')
-  assert.match(out, /总：/, '骨架的第一行是总判断')
-  assert.match(out, /第1步：/)
-  assert.match(out, /收：/, '骨架最后一行是收口')
-  assert.match(out, /几步/)
-  assert.match(out, /步数由这一问的转折数决定/, '步数由内容决定，不设目标')
-  assert.match(out, /不设目标/)
-  assert.match(out, /只有真的多一个转折，才新开一步/, '覆盖优先并进现有步，不靠加步')
-  assert.match(out, /写完删一遍/, '删冗余步、拆塞了两转折的步')
-  assert.match(out, /写完对一遍提问/, '覆盖检查：问到的面 + 每个事实都有待查')
-  assert.match(out, /不强求所有问题都写成一条已确定的因果链/)
-  assert.match(out, /只输出下面这些行/)
-  assert.doesNotMatch(out, /只输出编号的行/, '旧形状：一串编号判断，已被骨架取代')
-  assert.doesNotMatch(out, /不确定：/, '不要自评标记')
+test('事实核查准备只定义待查事实，不预写回答路线', () => {
+  const brief = buildFactCheckBrief()
+  assert.match(brief, /只列回答本轮问题时，真正需要上网核查的事实/)
+  assert.match(brief, /用户可能有误且会影响答案的事实认识/)
+  assert.match(brief, /不能靠网搜补经历、查未知后文或确认朋友真实动机/)
+  assert.doesNotMatch(brief.split('--- 输出 ---')[1], /总：|第1步：|收：/)
 })
 
-test('buildDraftBrief：继承上一轮的主线，接着说时不要重头再来', () => {
-  const out = buildDraftBrief()
-  assert.match(out, /用户说"继续说\/然后\/接着"时/)
-  assert.match(out, /从上一轮停下的地方开始/)
-  assert.match(out, /前面已经立住一条主线时/)
-  assert.match(out, /步数由这一问的转折数决定/)
+test('核查清单接受事实或明确无，拒绝混入旧草稿和空输出', () => {
+  assert.deepEqual(parseFactCheckPlan('待查：无'), [])
+  assert.deepEqual(parseFactCheckPlan('验：2019年某政策原文\n验：2019年某政策原文'), ['2019年某政策原文'])
+  for (const bad of ['', '验：无', '总：先解释\n第1步：说明\n收：总结\n验：某事实', '待查：无\n验：某事实', '先给结论']) {
+    assert.throws(() => parseFactCheckPlan(bad), /核查清单只允许/)
+  }
 })
 
-test('buildDraftBrief：画像只用来定怎么搭，不决定搭什么；长期议题不是题目', () => {
-  const out = buildDraftBrief()
-  assert.match(out, /画像只用来定怎么搭/)
-  assert.match(out, /他的逻辑偏好、理论背景、思维习惯/)
-  assert.match(out, /长期议题只当背景/)
-  assert.match(out, /不要围绕它们写/)
-  assert.match(out, /题目永远是下面这条提问/)
+test('正式流程只将搜索证据交给最终回复，不传核查清单或预写答案', async () => {
+  const calls = [], searched = [], events = []
+  const it = runTasksPipeline({ question: '2019年的开放时间是什么', anchored: '原问题',
+    complete: async o => { calls.push(o.kind); assert.match(o.system, /不规划回答路线/); return '验：2019年开放时间-仅清单标记' },
+    search: async points => { searched.push(...points); return { text: '[7] 周一闭馆', items: [{ n: 7, title: '公告', text: '周一闭馆' }] } },
+    stream: async function* (o) {
+      calls.push('最终回复')
+      const input = o.messages.map(m => m.content).join('\n')
+      assert.match(input, /周一闭馆/)
+      assert.doesNotMatch(input, /仅清单标记|【原始草稿】|总：|第1步：|收：/)
+      yield { chunk: '周一闭馆[7]。', accumulated: '周一闭馆[7]。' }
+    }, onEvent: e => events.push(e),
+  })
+  for await (const _ of it) {}
+  assert.deepEqual(calls, ['事实核查清单', '最终回复'])
+  assert.deepEqual(searched, ['2019年开放时间-仅清单标记'])
+  assert.equal(events.some(e => e.type === 'draft'), false)
+  assert.equal(events.find(e => e.type === 'verification-plan').verify.length, 1)
 })
 
 test('stripVerify / parseVerifyLines：待查块不进派题，单独抽给联网验证', () => {
@@ -123,7 +115,7 @@ test('stripVerify / parseVerifyLines：待查块不进派题，单独抽给联�
 
   const brief = buildDispatchBrief({ question: '问题', points: [{ kid: 'K-1', point: '点' }], version: draft })
   assert.doesNotMatch(brief, /征地补偿按什么口径/, '派题看不到验行，否则会以为缺口已写明')
-  assert.match(brief, /判断甲/)
+  assert.doesNotMatch(brief, /判断甲/, '顶层派题不接收预写答案')
 })
 
 test('parseDraft：解析【总/第N步/收】骨架；方向分段保留兼容', () => {
@@ -137,14 +129,6 @@ test('parseDraft：解析【总/第N步/收】骨架；方向分段保留兼容'
   const legacy = parseDraft('【方向：甲】\n- 要点一\n\n【方向：乙】\n- 要点二')
   assert.deepEqual(legacy.directions.map((x) => x.name), ['甲', '乙'])
   assert.equal(parseDraft('没有标记').directions.length, 0)
-})
-
-test('草稿规划先核实被质疑的前提，不把旧助手推测当事实或自称答够', () => {
-  const brief = buildDraftBrief()
-  assert.match(brief, /先核查被质疑的前提与解释是否成立/)
-  assert.match(brief, /历史中的助手说法、举例和推测不是已核实事实/)
-  assert.match(brief, /不只寻找支持既定答案的个案/)
-  assert.match(brief, /草稿形式完整不等于已经核实/)
 })
 
 // ── R2 命中层：锚在"当前提问"，课题 = 角色 + 料 ────────────────────────────────
@@ -190,13 +174,13 @@ test('buildDispatchBrief：派题要同时看到提问与草稿，按「补不�
   const out = buildDispatchBrief({ question: '我应该去看什么', points: [{ kid: 'K-1', point: '方向甲' }], version: '草稿正文：我觉得该往接住那块走' })
   assert.match(out, /【原始提问】是所有派生问题最终要辅助回答的那句话/)
   assert.match(out, /『我应该去看什么』/)
-  assert.match(out, /草稿正文：我觉得该往接住那块走/)
+  assert.doesNotMatch(out, /草稿正文：我觉得该往接住那块走/)
   assert.match(out, /用户理解【原始提问】时卡在哪里/)
   assert.doesNotMatch(out, /已答够时所有候选都写“无”/)
   assert.doesNotMatch(out, /必然不完整/)
  
   assert.match(out, /写「K-x：无｜一句简短理由」/)
-  assert.match(out, /【原始草稿】这是目前对【原始提问】的第一次回答/)
+  assert.match(out, /【取材任务】此时没有预写答案/)
   assert.match(out, /· K-1「方向甲」/)
   assert.match(out, /读取任务索取旧讨论真实存在的例子、推理过程与条件/)
   assert.match(out, /这些新连接由主回答完成/)
@@ -211,7 +195,7 @@ test('候选用于熟悉的理解路径：草稿有观点仍可借例子，不�
     { kid: 'K-1', point: '过去谈过房子卖不掉但要还款', aliases: ['房子的账面价值与按期偿付的区别'], relevanceConfirmed: true },
   ] })
   assert.match(prompt, /不要求旧材料必须带来新事实/)
-  assert.match(prompt, /草稿已经写到某个观点/)
+  assert.match(prompt, /不要求先有一份回答才能选择旧材料/)
   assert.match(prompt, /有资产与能还款的区别/)
   assert.match(prompt, /不能把原问改成旧议题/)
   assert.match(prompt, /不能为迎合过去的观点改变本次判断/)
@@ -222,12 +206,11 @@ test('候选用于熟悉的理解路径：草稿有观点仍可借例子，不�
   assert.match(report, /若正文到助手回复就结束/)
   assert.match(report, /用户后续回应未记录/)
   const final = buildAggregateMessage({ draft: { raw: '流动性解释' }, reports: [{ kid: 'K-1', body: '房子卖不掉的例子' }] })
-  assert.match(final, /用用户熟悉的路径解释/)
-  assert.match(final, /过去的助手答复仍需核实/)
-  assert.match(final, /不能虚构他已经理解或接受/)
-  assert.match(final, /允许只帮上一处，按实际需要选一种或组合使用/)
-  assert.match(final, /需要推理迁移或类比时/)
-  assert.match(final, /没有具体帮助就不用/)
+  assert.match(final, /房子卖不掉的例子/)
+  assert.match(final, /不是逐字原话；区分谁问、谁答、用户是否接受/)
+  assert.match(REPLY_RULES, /旧助手的说法不冒充用户认可或核查事实/)
+  assert.match(REPLY_RULES, /哪些差别会改变判断/)
+  assert.match(REPLY_RULES, /若真没有能承担解释的旧材料，直接解释当前问题/)
 })
 
 test('buildDispatchBrief：已确认相关的候选只判当前需要，用不上不改判不相关', () => {
@@ -257,7 +240,7 @@ test('流水线：派题写无并留短理由，仍不调 R2、不增加判断�
     hist: [], persona: 'P', anchored: 'A', question: 'q', hits: ['A'], ...graphDeps(),
     complete: async (o) => {
       model.calls.push({ kind: o.kind })
-      if (o.kind === '课题草稿') return completeDraftFixture('【方向：甲】\n- 要点')
+      if (o.kind === '事实核查清单') return completeDraftFixture('【方向：甲】\n- 要点')
       if (o.kind === '课题派题') return 'K-1：无｜已覆盖，无需派题'
       throw new Error('不该有 ' + o.kind)
     },
@@ -336,70 +319,27 @@ test('parseReport：老 JSON 输出仍然能读（课题/正文/拒绝）', () =
 })
 
 // ── R4 ─────────────────────────────────────────────────────────────────────
-test('buildAggregateMessage：按条列出记录；新的推进归这一轮，但要说清哪句是旧的', () => {
-  const out = buildAggregateMessage({
-    draft: { raw: '【方向：甲】\n- 要点' },
-    reports: [{ kid: 'K-1', task: '用承载三条件量「是不是已经接不住」', body: '缺一让另外两个退化' }],
-  })
-  assert.match(out, /· K-1｜题：用承载三条件量「是不是已经接不住」/)
-  assert.match(out, /缺一让另外两个退化/)
-  assert.match(out, /本轮确有新判断时，要区分旧说法和本轮判断/)
-  assert.match(out, /草稿和【史料记录】对不上时，记录是对的/, '能推翻草稿的是史料记录')
-  // 2026-10-29：草稿的链是假设，不是判决；R4 先串联、再检验，允许改一环/换总判断
-  assert.match(out, /草稿的链是假设，不是判决/)
-  assert.match(out, /站得住就顺着写/)
-  assert.match(out, /哪一环站不住就改哪一环/)
-  assert.match(out, /缺一环就补一环/)
-  assert.match(out, /总判断被事实推翻就换总判断/)
-  assert.match(out, /每一步接住上一步/, '每一步要接住上一步，不是并列的小节')
-  assert.match(out, /允许比较多种解释或分别讨论不同观点/)
-  assert.match(out, /不许说"两类"列五类/, '实测踩过的坑：开头说两类、下面列五类')
-  // 已核实材料用于判断，旧思考也能用于解释；两者都不是必须逐条用的清单。
-  assert.match(out, /材料各有用途，不是清单/)
-  assert.match(out, /已核实材料可以支撑或推翻判断/)
-  assert.match(out, /旧思考记录也可用具体例子、类比或区分帮助解释某一步/)
-  assert.match(out, /理解用途只是读取线索，不是事实结论/)
-  assert.match(out, /先信事实再改推理/)
-  assert.match(out, /不许为了保住原结论把事实说小/)
-  assert.match(out, /记录和搜索里明确的事实对不上时，以事实为准/, '事实层级：明确事实 > 归纳 > 草稿')
-  // 正文只写改后的论证，不写过程话
-  assert.match(out, /正文只写改后的论证/)
-  assert.match(out, /不写"草稿\/原来\/我改了"/)
-  assert.match(out, /上一轮已经说过的只当已完成的步骤/, '接着说时不要重头再讲')
-  // 2026-10-29 用户纠正：画像只用来定详略/切入，不是题目；不要为了贴合它改判断
-  assert.match(out, /画像只用来定详略和切入/)
-  assert.match(out, /草稿末尾的「待查」是查询清单，不是正文/, '待查不能当内容的写进回答')
-  assert.match(out, /不要为了贴合它把判断改成它想听的/)
-  // 没联网的回合：整块搜索结果（数据 + 用法说明）一起消失，一个字都不提
-  // 2026-10-27 修：原来用法说明是无条件打印的，会指向一块没印出来的材料
-  assert.doesNotMatch(out, /搜索结果/, '没查到就连"搜索结果"这个词都不该出现')
-  assert.doesNotMatch(out, /校准用的材料/)
-  assert.doesNotMatch(out, /就先按它来/, '不再把搜索结果当更高一级的事实源')
-  assert.match(out, /别凭印象补一个数/, '没联网时也要管住编数')
-
-  const withSearch = buildAggregateMessage({
-    draft: { raw: 'x' }, reports: [],
-    search: '· 1986 年《土地管理法》首次规定集体土地不得出让（来源：全国人大）',
-  })
-  assert.match(withSearch, /【搜索结果】（/, '联网了才印这一块')
-  assert.match(withSearch, /全国人大/, '出处要原样带进去')
-  assert.equal((withSearch.match(/【搜索结果】/g) || []).length, 1, '只有材料块用方头括号起头，用法说明改成句子——不然看着像两个块')
-  // 2026-10-27 晚用户定：终稿里材料占的篇幅打断了阅读，正文改成主干逻辑 + 一个可点开的编号。
-  // 所以"把是谁说的写进话里"这条旧规则被撤销了——它在逼模型把出处名、年份堆进正文。
-  assert.match(withSearch, /搜索结果是\*\*凭据\*\*，不是要转述的内容/, '材料是凭据不是内容（2026-10-27 晚用户定）')
-  assert.match(withSearch, /它不替你决定判断，但会改事实/, '搜索不决定判断，但事实能改推理（2026-10-29）')
-  assert.match(withSearch, /先信事实，再改推理/, '事实与推理冲突时，事实优先')
-  assert.match(withSearch, /就在那句话后面打一个 \[编号\]/, '用到了材料就在该处打编号，原话折在编号后面')
-  assert.match(withSearch, /同一处判断只打一次/, '同一处判断不重复打')
-  assert.match(withSearch, /不同判断可以重复引同一条材料/, '同一材料支撑两处判断时，可以重复引')
-  assert.doesNotMatch(withSearch, /一条材料只在一个地方打一次/, '旧的“一条材料只打一次”已放宽')
-  assert.match(withSearch, /不用把出处名、机关名、年份写进去/, '出处名、年份不再写进正文')
-  assert.doesNotMatch(withSearch, /把是谁说的写进话里/, '旧规则已撤销，别再回来')
-  assert.doesNotMatch(withSearch, /分得出两种话/, '有编号没编号本身就是区分，不用再让正文解释一遍')
-  assert.match(withSearch, /可以照用，不必因为这一轮没再查到/, '上一轮查实的，下一轮要敢接着用')
-  // 没有题就别印「｜题：（没给题）」——终稿拿到的多半是整枝合并后的中转记录，不对应单一题
-  const noTask = buildAggregateMessage({ draft: { raw: 'x' }, reports: [{ kid: 'K-2', task: '', body: '那段话' }] })
-  assert.match(noTask, /· K-2\n/)
+test('buildAggregateMessage：只装配材料，口吻与示例统一来自系统规则', () => {
+  const draft = '用户是在质疑前文假设，仍需核实'
+  const reports = [{ kid: 'K-1', task: '交出旧例', purpose: '帮助理解当下现金缺口', body: '用户问过房租，助手提出一种解释，用户未确认接受' }]
+  const out = buildAggregateMessage({ draft: { raw: draft }, reports })
+  assert.doesNotMatch(out, /【原始草稿】/)
+  assert.ok(!out.includes(draft), '即使旧调用方传入draft也不能带进最终回复')
+  assert.ok(out.includes('· K-1｜题：交出旧例'))
+  assert.ok(out.includes('理解用途：帮助理解当下现金缺口'))
+  assert.ok(out.includes(reports[0].body), '归纳中的说话人与接受状态原样保留')
+  assert.doesNotMatch(out, /搜索结果|核查过的事实也像聊天一样说/, '没有联网材料就不引用不存在的块')
+  assert.match(out, /按系统提示词中的口吻、问答示范和验收要求/)
+  assert.doesNotMatch(out, /<example|<assistant>|交付前最后确认/, '材料后不能再塞一套旧示例或风格指令')
+  const search = '[7] 原始事实，带条件和省略...\nhttps://example.test/source'
+  const withSearch = buildAggregateMessage({ draft: { raw: draft }, reports, search })
+  assert.ok(withSearch.includes(search), '核查材料不在装配时改写或补省略')
+  assert.equal((withSearch.match(/【搜索结果】/g) || []).length, 1)
+  assert.match(REPLY_RULES, /不造编号、占位来源或借用示例\/旧记录里的编号/)
+  assert.match(REPLY_RULES, /来源只支持哪句就只标哪句/)
+  assert.match(REPLY_RULES, /自己的解释、类比和推断另句说/)
+  const noTask = buildAggregateMessage({ draft: { raw: 'x' }, reports: [{ kid: 'K-2', body: '那段话' }] })
+  assert.ok(noTask.includes('· K-2\n'))
   assert.doesNotMatch(noTask, /没给题/)
 })
 
@@ -444,10 +384,8 @@ test('userParents：只取 user 入边、去重、悬空边忽略、只给上一
 // dispatchSkip：顶层派题时对这几条写「无」（= 这一轮判它「用不上」），用来验图命中清单的过滤。
 // 其他流水线测试使用完整草稿；格式失败由专门测试传原始输出。
 function completeDraftFixture(raw) {
-  const body = String(raw || '')
-  const verify = [...body.matchAll(/验[：:]\s*([^\n]+)/g)].map(m => m[1].trim()).filter(v => v !== '无')
-  const spine = /^总[：:]/m.test(body) ? body : '总：示例\n第1步：解释原问\n收：到此为止\n' + body.replace(/^.*验[：:].*$/gm, '')
-  return spine + '\n待查：' + (verify.length ? '\n' + verify.map(v => '验：' + v).join('\n') : '无')
+  const verify = [...String(raw || '').matchAll(/验[：:]\s*([^\n]+)/g)].map(m => m[1].trim()).filter(v => v !== '无')
+  return verify.length ? verify.map(v => '验：' + v).join('\n') : '待查：无'
 }
 
 function fakeModel({ draft, reports = {}, ask = '请说清关于这一面当时讲过什么', answer = '终稿正文', hooks = {}, dispatchSkip = [] } = {}) {
@@ -460,7 +398,7 @@ function fakeModel({ draft, reports = {}, ask = '请说清关于这一面当时�
     }
     const text = o.messages.map((m) => m.content).join('\n')
     calls.push({ kind: o.kind, text, system: o.system, maxTokens: o.maxTokens, thinking: o.thinking, contentOnly: o.contentOnly })
-    if (o.kind === '课题草稿') return completeDraftFixture(draft)
+    if (o.kind === '事实核查清单') return completeDraftFixture(draft)
     if (o.kind === '课题报告') {
       // 新提示词里不再出现节点编号（那是内部信息），按材料内容认这一枝是谁
       const kid = text.includes('再早的方向G') ? 'K-1.1.1'
@@ -503,7 +441,7 @@ test('普通回答按目录选读：携带命中说法和派题，未选轮次�
   for await (const event of runTasksPipeline({ question: '本轮问题', anchored: '本轮问题', hits: ['A'],
     retrievalMatches: [{ id: 'A', matchedText: '命中的完整说法' }], nodeOf: () => node,
     complete: async o => {
-      if (o.kind === '课题草稿') return completeDraftFixture('回应当前问题')
+      if (o.kind === '事实核查清单') return completeDraftFixture('回应当前问题')
       if (o.kind === '课题派题') return 'K-1：交出当时的例子'
       assert.equal(o.kind, '课题报告')
       assert.match(o.messages[0].content, /命中的完整说法/)
@@ -540,7 +478,7 @@ test('流水线：传递本轮相关确认，一次派题同时决定需要和�
     relevanceConfirmedIds: ['A'], ...graphDeps({ parents: {} }),
     complete: model.complete, stream: model.stream })
   for await (const _ of pipeline) {}
-  assert.deepEqual(model.calls.map(c => c.kind), ['课题草稿', '课题派题', '课题报告', 'R4'])
+  assert.deepEqual(model.calls.map(c => c.kind), ['事实核查清单', '课题派题', '课题报告', 'R4'])
   const dispatch = model.calls.find(c => c.kind === '课题派题')
   assert.match(dispatch.system, /只负责判断候选材料当前是否用得上/)
   assert.match(dispatch.text, /· K-1「方向A」（已确认直接相关）/)
@@ -557,7 +495,7 @@ test('流水线：旧内容交付与新问题用途分开，沿用一次批量�
   const events = []
   for await (const event of runTasksPipeline({ question: '当前企业为什么还不了钱', anchored: '当前企业为什么还不了钱',
     hits: ['A'], ...graphDeps({ parents: {} }), complete, stream: model.stream, onEvent: e => events.push(e) })) {}
-  assert.deepEqual(model.calls.map(c => c.kind), ['课题草稿', '课题派题', '课题报告', 'R4'])
+  assert.deepEqual(model.calls.map(c => c.kind), ['事实核查清单', '课题派题', '课题报告', 'R4'])
   const report = model.calls.find(c => c.kind === '课题报告')
   assert.match(report.text, /请交出房子卖不掉却要还款的旧例子/)
   assert.doesNotMatch(report.text, /帮助理解当前企业账面有资产却没现金/)
@@ -588,7 +526,7 @@ test('流水线：登记 → 派题 → 更早的讨论交付 → R4', async () 
   let r = await it.next()
   while (!r.done) r = await it.next()
   assert.equal(r.value, '终稿正文')
-  assert.deepEqual(model.calls.map((c) => c.kind), ['课题草稿', '课题派题', '课题报告', '课题派题', '课题报告', '课题汇总', 'R4'])
+  assert.deepEqual(model.calls.map((c) => c.kind), ['事实核查清单', '课题派题', '课题报告', '课题派题', '课题报告', '课题汇总', 'R4'])
 
   const r2 = model.calls[2]
   assert.match(r2.text, /给你的题：『草稿里「该往哪走」说得空 —— 交出这块料里关于「接住」的具体判据』/)
@@ -598,8 +536,8 @@ test('流水线：登记 → 派题 → 更早的讨论交付 → R4', async () 
   assert.equal(model.calls[0].contentOnly, true)
   // 终稿拿到的骨架得标明"这不是回答"，否则它按汇总写
   const r4 = model.calls[6]
-  assert.match(r4.text, /【原始草稿】/)
-  assert.match(r4.text, /【这次要写的是回答，不是汇总】/)
+  assert.doesNotMatch(r4.text, /【原始草稿】/)
+  assert.match(r4.text, /【本轮回答材料】/)
   assert.match(r2.system, /判定系统/, '判定纪律还在')
   assert.match(r2.system, /你是旧讨论的登记员/, '身份写在 system 里（权威比 user 高，材料里夹的指令句盖不掉）')
   assert.match(r2.system, /严格区分双方说法/)
@@ -694,12 +632,12 @@ test('流水线：图上只亮「读过且交上了料」的节点——判「�
 
 // ── 联网搜索（2026-10-27 接上：与派题并列的第二条路）───────────────────────────
 test('草稿只查回答所需且材料未提供的事实', () => {
-  const b = buildDraftBrief()
-  assert.match(b, /总、步、收是简短的回答路线/)
-  assert.match(b, /仍能把原问答清楚、答准确吗/)
-  assert.match(b, /搜索读不懂"当时"/)
-  assert.match(b, /没有需要核实的事实就写"待查：无"/)
-  assert.match(b, /已有具体出处的，不再列/)
+  const b = buildFactCheckBrief()
+  assert.match(b, /不写总判断、第几步、收口/); assert.doesNotMatch(b, /第1步：|收：/)
+  assert.match(b, /无关背景、理论旁支和凑资料的条目不列/)
+  assert.match(b, /涉及当时的事带上年代和对象/)
+  assert.match(b, /没有外部事实需核查就写无/)
+  assert.match(b, /已有可核对出处或前文已查实的不重复搜索/)
 })
 
 test('流水线：联网搜索与派题**并行**，结果并进终稿', async () => {
@@ -749,7 +687,8 @@ test('流水线：联网搜索与派题**并行**，结果并进终稿', async (
   assert.match(r4, /按区片综合地价算/, '查到的结果要进终稿')
   assert.match(r4, /www\.mnr\.gov\.cn/, '出处要带进去')
   assert.match(r4, /原话中间的「\.\.\.」是省略，不要补上/, 'snippet 是原样摘的，只需提醒它别补全省略号')
-  assert.match(r4, /分属不同年代/, '同一件事不同年代答案不同，要按年份挑')
+  assert.match(r4, /2019年土地管理法第48条/, '查询的年份和适用事实不能在材料装配时丢掉')
+  assert.match(REPLY_RULES, /只确认材料和可靠前文支持的事/, '事实约束统一由系统规则提供')
   const ev = events.find((e) => e.type === 'search')
   assert.ok(ev, '要记一笔联网事件（事后能答"这轮到底查没查"）')
   assert.equal(ev.kept, 1)
@@ -887,7 +826,7 @@ test('流水线：maxDepth=0 时只跑命中层', async () => {
   })
   let r = await it.next()
   while (!r.done) r = await it.next()
-  assert.deepEqual(model.calls.map((c) => c.kind), ['课题草稿', '课题派题', '课题报告', 'R4'])
+  assert.deepEqual(model.calls.map((c) => c.kind), ['事实核查清单', '课题派题', '课题报告', 'R4'])
 })
 
 test('流水线：maxDepth=2（默认）→ 命中、父、祖父都读，祖父不再往下派', async () => {
@@ -913,7 +852,7 @@ test('流水线：maxDepth=2（默认）→ 命中、父、祖父都读，祖父
   let r = await it.next()
   while (!r.done) r = await it.next()
   assert.deepEqual(model.calls.map((c) => c.kind), [
-    '课题草稿', '课题派题', '课题报告',        // 草稿 → 命中 A
+    '事实核查清单', '课题派题', '课题报告',        // 草稿 → 命中 A
     '课题派题', '课题报告',                    // A → 父 P
     '课题派题', '课题报告',                    // P → 祖父 G
     '课题汇总', '课题汇总',                    // G 回来并进 P、P 回来并进 A
@@ -940,7 +879,7 @@ test('流水线：没有兜底闸——命中几个就跑几个，不由程序�
 test('流水线：登记不可用 → 重试一次；再不行就跳过（不阻塞 R4）', async () => {
   let n = 0
   const complete = async (o) => {
-    if (o.kind === '课题草稿') return completeDraftFixture('【方向：甲】\n- 要点')
+    if (o.kind === '事实核查清单') return completeDraftFixture('【方向：甲】\n- 要点')
     if (o.kind === '课题派题') return 'K-1：说清这一面'
     if (o.kind === '课题报告') { n++; return '' }
     throw new Error('不该有 ' + o.kind)
@@ -967,7 +906,7 @@ test('本轮作答范围同时交给草稿、正文和脑图，不增加调用',
   })
   for await (const piece of it) {}
   assert.equal(model.calls.length, 2)
-  const instruction = events.find(e => e.type === 'draft').assignment
+  const instruction = events.find(e => e.type === 'verification-plan').assignment
   assert.match(instruction, /150～250字/)
   assert.match(instruction, /简述孔孟的看法/)
   for (const call of model.calls) assert.ok(call.text.endsWith(instruction))
@@ -989,7 +928,7 @@ test('流水线：没有命中 → 不派题，但照样列大纲、照样联网
     hist: [], persona: 'P', anchored: 'A', question: 'q', hits: [], nodeOf: () => null, parentsOf: () => [],
     complete: async (o) => {
       calls.push({ kind: o.kind, text: o.messages.map((m) => m.content).join('\n') })
-      if (o.kind === '课题草稿') return completeDraftFixture('1. 判断甲\n   验：2019年土地管理法第48条怎么算补偿')
+      if (o.kind === '事实核查清单') return completeDraftFixture('1. 判断甲\n   验：2019年土地管理法第48条怎么算补偿')
       throw new Error(`没有命中时不该有「${o.kind}」`)
     },
     stream: async function* (o) {
@@ -1006,7 +945,7 @@ test('流水线：没有命中 → 不派题，但照样列大纲、照样联网
   while (!r.done) r = await it.next()
 
   assert.equal(r.value, '终稿正文')
-  assert.deepEqual(calls.map((c) => c.kind), ['课题草稿', 'R4'], '只该有大纲和终稿，不该有派题/登记/汇总')
+  assert.deepEqual(calls.map((c) => c.kind), ['事实核查清单', 'R4'], '只该有大纲和终稿，不该有派题/登记/汇总')
   assert.deepEqual(searched, ['2019年土地管理法第48条怎么算补偿'], '没有命中也要联网')
   assert.match(calls[1].text, /按区片综合地价算/, '查到的结果要进终稿')
   assert.match(calls[1].text, /【搜索结果】（/)
@@ -1020,7 +959,7 @@ test('草稿漏待查时重写并执行补回的查询，规划身份与深度�
       requests.push(o)
       return requests.length === 1
         ? '总：回答原问\n第1步：核对事实\n收：答够'
-        : '总：回答原问\n第1步：核对事实\n收：答够\n待查：\n验：2019年文件中的原文'
+        : '验：2019年文件中的原文'
     },
     search: async points => { queries.push(...points); return { text: '证据' } },
     stream: async function* () { yield { chunk: '正文', accumulated: '正文' } },
@@ -1028,17 +967,17 @@ test('草稿漏待查时重写并执行补回的查询，规划身份与深度�
   })
   for await (const _ of it) {}
   assert.equal(requests.length, 2)
-  assert.equal(requests[0].system, undefined, 'R1 不再单独传 system，和 R4 共用默认系统提示词')
+  assert.match(requests[0].system, /只负责列出本轮需要上网核查的事实/)
   const r1Messages = requests[0].messages.map((m) => m.content).join('\n')
-  assert.match(r1Messages, /内部作答规划/, '草稿的角色与格式要求移到 user 消息')
+  assert.match(r1Messages, /不是回答，也不是作答规划/)
   assert.equal(requests[0].thinking, true)
   assert.deepEqual(queries, ['2019年文件中的原文'])
-  assert.ok(events.some(e => e.type === 'note' && e.text.includes('缺少待查块')))
+  assert.ok(events.some(e => e.type === 'note' && e.text.includes('核查清单格式错误')))
 })
 
 test('草稿明确待查无只调用一次，连续格式失败明确降级且不报待查零项', async () => {
   for (const [raw, expectedCalls] of [
-    ['总：回答\n第1步：解释\n收：结束\n待查：无', 1],
+    ['待查：无', 1],
     ['这是一篇没有格式的正文', 2],
     ['总：回答\n第1步：解释\n收：结束\n待查：', 2],
   ]) {
@@ -1051,14 +990,14 @@ test('草稿明确待查无只调用一次，连续格式失败明确降级且�
       fallback: async function* () { yield { chunk: '降级回答', accumulated: '降级回答' } },
       onEvent: e => events.push(e),
     })
-    if (expectedCalls === 2) await assert.rejects(async () => { for await (const _ of it) {} }, /重写后格式仍不完整/)
+    if (expectedCalls === 2) await assert.rejects(async () => { for await (const _ of it) {} }, /重列后格式仍不完整/)
     else for await (const _ of it) {}
     assert.equal(calls, expectedCalls)
     if (expectedCalls === 2) {
       assert.equal(events.some(e => e.type === 'fallback'), false)
-      assert.equal(events.some(e => e.type === 'draft'), false)
+      assert.equal(events.some(e => e.type === 'verification-plan'), false)
     } else {
-      assert.deepEqual(events.find(e => e.type === 'draft').verify, [])
+      assert.deepEqual(events.find(e => e.type === 'verification-plan').verify, [])
     }
   }
 })
@@ -1148,8 +1087,8 @@ test('源码：跨轮继承的接线（判栈提前 → 同栈才继承 → 累�
   // 代读成稿是**独立生成的一份阅读成品**，不是"这场讨论里 AI 说了什么"（2026-12-08 用户定）：
   // 历史里留着（用户要就它提问），但不进流水账、不记成上一轮回复、不进画像固化。
   // 这三处以前都把它当普通回答处理——成稿会被当对话喂给记忆固化，几千字变画像材料。
-  assert.match(SRC, /if \(key !== '_meta' && !isFreeKey\(key\) && !options\.guidedReading\) journalAppend\(\{ kind: 'msg', bookKey: key, role: 'user'/, '代读请求不进流水账')
-  assert.match(SRC, /if \(key !== '_meta' && !isFreeKey\(key\) && !options\.guidedReading\) journalAppend\(\{ kind: 'msg', bookKey: key, role: 'assistant'/, '代读成稿不进流水账')
+  assert.match(SRC, /if \((?:!isPreview && )?key !== '_meta' && !isFreeKey\(key\) && !options\.guidedReading\) journalAppend\(\{ kind: 'msg', bookKey: key, role: 'user'/, '代读/预览请求不进流水账')
+  assert.match(SRC, /if \((?:!isPreview && )?key !== '_meta' && !isFreeKey\(key\) && !options\.guidedReading\) journalAppend\(\{ kind: 'msg', bookKey: key, role: 'assistant'/, '代读/预览成稿不进流水账')
   assert.match(SRC, /if \(!fixedReading\) lastReplyByBook\[key\] =/, '代读成稿不记成上一轮 AI 回复')
   assert.match(SRC, /\.\.\.\(options\.guidedReading \? \{ reading: true \} : \{\}\)/, '成稿在历史里打 reading 标记')
   assert.match(SRC, /readingTurn = Boolean\(t\.user\.payload\?\.guidedReading\)/, '恢复历史时请求侧也打 reading 标记')

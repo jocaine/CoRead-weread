@@ -84,7 +84,7 @@ function loadSidebar({ graphViewStub = null, stackHits = [], stackUsed = null, r
     if (u.includes('/stack-hits')) return json({ hits: stackHits, used: stackUsed })
     if (u.endsWith('/graph')) return json({ nodes: [], edges: [] })
     if (u.endsWith('/history')) return json([])
-    if (u.endsWith('/free-conversations')) return json({ current: null, active: [], archived: [] })
+    if (u.endsWith('/free-conversations')) return json({ active: [{ key: '__coread_free_aaaaaaaa__' }], archived: [] })
     return json({})
   }
   const ctx = {
@@ -92,7 +92,7 @@ function loadSidebar({ graphViewStub = null, stackHits = [], stackUsed = null, r
     window: { CoreadReplyComments: replyComments, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }),
       // sidebar.js 顶层会从页面脚本读视频地址规则（video-url.js）；测试里给一条空规则即可
       CoReadVideoUrl: { xhsId: () => '', isVideoUrl: () => false } },
-    chrome: { storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+    chrome: { storage: { local: { get: async () => ({ freeConvKey: '__coread_free_aaaaaaaa__' }), set: async () => {}, remove: async () => {} } },
       tabs: { query: async () => [], sendMessage: async () => null, onActivated: { addListener() {} }, onUpdated: { addListener() {} } },
       runtime: { sendMessage() {}, onMessage: { addListener() {} } } },
     fetch: fetchStub, EventSource: class { constructor() { this.onopen = null; this.onmessage = null; this.onerror = null } close() {} },

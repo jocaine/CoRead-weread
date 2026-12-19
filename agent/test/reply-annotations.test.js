@@ -5,7 +5,7 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { parseMessage } from '../lib/chat-input.js'
 import { openChatStore } from '../lib/chat-store.js'
-import { normalizeReplyAnnotations, withReplyAnnotations, replyAnnotationsOf } from '../lib/reply-annotations.js'
+import { normalizeReplyAnnotations, withReplyAnnotations, replyAnnotationsOf, plainReadingText } from '../lib/reply-annotations.js'
 import { normalizeReadingAnchors } from '../../extension/guided-reading-model.js'
 
 const makeAnnotation = id => ({
@@ -301,4 +301,23 @@ test('往后读原文浮层里直接选中的书中原文：核验编号并作�
     assert.throws(() => normalizeReplyAnnotations([{ ...annotation,
       source: { ...annotation.source, text: '别的' } }], { store, conv: 'bookA' }), /位置无效/)
   } finally { store.close() }
+})
+
+test('给模型的批注与上下文不携带带读页的 [原文] 定位标记，校验用的原注释不被改写', () => {
+  const first = '先说背景。'
+  const chosen = '租金涨得很快。[原文]'
+  const raw = first + chosen + '人工也贵了。[原文]其余内容'
+  const start = first.length, end = start + chosen.length
+  const annotation = { id: 'a', text: raw.slice(start, end), comment: '为什么？', source: { messageId: 1, startOffset: start, endOffset: end, text: raw } }
+  assert.equal(plainReadingText('句子。[原文]'), '句子。')
+  assert.equal(plainReadingText('原文里说到「原文」两个字。'), '原文里说到「原文」两个字。')
+  const normalized = normalizeReplyAnnotations([annotation])
+  assert.equal(normalized[0].text, chosen, '校验文本保留原偏移')
+  const prompt = withReplyAnnotations('问', normalized)
+  const block = prompt.match(/\[回复注释\]\n[^\n]*\n([\s\S]*?)\n\[\/回复注释\]/)[1]
+  const payload = JSON.parse(block)
+  assert.equal(payload[0].text, '租金涨得很快。')
+  assert.match(payload[0].around, /先说背景。.*租金涨得很快。.*人工也贵了。其余内容/s)
+  assert.doesNotMatch(block, /\[原文\]/)
+  assert.equal(annotation.text, chosen, '不改写调用方传入的原始注释')
 })

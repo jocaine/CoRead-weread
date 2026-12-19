@@ -2,6 +2,8 @@
 ;(() => {
   if (window !== top || globalThis.CoreadReadingDeck) return
   let tabId = null, root, shadow, frame, currentId = null, handoffRoot, disposeHandoff = () => {}, selectedHandoffSource = () => null
+  // 交代卡片上「添加到对话」后的高亮与编号角标：打开时由 openHandoff 接管，关闭后变回空操作。
+  let handoffNotesRefresh = () => {}, handoffBadgesPosition = () => {}, handoffBadgesQueue = () => {}, handoffClearActive = () => {}
   try { chrome.tabs?.getCurrent?.().then(tab => { tabId = tab?.id ?? null }).catch(() => {}) } catch {}
   // 与 PDF 阅读器里的自主代读结果同一套语言：发丝分隔线、无底色、12px 文字、4px 圆角。
   // 隔离面板继承宿主上的配色变量；页面、弹层和内嵌结果共用阅读外观。
@@ -47,6 +49,17 @@
     footer{border:0;padding:0 0 12px;justify-content:flex-end;gap:8px}
     footer #add{color:var(--rd-accent,#0a7d43);font-weight:600}
     footer #add:hover{background:var(--rd-accent-soft,#eaf7f0);color:var(--rd-accent,#0a7d43)}
+    /* 交代里已加入对话的注释：只显示蓝色编号角标，与侧栏 AI 回复气泡同一套角标。
+       定位用的 <mark> 不涂底色，不在交代原有的原文标识上再叠一层荧光黄。 */
+    mark.handoff-note-mark{background:transparent;color:inherit;border-radius:0;box-shadow:none}
+    mark.handoff-note-mark.is-note-active{background:#78baff;color:#111;border-radius:2px;text-decoration:underline #0784ff 2px;text-underline-offset:2px}
+    .handoff-note-badges{position:fixed;inset:0;z-index:50;pointer-events:none}
+    .handoff-note-badge{position:fixed;z-index:50;pointer-events:auto;min-width:26px;height:26px;padding:0 5px;box-sizing:border-box;border:0;cursor:pointer;
+      border-radius:50% 50% 50% 3px;background:#0784ff;color:#fff;font:600 13px/26px -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;
+      text-align:center;white-space:nowrap;opacity:.55;transition:opacity 120ms ease}
+    .handoff-note-badge:hover,.handoff-note-badge:focus-visible,.handoff-note-badge.is-active{opacity:1}
+    .handoff-note-badges[hidden],.handoff-note-badge[hidden]{display:none}
+    @media (prefers-reduced-motion: reduce){.handoff-note-badge{transition:none}}
     [hidden]{display:none!important}
     @keyframes deck-fade{from{opacity:0}to{opacity:1}}
     @keyframes deck-pop{from{opacity:0;transform:scale(.985) translateY(4px)}to{opacity:1;transform:none}}
@@ -149,21 +162,168 @@
   }
   function openHandoff(handoff, bookId, id) {
     if (!validBook(bookId)) return { ok: false, error: '请回到这本书的原阅读器查看结果。' }
+    handoffNotesRefresh = () => {}; handoffBadgesPosition = () => {}; handoffBadgesQueue = () => {}; handoffClearActive = () => {}
     disposeHandoff(); disposeHandoff = () => {}; selectedHandoffSource = () => null
     handoffRoot?.remove()
-    handoffRoot = document.createElement('div')
-    handoffRoot.className = 'coread-guided-ui coread-mia-ui'
-    window.CoReadReaderAppearance?.applyTo(handoffRoot)
-    const ui = handoffRoot.attachShadow({ mode: 'open' })
-    ui.innerHTML = '<style>' + styles + '</style><section aria-label="代读结果"><p></p><footer><button id="add">添加到对话</button><button id="delete">删除</button></footer></section>'
+    const rootEl = document.createElement('div')
+    handoffRoot = rootEl
+    rootEl.className = 'coread-guided-ui coread-mia-ui'
+    window.CoReadReaderAppearance?.applyTo(rootEl)
+    const ui = rootEl.attachShadow({ mode: 'open' })
+    ui.innerHTML = '<style>' + styles + '</style><section aria-label="代读结果"><p></p><footer><button id="add">添加到对话</button><button id="delete">删除</button></footer></section><div class="handoff-note-badges" hidden></div>'
     const copy = ui.querySelector('p')
-    copy.textContent = handoff.content
+    const badgeLayer = ui.querySelector('.handoff-note-badges')
+    const summaryText = String(handoff.content || '')
+    const messageId = Number(id)
+    const ownerDoc = copy.ownerDocument || document
+    let noteEntries = [], badgeFrame = 0, activeNoteId = ''
+    copy.textContent = summaryText
+    const active = () => handoffRoot === rootEl && rootEl.isConnected
+    /** 只认当前这条交代正文的注释：类型、来源编号、全文、选区与所选文字都必须对得上。 */
+    const validNote = annotation => {
+      const source = annotation?.source
+      if (!source || source.format !== 'onward-handoff-v1' || Number(source.messageId) !== messageId) return false
+      if (typeof annotation.id !== 'string' || !annotation.id || source.text !== summaryText) return false
+      const { startOffset: start, endOffset: end } = source
+      return Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end > start && end <= summaryText.length && summaryText.slice(start, end) === String(annotation.text || '')
+    }
+    const removeNoteMarks = () => { for (const mark of Array.from(copy.querySelectorAll('mark.handoff-note-mark'))) mark.replaceWith(...Array.from(mark.childNodes)) }
+    /** 把交代文字里 [start,end) 逐文字节点包进 <mark>；只包原文，不改字符数。 */
+    const wrapNote = (start, end, noteId) => {
+      if (!(end > start)) return
+      const walker = ownerDoc.createTreeWalker(copy, 4)
+      const nodes = []
+      let pos = 0
+      while (walker.nextNode()) {
+        const node = walker.currentNode
+        const from = Math.max(start, pos), to = Math.min(end, pos + node.data.length)
+        if (from < to) nodes.push({ node, from: from - pos, to: to - pos })
+        pos += node.data.length
+      }
+      for (const { node, from, to } of nodes.reverse()) {
+        const range = ownerDoc.createRange()
+        range.setStart(node, from); range.setEnd(node, to)
+        const mark = ownerDoc.createElement('mark')
+        mark.className = 'handoff-note-mark'; mark.dataset.note = noteId
+        try { range.surroundContents(mark) } catch {}
+      }
+    }
+    const tailRect = mark => {
+      if (!mark?.isConnected) return null
+      const nodes = []
+      const walker = ownerDoc.createTreeWalker(mark, 4)
+      while (walker.nextNode()) nodes.push(walker.currentNode)
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const node = nodes[i]
+        let end = node.data.length
+        while (end > 0 && /\s/.test(node.data[end - 1])) end--
+        if (!end) continue
+        const range = ownerDoc.createRange()
+        range.setStart(node, end - 1); range.setEnd(node, end)
+        const rect = Array.from(range.getClientRects()).find(item => item.width > 0 && item.height > 0)
+        if (rect) return rect
+      }
+      return null
+    }
+    const placeBadge = (anchor, height, bounds) => {
+      if (!anchor || !bounds || anchor.top < bounds.top || anchor.bottom > bounds.bottom) return null
+      return { left: anchor.right + 2, top: anchor.top - height + 8 }
+    }
+    /** 角标贴在选区最后一个字的右上方；最后一个字滚出交代可见区或窗口时只隐藏角标。 */
+    function positionBadges() {
+      const badges = Array.from(badgeLayer.children)
+      if (!badges.length || !active()) { badgeLayer.hidden = true; return }
+      if (rootEl.getClientRects && rootEl.getClientRects().length === 0) { badgeLayer.hidden = true; return }
+      const box = copy.getBoundingClientRect()
+      const vw = Number(window.innerWidth) || 0, vh = Number(window.innerHeight) || 0
+      if (!box || !(box.width > 0) || !(box.height > 0)) { badgeLayer.hidden = true; return }
+      const bounds = { top: Math.max(0, box.top), bottom: Math.min(vh || box.bottom, box.bottom) }
+      let shown = false
+      badges.forEach((badge, i) => {
+        const entry = noteEntries[i]
+        const mark = entry ? Array.from(copy.querySelectorAll('mark.handoff-note-mark')).filter(item => item.dataset.note === entry.id).at(-1) : null
+        const placed = placeBadge(tailRect(mark), badge.offsetHeight || 26, bounds)
+        badge.hidden = !placed
+        if (!placed) return
+        shown = true
+        badge.style.left = placed.left + 'px'; badge.style.top = placed.top + 'px'
+      })
+      badgeLayer.hidden = !shown
+    }
+    function queueBadges() {
+      if (badgeFrame) return
+      badgeFrame = requestAnimationFrame(() => { badgeFrame = 0; positionBadges() })
+    }
+    /** 点角标：对应的原文范围亮起蓝色；再点同一条或点别处熄灭。 */
+    function syncActiveNote() {
+      if (activeNoteId && !noteEntries.some(note => note.id === activeNoteId)) activeNoteId = ''
+      for (const badge of Array.from(badgeLayer.children)) {
+        const on = !!activeNoteId && badge.dataset.note === activeNoteId
+        badge.classList?.toggle('is-active', on)
+        badge.setAttribute?.('aria-pressed', String(on))
+      }
+      for (const mark of Array.from(copy.querySelectorAll('mark.handoff-note-mark'))) {
+        mark.classList?.toggle('is-note-active', !!activeNoteId && mark.dataset.note === activeNoteId)
+      }
+    }
+    function paintMarks() {
+      if (!active()) return
+      removeNoteMarks()
+      badgeLayer.replaceChildren()
+      noteEntries.forEach((note, i) => {
+        wrapNote(note.source.startOffset, note.source.endOffset, note.id)
+        const badge = document.createElement('button')
+        badge.type = 'button'
+        badge.className = 'handoff-note-badge'
+        badge.textContent = String(i + 1)
+        badge.dataset.note = note.id
+        const label = '第 ' + (i + 1) + ' 条注释' + (note.comment ? '：' + note.comment : '')
+        badge.title = label
+        badge.setAttribute('aria-label', label)
+        badge.onclick = event => {
+          event?.preventDefault?.(); event?.stopPropagation?.()
+          activeNoteId = activeNoteId === note.id ? '' : note.id
+          syncActiveNote()
+        }
+        badgeLayer.appendChild(badge)
+      })
+      badgeLayer.hidden = !noteEntries.length
+      syncActiveNote()
+      positionBadges()
+    }
+    async function refreshNotes() {
+      try {
+        const all = await chrome.storage.local.get(null)
+        if (!active()) return
+        const byId = new Map()
+        for (const list of Object.values(all.replyCommentDraftsV1 || {})) {
+          if (!Array.isArray(list)) continue
+          for (const annotation of list) if (annotation?.source?.format === 'onward-handoff-v1') byId.set(annotation.id, annotation)
+        }
+        for (const [key, value] of Object.entries(all)) {
+          if (key.startsWith('readingComment:') && value?.annotation?.source?.format === 'onward-handoff-v1') {
+            if (value.remove) byId.delete(value.annotation.id)
+            else byId.set(value.annotation.id, value.annotation)
+          } else if (key.startsWith('replyCommentSent:') && value?.source?.format === 'onward-handoff-v1' && !byId.has(value.id)) byId.set(value.id, value)
+        }
+        noteEntries = [...byId.values()].filter(validNote).sort((a, b) => a.source.startOffset - b.source.startOffset || a.source.endOffset - b.source.endOffset)
+        paintMarks()
+      } catch (error) { console.warn('[CoRead] 交代注释读取失败', error) }
+    }
+    handoffNotesRefresh = refreshNotes
+    handoffBadgesPosition = positionBadges
+    handoffBadgesQueue = queueBadges
+    handoffClearActive = () => { if (!activeNoteId) return; activeNoteId = ''; syncActiveNote() }
+    const afterBody = () => { paintMarks(); queueBadges() }
     if (handoff.mapping) import(chrome.runtime.getURL('onward-handoff-view.js')).then(view => {
-      if (copy.isConnected) {
+      if (active()) {
         disposeHandoff = view.renderOnwardHandoff(copy, handoff.content, handoff.mapping)
         selectedHandoffSource = () => view.selectionWithinOnwardSource(copy)
+        afterBody()
       }
     }).catch(error => console.warn('[CoRead] 原文映射未显示', error))
+    else afterBody()
+    void refreshNotes()
     const add = ui.getElementById('add')
     add.className = 'rd-onward-add'
     add.onmousedown = event => event.preventDefault()
@@ -189,6 +349,7 @@
         } } })
         add.textContent = '已加入对话'
         setTimeout(() => { add.textContent = '添加到对话' }, 2200)
+        void refreshNotes()
       } catch { add.textContent = '加入失败，重试' }
       finally { add.disabled = false }
     }
@@ -200,11 +361,12 @@
       try {
         const result = await chrome.runtime.sendMessage({ action: 'deleteGuidedReading', messageId: Number(id) })
         if (!result?.ok) throw Error(result?.error || '删除未完成。')
-        disposeHandoff(); handoffRoot.remove()
+        handoffNotesRefresh = () => {}; handoffBadgesPosition = () => {}; handoffBadgesQueue = () => {}; handoffClearActive = () => {}
+        disposeHandoff(); rootEl.remove()
       } catch (e) { remove.textContent = '删除失败，重试'; remove.title = e.message }
       finally { remove.disabled = false }
     }
-    place(handoffRoot, id, handoff.resume?.anchors?.[0])
+    place(rootEl, id, handoff.resume?.anchors?.[0])
     return { ok: true, openedInPlace: true }
   }
   function open(id, bookId) {
@@ -244,6 +406,20 @@
     if (event.source !== frame?.contentWindow || event.data?.type !== 'coread-reading-deleted') return
     remove(event.data.id)
     window.dispatchEvent(new CustomEvent('coread-reading-deleted', { detail: { id: Number(event.data.id) } }))
+  })
+  // 交代卡片展开的黄色原文浮层会跟着卡片内部滚动；角标要跟着最后一个字重新落位。
+  window.addEventListener('scroll', () => handoffBadgesQueue(), true)
+  window.addEventListener('resize', () => handoffBadgesQueue())
+  // 点角标以外的地方或按 Esc，熄灭交代卡片上的蓝色范围（角标在隔离的 shadow DOM 里，用 composedPath 判断）。
+  document.addEventListener('pointerdown', event => {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : []
+    const onBadge = path.some(node => node?.classList?.contains?.('handoff-note-badge')) || event.target?.closest?.('.handoff-note-badge')
+    if (!onBadge) handoffClearActive()
+  }, true)
+  window.addEventListener('keydown', event => { if (event.key === 'Escape') handoffClearActive() })
+  chrome.storage?.onChanged?.addListener?.((changes, area) => {
+    if (area !== 'local') return
+    if (Object.keys(changes).some(key => key === 'replyCommentDraftsV1' || key.startsWith('readingComment:') || key.startsWith('replyCommentSent:'))) void handoffNotesRefresh()
   })
   globalThis.CoreadReadingDeck = { open, show, remove, get currentId() { return currentId } }
   chrome.runtime.onMessage.addListener((message, sender, respond) => {

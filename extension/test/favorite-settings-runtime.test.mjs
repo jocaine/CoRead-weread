@@ -42,7 +42,7 @@ function boot() {
     createElement: () => makeEl(),
   }
   const store = {}
-  const changeListeners = []
+  const changeListeners = [], messageListeners = []
   const chrome = {
     storage: {
       local: {
@@ -58,13 +58,15 @@ function boot() {
       },
       onChanged: { addListener: fn => changeListeners.push(fn) },
     },
-    runtime: { sendMessage: async () => ({ ok: true, state: null }) },
+    runtime: { id: 'test', sendMessage: async () => ({ ok: true, state: null }),
+      onMessage: { addListener: fn => messageListeners.push(fn) } },
   }
   const ctx = vm.createContext({ document, chrome, window: {}, console })
   vm.runInContext(fs.readFileSync(new URL('../auto-read-settings.js', import.meta.url), 'utf8'), ctx, { filename: 'auto-read-settings.js' })
   vm.runInContext(fs.readFileSync(new URL('../favorite-settings.js', import.meta.url), 'utf8'), ctx, { filename: 'favorite-settings.js' })
   return {
-    store, chrome, document, get,
+    store, chrome, document, get, queue: ctx.window.coreadFavoriteQueue,
+    message(msg) { for (const fn of messageListeners) fn(msg, { id: 'test' }) },
     set(value) { return chrome.storage.local.set(value) },
   }
 }
@@ -189,6 +191,12 @@ test('设置页：等待定时时段时显示等待提示；暂停后显示暂�
   assert.match(env.get('nb-favorite-preview').textContent, /等待定时/)
   assert.match(env.get('nb-favorite-status').textContent, /1 支视频待处理/)
   assert.match(env.get('nb-favorite-status').textContent, /起$/)
+  assert.match(env.queue()[0].favoritePhase, /等待定时/)
+  env.message({ action: 'coreadFavoritePreparing', site: 'bilibili', id: 'BV1' })
+  assert.match(env.get('nb-favorite-status').textContent, /正在读取「一条视频」/)
+  assert.equal(env.queue()[0].favoritePhase, '正在读取内容…')
+  assert.equal(env.queue([{ key: 'video_BV1', pending: true }]).length, 0)
+  env.message({ action: 'coreadFavoritePreparing', site: 'bilibili', id: '' })
   const reason = '小红书安全限制（error_code=300013）：检测到异常访问'
   await env.set({
     coreadFavoriteBinding: {
@@ -201,4 +209,22 @@ test('设置页：等待定时时段时显示等待提示；暂停后显示暂�
   assert.match(env.get('nb-favorite-status').textContent, /上次尝试/)
   assert.match(env.get('nb-favorite-error').textContent, /先别连续重试/)
   assert.equal(env.get('nb-favorite-error').hidden, false)
+})
+
+test('视频列表：重新加入的笔记在原来的结果行显示排队状态', async () => {
+  const env = boot()
+  await tick()
+  const id = 'a'.repeat(24)
+  await env.set({
+    coreadXhsFavoriteBinding: {
+      jobs: { [id]: { id, title: '重新加入的笔记', status: 'waiting', readdedAt: Date.now() } },
+    },
+  })
+  const history = { key: 'video_xhs_' + id, latestId: 42 }
+  const queue = env.queue([history])
+  assert.equal(queue.length, 1)
+  assert.equal(queue[0].key, history.key)
+  assert.equal(queue[0].latestId, 42)
+  assert.equal(queue[0].favoritePhase, '排队待代读')
+  assert.equal(env.queue([{ ...history, pending: true }]).length, 0)
 })

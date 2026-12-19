@@ -148,10 +148,16 @@ export const SPEECH_MODEL_DIR = path.join(DATA_DIR, 'speech', 'sensevoice')
 export const SPEECH_CONFIG_FILE = path.join(DATA_DIR, 'speech', 'config.json')
 /** 备份（脚本 backup-chat.mjs 产出）——放在 data\ 里，用户复制 data\ 时备份一起走 */
 export const DATA_BACKUPS_DIR = path.join(DATA_DIR, 'backups')
+/** 用户主动导出的 PDF 等成品（与程序缓存分开，方便自己找到/转发） */
+export const EXPORTS_DIR = path.join(DATA_DIR, 'exports')
 
 // ── 具体文件 ────────────────────────────────────────────────────────────────
 // config\：设置（含密钥明文，见 data\README.txt 的警告）
 export const API_CONFIG_FILE = path.join(CONFIG_DIR, 'api-config.json')
+// QQ 接入（NapCat 直连）：是否启用、NapCat 地址/令牌、专用自由对话的 key。含令牌，按配置类的敏感文件对待。
+export const QQ_CONFIG_FILE = path.join(CONFIG_DIR, 'qq.json')
+// CoRead 代管的 NapCat 协议组件的管理配置（里面的令牌只在本机由后台读取，不直接交给页面）。
+export const QQ_NAPCAT_WEBUI_FILE = process.env.COREAD_NAPCAT_WEBUI_CONFIG || path.join(DATA_DIR, 'qq', 'napcat', 'config', 'webui.json')
 export const ENV_FILE = path.join(CONFIG_DIR, 'env')
 
 // L3 装配模式（2026-10-24）：一行纯文本，取值 full / tasks / off / both。
@@ -246,6 +252,13 @@ export const DELETED_ANNOTATIONS_FILE = path.join(READING_DIR, 'deleted-annotati
 export const AGENT_CURSOR_FILE = path.join(RUNTIME_DIR, 'agent-cursor')
 export const AGENT_STATE_FILE = path.join(RUNTIME_DIR, 'agent-state.jsonl')
 export const STREAM_FILE = path.join(RUNTIME_DIR, 'stream.jsonl')
+/**
+ * 相处规则效果预览的跨进程交接目录（receiver 写 <id>.req.json → agent 用正式 say() 试答 → 写 <id>.res.json）。
+ * 只是运行中的瞬态请求/结果，放 runtime（删了无害）；每次预览一个独立请求号，不共用单文件。
+ */
+export const AGREEMENT_PREVIEW_DIR = path.join(RUNTIME_DIR, 'agreement-preview')
+/** 相处规则预览的上一次成功结果（含规则指纹；只读缓存，删了下次打开自动重生成）。 */
+export const AGREEMENT_PREVIEW_CACHE_FILE = path.join(RUNTIME_DIR, 'agreement-preview-last.json')
 
 // 模型调用用量流水（2026-10 诊断）：每次 API 调用一行 JSON，记输入/命中/未命中/输出。
 // 它是**过程数据**，删了不影响任何用户数据——下一次调用接着记，只是历史报表断了。
@@ -507,4 +520,3 @@ export function requireExportedJsonl(which) {
   console.error(`  （导出位置：${DATA_BACKUPS_DIR}）\n`)
   process.exit(1)
 }
-

@@ -141,6 +141,7 @@ test('抖音收藏夹和作品列表在分栏之外时，仍能打开收藏夹�
   const videoList = el('ul', { 'data-e2e': 'scroll-list' }, [
     videoRow('7692466273788532403', '收藏夹里的视频'),
     noteRow('7704197667865267519', '收藏夹里的图文'),
+    el('div', {}, [], '\n没有更多了\n'),
   ])
   videoList.visible = false
   label.onclick = () => {
@@ -155,6 +156,7 @@ test('抖音收藏夹和作品列表在分栏之外时，仍能打开收藏夹�
   ])
   const result = await withFakePage(body, () => collectVideos('coread'))
   assert.equal(result.title, 'coread')
+  assert.equal(result.complete, true)
   assert.deepEqual(result.items.map(item => [item.id, item.kind, item.url, item.title]), [
     ['7692466273788532403', 'video', 'https://www.douyin.com/video/7692466273788532403', '收藏夹里的视频'],
     ['7704197667865267519', 'note', 'https://www.douyin.com/note/7704197667865267519', '收藏夹里的图文'],
@@ -233,6 +235,7 @@ test('「全部收藏」只读当前可见的视频列表，不把隐藏列表�
   const body = el('body', {}, [...tabs(false), hidden, visible])
   const result = await withFakePage(body, () => collectVideos('全部收藏'))
   assert.equal(result.title, '全部收藏')
+  assert.equal(result.complete, false)
   assert.deepEqual(result.items.map(item => item.id), [
     '7000000000000000002',
     '7000000000000000003',

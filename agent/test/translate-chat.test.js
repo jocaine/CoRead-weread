@@ -1,0 +1,165 @@
+/**
+ * 翻译/识图的本机服务侧调用（agent/lib/translate-chat.js）单测。
+ * 不碰真实配置、不发真实网络请求：配置写到临时文件，fetch 用注入的假实现。
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import {
+  classifyNodeFetchError,
+  runTranslateChat,
+  translateStatus,
+  validateTranslateChatInput,
+} from '../lib/translate-chat.js'
+
+function tempConfig(obj) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coread-translate-chat-'))
+  const file = path.join(dir, 'api-config.json')
+  if (obj) fs.writeFileSync(file, JSON.stringify(obj))
+  return { file, envFile: path.join(dir, 'no-env'), cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) }
+}
+
+const VISION_CONFIG = {
+  apiBase: 'https://chat.example/v1', apiKey: 'chat-key', model: 'chat-model',
+  visionBase: 'https://vision.example/v1', visionKey: 'vision-key', visionModel: 'vision-model',
+}
+
+test('validateTranslateChatInput 只收已知形状的 content，并裁剪 maxTokens', () => {
+  assert.equal(validateTranslateChatInput(null).ok, false)
+  assert.equal(validateTranslateChatInput({ content: '   ' }).ok, false)
+  assert.equal(validateTranslateChatInput({ content: [{ type: 'video', url: 'x' }] }).ok, false)
+  assert.equal(validateTranslateChatInput({ content: 'hi', maxTokens: 'abc' }).ok, false)
+  const ok = validateTranslateChatInput({
+    content: [{ type: 'text', text: '翻一下' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }],
+    system: '规则', maxTokens: 999999, jsonMode: false, noThinking: false,
+  })
+  assert.equal(ok.ok, true)
+  assert.equal(ok.value.maxTokens, 32768)
+  assert.equal(ok.value.jsonMode, false)
+  assert.equal(ok.value.noThinking, false)
+  assert.equal(ok.value.content.length, 2)
+  // 不在白名单里的字段一律丢弃，不能借请求体夹带 model / apiKey 等参数
+  const extra = validateTranslateChatInput({ content: 'hi', model: 'evil', apiKey: 'stolen', apiBase: 'https://evil.example' })
+  assert.equal(extra.ok, true)
+  assert.deepEqual(Object.keys(extra.value).sort(), ['content', 'jsonMode', 'maxTokens', 'noThinking', 'system'])
+})
+
+test('runTranslateChat 用「翻译与识图」的覆盖配置请求上游，并带上 Bearer Key 与降级开关', async () => {
+  const cfg = tempConfig(VISION_CONFIG)
+  let seen = null
+  try {
+    const fetchImpl = async (url, init) => {
+      seen = { url, init, body: JSON.parse(init.body) }
+      return new Response('{"choices":[]}', { status: 200 })
+    }
+    const out = await runTranslateChat({ content: [{ type: 'text', text: 'hello' }], system: '规则', maxTokens: 32, jsonMode: false, noThinking: false }, {
+      fetchImpl, env: {}, configFile: cfg.file, envFile: cfg.envFile,
+    })
+    assert.deepEqual(out, { ok: true, status: 200, body: '{"choices":[]}' })
+    assert.equal(seen.url, 'https://vision.example/v1/chat/completions')
+    assert.equal(seen.init.headers.Authorization, 'Bearer vision-key')
+    assert.equal(seen.body.model, 'vision-model')
+    assert.equal(seen.body.messages[1].role, 'user')
+    assert.equal(seen.body.messages[0].content, '规则')
+    assert.equal(seen.body.messages[1].content[0].text, 'hello')
+    assert.equal(seen.body.jsonMode, undefined)
+    assert.equal(seen.body.response_format, undefined, 'jsonMode:false 不应带 response_format')
+    assert.equal(seen.body.thinking, undefined, 'noThinking:false 不应带 thinking 字段')
+    assert.equal(seen.body.max_tokens, 32)
+  } finally { cfg.cleanup() }
+})
+
+test('runTranslateChat 未填覆盖项时沿用对话模型；默认开 JSON 模式并关思考', async () => {
+  const cfg = tempConfig({ apiBase: 'https://chat.example/v1', apiKey: 'chat-key', model: 'chat-model' })
+  let seen = null
+  try {
+    const fetchImpl = async (url, init) => {
+      seen = { url, body: JSON.parse(init.body), auth: init.headers.Authorization }
+      return new Response('{"choices":[]}', { status: 429 })
+    }
+    const out = await runTranslateChat({ content: 'translate me' }, { fetchImpl, env: {}, configFile: cfg.file, envFile: cfg.envFile })
+    // 上游的非 2xx 原样交回扩展，由扩展侧的 classifyHttpError 讲成人话
+    assert.deepEqual(out, { ok: true, status: 429, body: '{"choices":[]}' })
+    assert.equal(seen.url, 'https://chat.example/v1/chat/completions')
+    assert.equal(seen.auth, 'Bearer chat-key')
+    assert.equal(seen.body.model, 'chat-model')
+    assert.deepEqual(seen.body.response_format, { type: 'json_object' })
+    assert.deepEqual(seen.body.thinking, { type: 'disabled' })
+  } finally { cfg.cleanup() }
+})
+
+test('runTranslateChat 没配地址或 Key 时返回 NOT_CONFIGURED，不发请求', async () => {
+  const cfg = tempConfig({})
+  let called = false
+  try {
+    const out = await runTranslateChat({ content: 'x' }, { fetchImpl: async () => { called = true }, env: {}, configFile: cfg.file, envFile: cfg.envFile })
+    assert.equal(out.ok, false)
+    assert.equal(out.error.code, 'NOT_CONFIGURED')
+    assert.match(out.error.message, /翻译与识图/)
+    assert.equal(called, false)
+  } finally { cfg.cleanup() }
+})
+
+test('runTranslateChat 的失败结果不回显 API Key', async () => {
+  const cfg = tempConfig(VISION_CONFIG)
+  try {
+    const err = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo ENOTFOUND vision.example'), { code: 'ENOTFOUND' }) })
+    const out = await runTranslateChat({ content: 'x' }, { fetchImpl: async () => { throw err }, env: {}, configFile: cfg.file, envFile: cfg.envFile })
+    assert.equal(out.ok, false)
+    assert.equal(out.error.code, 'NETWORK')
+    assert.ok(!JSON.stringify(out).includes('vision-key'))
+  } finally { cfg.cleanup() }
+})
+
+test('classifyNodeFetchError 区分超时、具体网络原因与未知', () => {
+  const abort = new Error('aborted')
+  abort.name = 'AbortError'
+  assert.equal(classifyNodeFetchError(abort).code, 'TIMEOUT')
+
+  const refused = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:9'), { code: 'ECONNREFUSED' }) })
+  const target = 'http://127.0.0.1:9/chat/completions'
+  const net = classifyNodeFetchError(refused, target)
+  assert.equal(net.code, 'NETWORK')
+  assert.ok(net.message.includes(target))
+  assert.match(net.message, /ECONNREFUSED/)
+  assert.match(net.message, /API 地址/)
+  assert.ok(!/授权/.test(net.message), '不应再提域名授权')
+  assert.ok(!/浏览器/.test(net.message), '请求由本机服务发出，不应再让用户查浏览器代理')
+  assert.ok(net.detail.includes('target=' + target))
+
+  assert.equal(classifyNodeFetchError(new Error('怪错')).code, 'UNKNOWN')
+})
+
+test('runTranslateChat 即使底层请求永久挂起也会按 timeoutMs 超时返回', async () => {
+  const cfg = tempConfig(VISION_CONFIG)
+  try {
+    const fetchImpl = (url, init) => new Promise((resolve, reject) => {
+      init.signal.addEventListener('abort', () => { const e = new Error('aborted'); e.name = 'AbortError'; reject(e) })
+    })
+    const out = await runTranslateChat({ content: 'x' }, { fetchImpl, env: {}, configFile: cfg.file, envFile: cfg.envFile, timeoutMs: 20 })
+    assert.equal(out.ok, false)
+    assert.equal(out.error.code, 'TIMEOUT')
+  } finally { cfg.cleanup() }
+})
+
+test('translateStatus 只报告配没配与模型名，不泄露地址和 Key', () => {
+  const cfg = tempConfig(VISION_CONFIG)
+  try {
+    const st = translateStatus({}, cfg.file, cfg.envFile)
+    assert.equal(st.configured, true)
+    assert.equal(st.model, 'vision-model')
+    assert.equal(st.baseModel, 'chat-model')
+    assert.equal(st.syncError, '')
+    const text = JSON.stringify(st)
+    assert.ok(!text.includes('chat-key') && !text.includes('vision-key') && !text.includes('example'))
+  } finally { cfg.cleanup() }
+  const none = tempConfig(null)
+  try {
+    const st = translateStatus({}, none.file, none.envFile)
+    assert.equal(st.configured, false)
+    assert.match(st.syncError, /尚未配置/)
+  } finally { none.cleanup() }
+})

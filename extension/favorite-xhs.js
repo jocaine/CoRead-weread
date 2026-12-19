@@ -143,7 +143,8 @@ export async function listXhsFavorite(board) {
     })
   }
   if (result.items.length && !items.size) throw Error('专辑里的笔记链接无法识别')
-  return { title: result.title || '小红书专辑', items: [...items.values()] }
+  const complete = result.complete === true && items.size === result.items.length
+  return { title: result.title || '小红书专辑', items: [...items.values()], complete, ordered: complete && result.ordered === true }
 }
 
 /**
@@ -210,6 +211,14 @@ export async function readXhsFavoriteNote(job, board) {
       if (result.kind === 'note' && result.needsImageText && Array.isArray(result.images) && result.images.length) {
         const ocr = await ocrOnce(result.images)
         if (!ocr.ok) throw Error(ocr.error || '图片文字识别失败')
+        // 有图没识别成功时不能拿剩下的几张冒充整条笔记（2026-12-19 实报：16 张图只读出
+        // 第一张就提交了代读）。停下来报出失败的是哪几张，等下一次检查重试。
+        const failed = Array.isArray(ocr.images) ? ocr.images.filter(image => !image.ok) : []
+        if (failed.length) {
+          throw Error('有 ' + failed.length + ' 张图片没识别成功（'
+            + failed.map(image => '第 ' + image.index + ' 张：' + image.error).join('；')
+            + '），已停止本次代读，稍后重试')
+        }
         const desc = String(result.text || '').trim()
         result.text = [desc, ocr.text].filter(Boolean).join('\n\n')
         result.chars = result.text.length

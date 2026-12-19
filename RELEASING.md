@@ -46,7 +46,16 @@ git push origin main --tags
 ```
 
 推上去之后 `.github/workflows/release.yml` 会自动：
-打包便携包 → 校验 tag 与后台版本一致 → 上传国内下载源（先 ZIP，再 `releases/extensions/<扩展版本>.json`，最后覆盖 `latest.json`）→ 建 Release → 上传 zip。
+打包便携包 → 打包浏览器商店扩展包 → 校验 tag 与后台版本一致 → 上传国内下载源（先 ZIP，再 `releases/extensions/<扩展版本>.json`，最后覆盖 `latest.json`）→ 建 Release → 上传 zip。
+
+**一次发版出两个 zip（2026-12 起）**，都在 `installer\build\out\`：
+
+| 文件 | 是什么 | 去向 |
+|---|---|---|
+| `CoRead-<后台版本>-portable.zip` | 给用户的 Windows 便携包（后端 + 一份 `extension\` 目录） | 上传 OSS；作为 GitHub Release 附件 |
+| `CoRead-<扩展版本>-browser-store.zip` | 给 Chrome / Edge 商店送审的纯扩展包（约 3 MB，`node installer\pack-store-extension.cjs` 生成） | 只存为名为 `browser-store-extension` 的 Actions 产物（14 天）；不上 OSS、不进自动更新；Release 只挂便携包，免得用户下错 |
+
+**本地拿到这两个包**：Actions 是在 GitHub 的机器上打的，产物**不会自动回到本机**的 `installer\build\out\`。三条路：① 那次运行的 Actions Artifacts 里下载（`portable-zip` 与 `browser-store-extension` 各一个）；② GitHub Release 页下载便携包；③ 直接在本机双击 `installer\Build-Release.cmd`（等价于 `powershell -ExecutionPolicy Bypass -File installer\pack-portable-zip.ps1` 加 `node installer\pack-store-extension.cjs`，可追加 `-NodeDir <目录>` 等参数），产物落在 `installer\build\out\`。扩展版本号只要求三段数字（`x.y.z`），不再要求末位为奇数。
 
 ### 国内下载源（阿里云 OSS）
 
@@ -55,14 +64,19 @@ git push origin main --tags
 ```
 https://coread.oss-cn-beijing.aliyuncs.com/releases/latest.json
 https://coread.oss-cn-beijing.aliyuncs.com/releases/extensions/<扩展版本>.json
+https://coread.oss-cn-beijing.aliyuncs.com/releases/packages/<后台版本>.json
 https://coread.oss-cn-beijing.aliyuncs.com/releases/CoRead-<后台版本>-portable.zip
 ```
 
+**发布签名（2026-12 起，发版必须）**：每份清单旁边都有一份同名 `.sig`（base64 的 RSA-4096 / SHA-256 签名，签的是清单原始文本）。扩展内置公钥（`extension/release-public-key.js`），下载前先验证 `extensions/<版本>.json.sig`；`update.ps1` 内置公钥（`release-public-key.xml`），解压前用 `packages/<后台版本>.json.sig` 验签，再核对 zip 的大小与 SHA-256，任何一步不过都拒绝更新。
+
+- 首次配置钥匙：`node installer/publish/signing-keygen.mjs --private-key <仓库外的 pem 路径>`，会写出两个公钥文件（入库），私钥自己离线备份；把私钥全文放进 GitHub Repository Secret `RELEASE_SIGNING_PRIVATE_KEY`。本地发版可传 `--key <pem 路径>`，不要把私钥放进仓库或聊天记录。
+- 私钥推出来的公钥必须与扩展内置公钥一致，否则发布脚本直接拒绝；轮换钥匙要重新提交公钥并发新版，旧安装里的更新器只认旧公钥，需要让用户手动装一次新包。
 - **每个扩展版本配哪个 Windows 程序**：新版扩展（2.0.2 起）拿自己 `extension/manifest.json` 里的 `version`，去读 `releases/extensions/<该版本>.json`。这份配套清单是 `{ "extensionVersion": "...", "desktop": { version, file, size, sha256 } }`，`desktop.version` 就是这次发版的 Windows 后台版本。扩展据此只下载与自己配套的后台版本，不会因为 `latest.json` 更新而被推着升级到不配套的新后台。旧版扩展只认 `latest.json`，所以 `latest.json` 继续保留为“最新 Windows 程序”清单。两个 JSON 清单都以 `Cache-Control: no-store` 上传；ZIP 按版本命名、长缓存，从不覆盖。
 - 同一个扩展版本以后又配了更新的 Windows 程序时，会覆盖它那份 `extensions/<扩展版本>.json`；别的扩展版本各自的清单不动。
 - 上传脚本：`installer/publish/index.mjs`（CI 里先 `npm ci --prefix installer/publish`）。它只在发版时用，不进用户包。
 - 本地验证清单生成（不上传）：`node installer/publish/index.mjs --dry-run`。
-- 需要的 GitHub Repository Secrets：`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_BUCKET`（`coread`）、`OSS_REGION`（`cn-beijing` 或 `oss-cn-beijing`）。
+- 需要的 GitHub Repository Secrets：`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_BUCKET`（`coread`）、`OSS_REGION`（`cn-beijing` 或 `oss-cn-beijing`）、`RELEASE_SIGNING_PRIVATE_KEY`（发布签名私钥 PEM）。
 - Bucket 必须是**公共读**，否则扩展读到 403。
 - 换域名/换存储时，要同步改 `extension/desktop-update.js` 里的下载源和 `extension/manifest.json` 的 `host_permissions`。
 
@@ -149,7 +163,8 @@ $env:OSS_ACCESS_KEY_ID = '<你的 AccessKey ID>'
 $env:OSS_ACCESS_KEY_SECRET = '<你的 AccessKey Secret>'
 $env:OSS_BUCKET = 'coread'
 $env:OSS_REGION = 'cn-beijing'
-node installer\publish\index.mjs
+# 发布签名：用 --key 指向仓库外的私钥，或先设 $env:RELEASE_SIGNING_PRIVATE_KEY = Get-Content -Raw <pem 路径>
+node installer\publish\index.mjs --key C:\Users\<你>\.coread\release-signing-key.pem
 ```
 
 密钥不要写进仓库、不要贴进聊天；跑完把环境变量清掉。
@@ -173,7 +188,8 @@ CoRead-<版本>-portable\
 ├── extension\               浏览器插件
 ├── Start-CoRead.vbs         ★用户双击这个启动（为什么不是 .bat 见下）
 ├── internal\                程序本体（入口不在这一格里）
-│   ├── node.exe  tray.ps1  stop.bat  update.ps1  instructions-zh.txt
+│   ├── node.exe  tray.ps1  stop.bat  update.ps1  self-update.ps1  coread-protocol.vbs
+│   ├── release-public-key.xml  instructions-zh.txt
 │   └── agent\  receiver\
 ├── builtin\                 空目录（2026-10 起不再随包分发图谱文件）
 └── logs\                    空目录（托盘与子进程的日志）
@@ -214,6 +230,16 @@ zip 校验清单里现在包含 `Start-CoRead.vbs`（包根）、`data\README.tx
 
 **用户怎么用**：把新下载的 zip 拖到包根 `Update-CoRead.cmd` 上（或双击它、在弹框里选 zip）。
 它调 `internal\update.ps1` 干活：停机 → 解压到 %TEMP% 并校验 → 预检占用 → 替换 → 复核 → 报告。
+
+**托盘也能更新（2026-12 起）**：右键托盘图标 →「检查更新（下载后装回这个文件夹）」。
+它拉起独立进程 `internal\self-update.ps1`：取 `releases/extensions/<本包扩展版本>.json`（与扩展同一份配套清单）与 `.sig` 验签 → 与当前版本比较 →
+下载 `CoRead-<版本>-portable.zip` 到 %TEMP%\coread-selfupdate → 核对大小与 SHA-256 →
+交给同一个 `Update-CoRead.cmd`。它不改更新规则，只省掉"手动下载 + 拖 zip"。
+回归测试：`agent/test/self-update-script.test.js`（本地模拟发布源 + 测试用 RSA 钥匙）。
+
+**连接页的 `coread://` 入口**：扩展不能自己打开任意文件夹或运行本机程序，所以
+「启动 CoRead」「打开程序文件夹」两个链接由 Windows 交给本机脚本 `internal\coread-protocol.vbs`。
+登记写在 `HKCU\Software\Classes\coread`（当前用户，无需管理员），托盘每次在便携包里启动时比对一遍。
 
 **它治的是什么病**：在这之前升级只能"解压覆盖"，而覆盖**只能加文件、不能减文件**。
 后果不是"占点地方"这么轻——`builtin\knowledge-graph-results.json` 就是个活样本：

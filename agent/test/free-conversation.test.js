@@ -26,7 +26,6 @@ import {
   archivedConversations,
   findConversation,
   createConversation,
-  ensureLegacyConversation,
   renameConversation,
   touchConversation,
   archiveConversation,
@@ -127,16 +126,12 @@ test('createConversation：落盘、状态 active、可被活动清单列出', (
   } finally { cleanup(d) }
 })
 
-test('ensureLegacyConversation：首次补登记默认对话，第二次原样返回', () => {
+test('新建第一场自由对话时只登记用户创建的对话', () => {
   const d = tmpDir()
   try {
-    const a = ensureLegacyConversation(d, { now: 500 })
-    assert.equal(a.conversation.key, LEGACY_FREE_KEY)
-    assert.equal(a.conversation.status, 'active')
-    const firstCreatedAt = readRegistry(d).conversations[0].createdAt
-    const b = ensureLegacyConversation(d, { now: 9999 })
-    assert.equal(b.conversation.createdAt, firstCreatedAt, '已存在时不重建（时间戳不变）')
-    assert.equal(readRegistry(d).conversations.length, 1)
+    const { key } = createConversation(d, { now: 500 })
+    assert.notEqual(key, LEGACY_FREE_KEY)
+    assert.deepEqual(readRegistry(d).conversations.map((c) => c.key), [key])
   } finally { cleanup(d) }
 })
 

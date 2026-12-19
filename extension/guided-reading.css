@@ -397,6 +397,10 @@ h2 {
   flex-wrap: wrap;
   gap: 4px 16px;
   margin-top: 10px;
+  /* 层级要高于原文浮窗（.source-preview）：浮窗不能把段尾的「添加到对话」压在下面。
+     这里只抬到浮窗之上，仍低于顶栏/目录菜单，正文滚到顶栏下面时不会穿出来。 */
+  position: relative;
+  z-index: 11;
   opacity: 0;
   transition: opacity 120ms ease;
 }
@@ -531,7 +535,9 @@ h2 {
 .source-mark.is-source-active, .source-mark:active { background: var(--source-band-active); }
 .source-mark:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; box-shadow: none; }
 .source-preview {
-  position: fixed; z-index: 1000;
+  /* 内容之上，但低于顶栏(20)、目录/菜单(40+)和选区浮钮(10000)。
+     段尾操作行 .sec-tools 取 11，正好压在浮窗之上，按钮不会被浮窗盖住。 */
+  position: fixed; z-index: 10;
   width: min(420px, calc(100vw - 24px));
   max-height: min(360px, calc(100vh - 24px));
   overflow: auto; overscroll-behavior: contain;
@@ -575,6 +581,26 @@ h2 {
 .saved-note small { display: block; color: var(--accent-text); font-size: 11px; margin-bottom: 4px; }
 mark { background: rgba(255, 214, 10, .28); color: inherit; border-radius: 2px; cursor: pointer; }
 mark:hover { background: rgba(255, 214, 10, .45); }
+/* 点角标后：这条注释对应的原文范围亮起蓝色，与侧栏回复气泡里点角标看到的颜色一致。 */
+.reading-copy mark[data-note].is-note-active {
+  background: #78baff; color: #111; border-radius: 2px;
+  text-decoration: underline #0784ff 2px; text-underline-offset: 2px;
+}
+
+/* 已加入对话的注释角标：和侧栏 AI 回复气泡里的蓝色角标同一套形状与位置规则。
+   角标独立悬浮在文字右上方，不参与正文排版，也不改变选区/备注依赖的字符偏移。 */
+#reading-note-badges { position: fixed; inset: 0; z-index: 15; pointer-events: none; }
+.note-badge {
+  position: fixed; z-index: 15; pointer-events: auto;
+  min-width: 26px; height: 26px; padding: 0 5px; box-sizing: border-box;
+  border: 0; border-radius: 50% 50% 50% 3px;
+  background: #0784ff; color: #fff;
+  font: 600 13px/26px -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+  cursor: pointer; opacity: .5; transition: opacity 120ms ease;
+}
+.note-badge:hover, .note-badge:focus-visible, .note-badge.is-active { opacity: 1; }
+.note-badge:focus-visible { outline: 2px solid #1683ff; outline-offset: 2px; box-shadow: none; }
+@media (prefers-reduced-motion: reduce) { .note-badge { transition: none; } }
 
 /* 核查资料：页尾一行可展开的文字 */
 .sources { margin-top: 48px; font-size: 13px; line-height: 1.8; color: var(--ink-2); }

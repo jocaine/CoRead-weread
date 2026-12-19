@@ -175,7 +175,7 @@ function loadSidebar({ history = [], anns = [], manualBook = null, freeConvs = [
     document: doc,
     // renderIntro 每次判定的留痕（见 sidebar.js 里的 __coreadIntroTrace）
     __coreadIntroTrace: [],
-    window: { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
+    window: { CoReadVideoUrl: { xhsId: () => '', isVideoUrl: () => false }, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
     chrome: chromeStub,
     fetch: fetchStub,
     EventSource: EventSourceStub,

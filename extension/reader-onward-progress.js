@@ -28,6 +28,28 @@ export function selectionWithin(element) {
   return { text, startOffset: start + lead, endOffset: start + lead + text.length }
 }
 
+/**
+ * 一条「交代」（自主代读的几句话）上已经加入对话的注释。
+ * 只收类型、来源编号、全文、选区偏移和所选文字全部对得上的；按在交代里出现的顺序返回，
+ * 供结果卡画高亮和 1、2、3… 的编号角标（与侧栏 AI 回复气泡的角标同一套编号规则）。
+ */
+export function onwardHandoffNotes(messageId, summary, annotations) {
+  const id = Number(messageId)
+  const text = String(summary || '')
+  if (!Number.isSafeInteger(id) || id <= 0 || !text || !Array.isArray(annotations)) return []
+  const byId = new Map()
+  for (const annotation of annotations) {
+    const source = annotation?.source
+    if (!source || source.format !== 'onward-handoff-v1' || Number(source.messageId) !== id) continue
+    if (typeof annotation.id !== 'string' || !annotation.id || source.text !== text) continue
+    const { startOffset: start, endOffset: end } = source
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > text.length) continue
+    if (text.slice(start, end) !== String(annotation.text || '')) continue
+    byId.set(annotation.id, annotation)
+  }
+  return [...byId.values()].sort((a, b) => a.source.startOffset - b.source.startOffset || a.source.endOffset - b.source.endOffset)
+}
+
 /** 把一批锚点按页合并成页边轨道需要的范围（top/bottom/left）。 */
 function railGroups(anchors, getPage, resolveAnchor) {
   const map = new Map()
@@ -62,11 +84,18 @@ function railGroups(anchors, getPage, resolveAnchor) {
  * （起点一个实心点、当前终点一个空心点 + 「正在读」）。它和段落代读的**闭合虚线括号**
  * 靠形状区分：闭合＝范围已定，开口＝终点由 AI 决定。颜色统一为石墨灰。
  */
-export function createOnwardProgress({ container, getBookId, getPage, resolveAnchor, onJump = () => {}, onMarksChanged = null, onPreview = null, mountResult, onDelete = async () => false, onError = () => {}, onResize = () => {}, onAddToConversation = null, onLayout = () => {}, getActiveRuns, onSelectRun, onStopRun }) {
+export function createOnwardProgress({ container, getBookId, getPage, resolveAnchor, onJump = () => {}, onMarksChanged = null, onPreview = null, mountResult, onDelete = async () => false, onError = () => {}, onResize = () => {}, onAddToConversation = null, onLayout = () => {}, getActiveRuns, onSelectRun, onStopRun, getAnnotations = null }) {
   let disposeHandoff = () => {}
   let current = null
 let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipToggle = null, chipSummary = null, chipAdd = null, chipDelete = null
   let chipAddTimer = null, selectionAdd = null, selectionAddTimer = null
+  // 已加入对话的注释：只画蓝色编号角标（与侧栏 AI 回复气泡同一套角标）；点角标时
+  // 用一段蓝色范围标出它对应的原文。角标放在独立浮层里，不写进摘要文字节点。
+  let noteBadgeLayer = null, noteBadgeNotes = [], noteBadgeFrame = 0, activeNoteId = ''
+  // 划选完成后保存一份选区副本。滚动时实时选区可能被浏览器收起，不能因此把浮钮永久弄丢。
+  let selectionAnchor = null
+  // 备注弹窗开着、还在等用户确认时：任何按钮都不许重新冒出来（焦点/选区变化会触发重新定位）。
+  let addingSelection = false
   let marks = []
   let expiry = null
   let sweepKey = ''
@@ -125,28 +154,45 @@ let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipTogg
    */
   async function addSelection(button, fallbackToSummary = false) {
     const summary = String(current?.summary || '')
-    if (!summary || !current?.resultId || !onAddToConversation) return
+    if (!summary || !current?.resultId || !onAddToConversation || addingSelection) return
     const sourcePick = selectionWithinOnwardSource(chipSummary)
     if (sourcePick?.invalid) { onError('请在同一段对应原文中选择要添加的文字。'); return }
     const picked = sourcePick || selectionWithin(chipSummary)
       || (fallbackToSummary ? { text: summary, startOffset: 0, endOffset: summary.length } : null)
     if (!picked) return
+    const floating = button === selectionAdd
+    // 弹窗要贴着按钮原来的位置出现：隐藏按钮前先记下它的矩形，定位只用这份快照，
+    // 否则隐藏后的按钮量出来是 0×0，弹窗会跑到屏幕角落。
+    const buttonRect = typeof button.getBoundingClientRect === 'function' ? button.getBoundingClientRect() : null
+    const anchor = buttonRect ? { getBoundingClientRect: () => buttonRect } : button
+    addingSelection = true
+    // 备注弹窗已经弹出来了，发起它的那颗「添加到对话」按钮就该收起，别留在弹窗旁边。
+    hideSelectionAdd()
+    if (chipAdd) chipAdd.hidden = true
     button.disabled = true
+    let succeeded = false
     try {
-      const added = await onAddToConversation({ messageId: current.resultId,
-        sourceText: sourcePick ? sourcePick.sourceText : summary, ...picked, anchor: button })
-      if (added === false) return
+      const accepted = await onAddToConversation({ messageId: current.resultId,
+        sourceText: sourcePick ? sourcePick.sourceText : summary, ...picked, anchor })
+      if (accepted === false) return
+      succeeded = true
+      if (floating) { clearSelectionAdd(); return }
       button.textContent = '已加入对话'
-      if (button === chipAdd) {
-        clearTimeout(chipAddTimer)
-        chipAddTimer = setTimeout(() => { if (chipAdd) chipAdd.textContent = '添加到对话' }, 2200)
-      } else {
-        clearTimeout(selectionAddTimer)
-        selectionAddTimer = setTimeout(() => { if (selectionAdd) selectionAdd.textContent = '添加到对话' }, 2200)
-      }
-      hideSelectionAdd()
+      clearTimeout(chipAddTimer)
+      chipAddTimer = setTimeout(() => { if (chipAdd) chipAdd.textContent = '添加到对话' }, 2200)
+      clearSelectionAdd()
     } catch (e) { onError(e.message) }
-    finally { button.disabled = false }
+    finally {
+      addingSelection = false
+      button.disabled = false
+      // 卡片上的按钮按当前展开态恢复；取消备注或失败时浮动按钮也还回去，用户还能重试。
+      if (chipAdd) chipAdd.hidden = !expanded || current?.phase !== 'done' || !current.resultId || !onAddToConversation
+      if (floating) {
+        button.textContent = '添加到对话'
+        if (succeeded) hideSelectionAdd()
+        else syncSelectionAdd()
+      } else if (succeeded) button.hidden = false
+    }
   }
 
   function selectedRange() {
@@ -162,19 +208,42 @@ let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipTogg
     selectionAdd.textContent = '添加到对话'
   }
 
+  /** 用户点别处、按 Esc 或结果被换掉：明确放弃这次选区，之后滚回来也不能再弹旧按钮。 */
+  function clearSelectionAdd() {
+    selectionAnchor = null
+    hideSelectionAdd()
+  }
+
   function placeSelectionAdd(range) {
-    if (!selectionAdd || !range?.getBoundingClientRect) return
+    if (!selectionAdd) return false
+    // 没有布局能力的环境（例如单测的假选区）不做可见性判断，仍按原样露出按钮。
+    if (!range?.getBoundingClientRect) return true
     const rect = range.getBoundingClientRect()
     const win = globalThis.window
     const width = Number(selectionAdd.offsetWidth) || 88
     const height = Number(selectionAdd.offsetHeight) || 32
     const vw = Number(win?.innerWidth) || 0
     const vh = Number(win?.innerHeight) || 0
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false
+    // 选区滚出窗口，或从结果卡自己的可视区滚出去时，暂时藏起按钮，不夹在边缘假装还贴着选区。
+    let clip = { left: 0, top: 0, right: vw, bottom: vh }
+    const cardClip = chipSummary?.getBoundingClientRect?.()
+    if (cardClip && Number.isFinite(cardClip.width) && Number.isFinite(cardClip.height) && cardClip.width > 0 && cardClip.height > 0) {
+      clip = {
+        left: Math.max(clip.left, cardClip.left), right: Math.min(clip.right, cardClip.right),
+        top: Math.max(clip.top, cardClip.top), bottom: Math.min(clip.bottom, cardClip.bottom),
+      }
+    }
+    if ((vw && vh) || clip.right > clip.left) {
+      if (rect.right <= clip.left || rect.left >= clip.right || rect.bottom <= clip.top || rect.top >= clip.bottom) return false
+    }
     const left = vw ? Math.max(8, Math.min(rect.left, vw - width - 8)) : rect.left
     const above = rect.top - height - 8
-    const top = vh ? Math.max(8, Math.min(above >= 8 ? above : rect.bottom + 8, vh - height - 8)) : (above >= 8 ? above : rect.bottom + 8)
+    // 始终贴在选区上方；上方不够时贴住顶边，不翻面。翻面会让小幅滚轮经过顶边时按钮反向跳。
+    const top = vh ? Math.max(8, Math.min(above, vh - height - 8)) : above
     selectionAdd.style.left = Math.round(left) + 'px'
     selectionAdd.style.top = Math.round(top) + 'px'
+    return true
   }
 
   function ensureSelectionAdd() {
@@ -194,16 +263,169 @@ let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipTogg
   }
 
   function syncSelectionAdd() {
+    if (addingSelection) { hideSelectionAdd(); return }
     if (!chip || chip.hidden || !chipSummary || !current || current.phase !== 'done'
-      || !current.resultId || !onAddToConversation) { hideSelectionAdd(); return }
-    // 黄色原文浮层里的选区优先（invalid 也要显示，点下去会给出“同一段里选”的提示）。
-    const sourcePick = selectionWithinOnwardSource(chipSummary)
-    if (!sourcePick && !selectionWithin(chipSummary)) { hideSelectionAdd(); return }
+      || !current.resultId || !onAddToConversation || chipSummary.hidden) { clearSelectionAdd(); return }
     const range = selectedRange()
-    if (!range) { hideSelectionAdd(); return }
+    if (range) {
+      // 黄色原文浮层里的选区优先（invalid 也要显示，点下去会给出“同一段里选”的提示）。
+      const sourcePick = selectionWithinOnwardSource(chipSummary)
+      const summaryPick = sourcePick ? null : selectionWithin(chipSummary)
+      if (sourcePick || summaryPick) {
+        selectionAnchor = { range: range.cloneRange(), resultId: current.resultId, summary: String(current.summary || '') }
+      } else {
+        // 读者在别处另选了文字：旧按钮明确作废。
+        selectionAnchor = null
+      }
+    } else if (selectionAnchor && (selectionAnchor.resultId !== current.resultId
+      || selectionAnchor.summary !== String(current.summary || '')
+      || !selectionAnchor.range.startContainer?.isConnected
+      || !selectionAnchor.range.endContainer?.isConnected)) {
+      selectionAnchor = null
+    }
+    if (!selectionAnchor) { hideSelectionAdd(); return }
     const button = ensureSelectionAdd()
+    if (!placeSelectionAdd(selectionAnchor.range)) { hideSelectionAdd(); return }
     button.hidden = false
-    placeSelectionAdd(range)
+  }
+
+  /** 当前结果卡上应该显示的注释：只认「交代」正文的选区，并按出现顺序编号。 */
+  function noteBadgesForCurrent() {
+    if (!current || current.phase !== 'done') return []
+    return onwardHandoffNotes(current.resultId, current.summary, typeof getAnnotations === 'function' ? getAnnotations() : [])
+  }
+  /** 把摘要文字里 [start,end) 逐文字节点包进 <mark>；只包原文，不增删字符。 */
+  function wrapOnwardNote(root, start, end, noteId) {
+    if (!root || !(end > start)) return
+    const owner = root.ownerDocument || doc
+    const walker = owner.createTreeWalker(root, 4)
+    const nodes = []
+    let pos = 0
+    while (walker.nextNode()) {
+      const node = walker.currentNode
+      const from = Math.max(start, pos), to = Math.min(end, pos + node.data.length)
+      if (from < to) nodes.push({ node, from: from - pos, to: to - pos })
+      pos += node.data.length
+    }
+    for (const { node, from, to } of nodes.reverse()) {
+      const range = owner.createRange()
+      range.setStart(node, from); range.setEnd(node, to)
+      const mark = owner.createElement('mark')
+      mark.className = 'rd-onward-note-mark'
+      mark.dataset.note = noteId
+      try { range.surroundContents(mark) } catch {}
+    }
+  }
+  function ensureNoteBadgeLayer() {
+    if (noteBadgeLayer?.isConnected) return noteBadgeLayer
+    const owner = container?.ownerDocument || doc
+    const layer = owner.createElement('div')
+    layer.className = 'rd-onward-note-badges'
+    layer.hidden = true
+    ;(owner.body || container).appendChild(layer)
+    noteBadgeLayer = layer
+    return layer
+  }
+  function clearNoteBadges() {
+    noteBadgeNotes = []
+    activeNoteId = ''
+    if (!noteBadgeLayer) return
+    noteBadgeLayer.replaceChildren?.()
+    noteBadgeLayer.hidden = true
+  }
+  /** 点角标：对应的原文范围亮起蓝色；再点同一条或点别处熄灭。 */
+  function syncActiveNote() {
+    if (activeNoteId && !noteBadgeNotes.some(note => note.id === activeNoteId)) activeNoteId = ''
+    if (noteBadgeLayer) {
+      for (const badge of Array.from(noteBadgeLayer.children || [])) {
+        const on = !!activeNoteId && badge.dataset.note === activeNoteId
+        badge.classList?.toggle('is-active', on)
+        badge.setAttribute?.('aria-pressed', String(on))
+      }
+    }
+    for (const mark of Array.from(chipSummary?.querySelectorAll?.('mark.rd-onward-note-mark') || [])) {
+      mark.classList?.toggle('is-note-active', !!activeNoteId && mark.dataset.note === activeNoteId)
+    }
+  }
+  function toggleActiveNote(noteId) {
+    activeNoteId = activeNoteId === noteId ? '' : noteId
+    syncActiveNote()
+  }
+  function paintNoteBadges() {
+    noteBadgeNotes = noteBadgesForCurrent()
+    if (!noteBadgeNotes.length) { clearNoteBadges(); return }
+    const layer = ensureNoteBadgeLayer()
+    layer.replaceChildren()
+    noteBadgeNotes.forEach((note, i) => {
+      wrapOnwardNote(chipSummary, note.source.startOffset, note.source.endOffset, note.id)
+      const badge = doc.createElement('button')
+      badge.type = 'button'
+      badge.className = 'rd-onward-note-badge'
+      badge.textContent = String(i + 1)
+      badge.dataset.note = note.id
+      const label = '第 ' + (i + 1) + ' 条注释' + (note.comment ? '：' + note.comment : '')
+      badge.title = label
+      badge.setAttribute?.('aria-label', label)
+      badge.onclick = () => toggleActiveNote(note.id)
+      layer.appendChild(badge)
+    })
+    layer.hidden = false
+    syncActiveNote()
+    positionNoteBadges()
+  }
+  /** 角标贴在选区最后一个字的右上方；最后一个字滚出摘要可见区或窗口时只隐藏角标。 */
+  function placeOnwardNoteBadge(anchor, height, bounds) {
+    if (!anchor || !bounds || anchor.top < bounds.top || anchor.bottom > bounds.bottom) return null
+    return { left: anchor.right + 2, top: anchor.top - height + 8 }
+  }
+  function noteMarkTailRect(mark) {
+    if (!mark?.isConnected) return null
+    const owner = mark.ownerDocument || doc
+    const nodes = []
+    const walker = owner.createTreeWalker(mark, 4)
+    while (walker.nextNode()) nodes.push(walker.currentNode)
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const node = nodes[i]
+      let end = node.data.length
+      while (end > 0 && /\s/.test(node.data[end - 1])) end--
+      if (!end) continue
+      const range = owner.createRange()
+      range.setStart(node, end - 1); range.setEnd(node, end)
+      const rect = Array.from(range.getClientRects()).find(item => item.width > 0 && item.height > 0)
+      if (rect) return rect
+    }
+    return null
+  }
+  function positionNoteBadges() {
+    if (!noteBadgeLayer) return
+    const badges = Array.from(noteBadgeLayer.children || [])
+    if (!badges.length || !current || current.phase !== 'done' || !chip || chip.hidden || !chipSummary || chipSummary.hidden) {
+      noteBadgeLayer.hidden = true
+      return
+    }
+    const view = doc.defaultView || globalThis
+    const box = chipSummary.getBoundingClientRect?.()
+    const vw = Number(view?.innerWidth) || 0
+    const vh = Number(view?.innerHeight) || 0
+    if (!box || !(box.width > 0) || !(box.height > 0)) { noteBadgeLayer.hidden = true; return }
+    const bounds = { top: Math.max(0, box.top), bottom: Math.min(vh || box.bottom, box.bottom) }
+    let shown = false
+    badges.forEach((badge, i) => {
+      const note = noteBadgeNotes[i]
+      const mark = note ? Array.from(chipSummary.querySelectorAll?.('mark.rd-onward-note-mark') || []).filter(item => item.dataset.note === note.id).at(-1) : null
+      const anchor = noteMarkTailRect(mark)
+      const placed = placeOnwardNoteBadge(anchor, badge.offsetHeight || 26, bounds)
+      badge.hidden = !placed
+      if (!placed) return
+      shown = true
+      badge.style.left = placed.left + 'px'; badge.style.top = placed.top + 'px'
+    })
+    noteBadgeLayer.hidden = !shown
+  }
+  function queueNoteBadges() {
+    if (noteBadgeFrame) return
+    const raf = globalThis.requestAnimationFrame || (fn => setTimeout(fn, 0))
+    noteBadgeFrame = raf(() => { noteBadgeFrame = 0; positionNoteBadges() })
   }
 
   function render() {
@@ -212,9 +434,12 @@ let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipTogg
     if (!current || current.bookId !== getBookId()) {
       disposeHandoff(); disposeHandoff = () => {}
       if (chip) chip.hidden = true
-      hideSelectionAdd()
+      clearSelectionAdd()
+      clearNoteBadges()
       return
     }
+    if (selectionAnchor && (selectionAnchor.resultId !== current.resultId
+      || selectionAnchor.summary !== String(current.summary || ''))) selectionAnchor = null
     if (!chip) {
       chip = document.createElement('div')
       chip.className = 'rd-onward-status'
@@ -280,7 +505,7 @@ let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipTogg
     const showChip = phase === 'done' ? resultOpen
       : phase === 'stopped' || phase === 'error' ? false : true
     chip.hidden = !showChip
-    if (!showChip) hideSelectionAdd()
+    if (!showChip) clearSelectionAdd()
     if (runPicker) {
       const runs = getActiveRuns()
       runPicker.hidden = runs.length < 2 || !runs.some(run => run.runId === current.runId)
@@ -324,22 +549,28 @@ let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipTogg
     chipLabel.style.cursor = current.phase === 'done' ? 'pointer' : ''
     disposeHandoff()
     disposeHandoff = renderOnwardHandoff(chipSummary, current.phase === 'done' ? current.summary || '' : '', current.handoff)
+    paintNoteBadges()
     chipDelete.disabled = !current.resultId
     chipToggle.hidden = current.phase !== 'done'
     applyExpanded()
     if (chip.parentElement !== container) container.appendChild(chip)
-    // 历史结果卡：页边标记由阅读器按"所有已完成代读"统一画，这里只负责卡本身
-    if (silentMarks) return
-
     // ── 页边：一根开口实线轨道 ─────────────────────────────────────────────
     const covered = [...(current.passed || []), ...(active ? shown : [])]
     const coveredSnippet = current.phase === 'done' ? startSnippet(covered) : ''
     const groups = railGroups(covered, getPage, resolveAnchor)
+    const column = new Map(groups.map(group => [group.pageNum, { left: Math.round(group.left), right: Math.round(group.right) }]))
+    // 历史结果卡：轨道和小旗由阅读器统一按"所有已完成代读"画，避免重复；
+    // 但「从这里接着读」的分隔线只有这里会画。以前连它也跳过，滚动把当前结果切成历史卡后，
+    // 这条横线就再也回不来（2026-12-17 用户实报）。静默模式只补这条线，不重复画轨道。
+    if (silentMarks) {
+      if (current.phase === 'done') drawHandoff(current.resume, column, null, null, coveredSnippet)
+      return
+    }
+
     const railAction = current.phase === 'done' && current.resultId
       ? '查看自主代读结果' : '跳到 AI 正在读的位置'
     const preview = onPreview ? () => onPreview(covered) : null
     const clearPreview = onPreview ? () => onPreview(null) : null
-    const column = new Map()
     for (const group of groups) {
       const rect = group.rect
       const railLeft = Math.max(2, Math.round(group.left - 32))
@@ -362,7 +593,6 @@ let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipTogg
       }
       group.page.wrap.appendChild(rail)
       marks.push(rail)
-      column.set(group.pageNum, { left: Math.round(group.left), right: Math.round(group.right) })
     }
     const first = groups[0]
     if (first) {
@@ -441,8 +671,9 @@ let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipTogg
     chipToggle.textContent = expanded ? '收起' : '展开'
     chipToggle.setAttribute('aria-expanded', String(expanded))
     chipSummary.hidden = !expanded || !chipSummary.textContent
-    chipAdd.hidden = !expanded || current?.phase !== 'done' || !current.resultId || !onAddToConversation
+    chipAdd.hidden = addingSelection || !expanded || current?.phase !== 'done' || !current.resultId || !onAddToConversation
     chipDelete.hidden = !expanded || current?.phase !== 'done'
+    positionNoteBadges()
   }
   /**
    * 在 AI 停下的那一行上方画一道分隔线，线上标「从这里接着读」。
@@ -470,7 +701,11 @@ let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipTogg
       // 线画在「上一行下沿」和「这段上沿」的中间。有真实行边界就按它算，
       // 量不到才退回 12px——固定像素碰上大字号会压到字上（2026-12-08 实报）。
       const gapTop = lineBottomAbove(page.layer, top, pageRect)
-      const dividerY = gapTop == null ? top - 12 : gapTop + Math.max(0, top - gapTop) / 2
+      const gap = gapTop == null ? null : top - gapTop
+      const dividerY = gapTop == null ? top - 12 : gapTop + Math.max(0, gap) / 2
+      // 标签高 18px。上下两行之间真有一整条空白时照常把「从这里接着读 · 摘录」放在线上；
+      // 行距紧的 PDF 中间缝不够时，不藏掉它，也不让底板压住字，而是原句竖排到页边空白。
+      const roomy = gap != null && gap >= 20
       const span = column.get(anchor.page)
       const lineLeft = Math.max(0, Math.min(span ? span.left : startX - 12, startX))
       const lineRight = Math.max(span ? span.right : rangeRight, startX + 1)
@@ -483,17 +718,41 @@ let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipTogg
       mark.style.height = '1px'
       const label = document.createElement('i')
       label.className = 'rd-ai-handoff-label'
-      // 只写「从这里接着读」时，多条自主代读都长一样；带上这段最前面的原文，
-      // 读者一眼能认出这条标记对应的是哪一段。
-      label.textContent = snippet ? '从这里接着读 · ' + snippet : '从这里接着读'
-      // 标签贴着起点；起点太靠右时往里收，别跑出这一栏。
-      const labelLeft = Math.max(0, Math.min(startX - lineLeft, lineRight - lineLeft - 96))
-      label.style.left = labelLeft + 'px'
-      // 原文摘录可能比原来的固定标签长：按剩余行宽截断，别越出正文栏。
-      label.style.maxWidth = Math.max(80, lineRight - lineLeft - labelLeft) + 'px'
       mark.appendChild(label)
       page.wrap.appendChild(mark)
       marks.push(mark)
+      const labelText = snippet ? '从这里接着读 · ' + snippet : '从这里接着读'
+      if (roomy) {
+        // 只写「从这里接着读」时，多条自主代读都长一样；带上这段最前面的原文，
+        // 读者一眼能认出这条标记对应的是哪一段。
+        label.textContent = labelText
+        // 标签贴着起点；起点太靠右时往里收，别跑出这一栏。
+        const labelLeft = Math.max(0, Math.min(startX - lineLeft, lineRight - lineLeft - 96))
+        label.style.left = labelLeft + 'px'
+        // 原文摘录可能比原来的固定标签长：按剩余行宽截断，别越出正文栏。
+        label.style.maxWidth = Math.max(80, lineRight - lineLeft - labelLeft) + 'px'
+      } else {
+        label.textContent = labelText
+        const pad = 4
+        const width = label.offsetWidth || 84
+        const leftRoom = lineLeft - pad, rightRoom = pageRect.width - lineRight - pad
+        if (rightRoom >= width) {
+          label.style.left = (lineRight - lineLeft + pad) + 'px'
+        } else if (leftRoom >= width) {
+          label.style.left = (-width - pad) + 'px'
+        } else {
+          // 页边横向也放不下整句时竖排贴在正文栏右侧的空白里（不碰文字，也不再消失）。
+          label.classList.add('is-side')
+          label.style.writingMode = 'vertical-rl'
+          label.style.textOrientation = 'upright'
+          label.style.left = (lineRight - lineLeft + pad) + 'px'
+          label.style.top = '-2px'
+          const sideHeight = label.offsetHeight || 0
+          if (sideHeight && pageRect.height - dividerY - 4 < sideHeight && dividerY - 4 >= sideHeight) {
+            label.style.top = (-sideHeight + 2) + 'px'
+          }
+        }
+      }
       // 结果入口：页边一枚小旗；打开的是右下角浮动卡，读完不会把正文压住。
       if (!flagged) {
         flagged = true
@@ -596,15 +855,31 @@ let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipTogg
   }
   const doc = container?.ownerDocument || globalThis.document
   doc?.addEventListener?.('selectionchange', syncSelectionAdd)
-  doc?.addEventListener?.('scroll', hideSelectionAdd, true)
+  // 滚轮只移动视图：重新量一次选区和按钮位置，选区还在可见范围就继续显示，不再一律收起。
+  doc?.addEventListener?.('scroll', () => { syncSelectionAdd(); queueNoteBadges() }, true)
+  // 点页面别处 / 按 Esc 才算放弃这次选区；点浮钮本身不能把锚点清掉。
+  doc?.addEventListener?.('pointerdown', event => {
+    if (activeNoteId && !event.target?.closest?.('.rd-onward-note-badge')) { activeNoteId = ''; syncActiveNote() }
+    if (event.target?.closest?.('.rd-onward-selection-add, .rd-comment-pop')) return
+    if (selectionAnchor) clearSelectionAdd()
+  }, true)
+  doc?.addEventListener?.('keydown', event => {
+    if (event.key === 'Escape' && activeNoteId) { activeNoteId = ''; syncActiveNote() }
+    if (event.key === 'Escape' && selectionAnchor) clearSelectionAdd()
+  })
   // 展开的结果卡：点到卡片外面就收起成一行（不再用「×」整张关掉，标签留着当入口）。
   doc?.addEventListener?.('pointerdown', (event) => {
     if (!expanded || !chip || chip.hidden) return
     if (chip.contains?.(event.target)) return
+    // 角标浮层、原文浮窗、选区旁的「添加到对话」浮钮、备注弹窗都不在结果卡里，
+    // 但它们是卡片的操作路径：点它们（包括在备注框里打字、点取消/添加）不能把卡片收起。
+    if (event.target?.closest?.('.rd-onward-note-badge, .onward-source-preview, .rd-onward-selection-add, .rd-comment-pop')) return
     expanded = false
     applyExpanded()
     onResize()
   }, true)
-  globalThis.window?.addEventListener?.('resize', hideSelectionAdd)
-  return { update, reset, render, removeResult, openSaved, marksResultId }
+  globalThis.window?.addEventListener?.('resize', () => { hideSelectionAdd(); queueNoteBadges() })
+  // 注释存储（草稿 / 侧栏待接手 / 已发送）更新后，重画结果卡上的高亮与角标。
+  function refreshAnnotations() { render() }
+  return { update, reset, render, removeResult, openSaved, marksResultId, refreshAnnotations }
 }

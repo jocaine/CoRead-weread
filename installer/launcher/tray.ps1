@@ -86,6 +86,40 @@ function Write-Log($name, $msg) {
   Add-Content -Path (Join-Path $LogDir "$name.log") -Value $line -Encoding Default
 }
 
+# ── coread:// 链接协议（2026-12）────────────────────────────────────
+# 连接页上的「启动 CoRead」「打开程序文件夹」两个入口走 coread://：浏览器自己不碰本机文件，
+# 只把这个链接交给 Windows；真正干活的是 internal\coread-protocol.vbs（随包分发）。
+# 登记写在 HKCU（当前用户），不需要管理员；每次托盘启动都比对一遍，用户把文件夹挪了位置后
+# 从新位置启动一次，登记就跟着改过来。开发目录不登记（那里没有随包的协议脚本）。
+function Register-CoreadProtocol {
+  if (-not $IsPortable) { return }
+  $handler = Join-Path $InternalDir 'coread-protocol.vbs'
+  if (-not (Test-Path -LiteralPath $handler)) {
+    Write-Log 'tray' '缺少 internal\coread-protocol.vbs，跳过 coread:// 协议登记'
+    return
+  }
+  try {
+    $base = 'HKCU:\Software\Classes\coread'
+    $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $command = '"' + $wscript + '" //B //nologo "' + $handler + '" "%1"'
+    $icon = Join-Path $PackageRoot 'assets\icons\coread.ico'
+    $existing = ''
+    try { $existing = [string](Get-ItemProperty -Path "$base\shell\open\command" -Name '(default)' -EA SilentlyContinue).'(default)' } catch {}
+    if ($existing -eq $command) { return }      # 已登记且指向同一处：不重复写，不刷日志
+    New-Item -Path $base -Force | Out-Null
+    Set-ItemProperty -Path $base -Name '(default)' -Value 'URL:CoRead Protocol'
+    Set-ItemProperty -Path $base -Name 'URL Protocol' -Value ''
+    New-Item -Path "$base\DefaultIcon" -Force | Out-Null
+    if (Test-Path -LiteralPath $icon) { Set-ItemProperty -Path "$base\DefaultIcon" -Name '(default)' -Value ('"' + $icon + '"') }
+    New-Item -Path "$base\shell\open\command" -Force | Out-Null
+    Set-ItemProperty -Path "$base\shell\open\command" -Name '(default)' -Value $command
+    Write-Log 'tray' ("已登记 coread:// 链接协议 → " + $handler)
+  } catch {
+    Write-Log 'tray' ("coread:// 链接协议登记失败：" + $_.Exception.Message)
+  }
+}
+Register-CoreadProtocol
+
 # 后台任务只做查询，不碰窗口；100ms 定时器只取已完成的结果，不等待。
 # PowerShell 工作空间（独立执行脚本的后台环境）不能共享界面变量，参数显式传入。
 $script:trayJobs = @{}
@@ -135,23 +169,128 @@ function Receive-TrayJobs {
 # 没有编号复用问题。命名空间用 Local\ 而不是 Global\：Global\ 需要
 # SeCreateGlobalPrivilege，普通用户没有（会直接抛权限错），而"同一会话里连点两次"
 # 正是要挡的场景。
+# 旧托盘点「退出 CoRead」后会创建并一直持有 Local\CoReadTrayExiting；进程退出时内核自动回收。
+# 这里只看一眼有没有，拿到句柄立刻关掉 —— 我们自己绝不能长期持有，否则就成了给标记续命的人。
+function Test-TrayExiting {
+  $m = $null
+  try {
+    $m = [System.Threading.Mutex]::OpenExisting('Local\CoReadTrayExiting')
+    return $true
+  } catch { return $false }
+  finally { if ($m) { try { $m.Dispose() } catch {} } }
+}
+
 $mutexCreatedNew = $false
 try {
-  # 句柄一直持有到进程结束（故意不 ReleaseMutex：对象存在本身就是"已有实例在跑"）
+  # 句柄一直持有到进程结束（故意不 ReleaseMutex：对象存在本身就是“已有实例在跑”）
   $script:trayMutex = [System.Threading.Mutex]::new($false, 'Local\CoReadTray', [ref]$mutexCreatedNew)
 } catch {
   # 宁可漏挡，也不要因为这道检查本身出错而起不来
   Write-Log 'tray' ("单实例互斥体创建失败，跳过这道检查继续启动：" + $_.Exception.Message)
   $mutexCreatedNew = $true
 }
+# 没抢到“新建”时要走的两种情况：
+#   $alreadyRunning = $true → 真的已有一份在正常运行（请它用托盘气泡回答，本进程立刻退出）
+#   $alreadyRunning = $false → 旧托盘正在退出：等它退完，由本进程接管启动
+$alreadyRunning = $false
 if (-not $mutexCreatedNew) {
-  Write-Log 'tray' '已有实例在运行（具名互斥体 Local\CoReadTray 已存在），本次启动退出'
-  [System.Windows.Forms.MessageBox]::Show(
-    ("CoRead 已经在运行了。" + [Environment]::NewLine + [Environment]::NewLine +
-     "请看屏幕右下角托盘里的图标。" + [Environment]::NewLine +
-     "右键那个图标可以退出 CoRead，退出后再重新启动即可。"),
-    'CoRead', 'OK', 'Information') | Out-Null
+  # ⚠️ 没抢到“新建”不等于可以把它丢在一边：这次 new Mutex 仍给了我们一张指向已有
+  #    互斥体的句柄。不关掉的话，原托盘退出后内核也不会销毁这块互斥体（最后一个句柄
+  #    关闭才销毁），于是这个进程活多久，“已在运行”就被续命多久。
+  #    2026-12 实测：第二个进程弹着窗、原托盘已退出时，第三个仍拿到 createdNew=False。
+  if ($script:trayMutex) { try { $script:trayMutex.Dispose() } catch {} }
+  $script:trayMutex = $null
+
+  if (Test-TrayExiting) {
+    # 旧托盘正在优雅退出（等 agent 保存记忆，最长约 90 秒），马上就不是“正在运行”了。
+    # 这时弹“已经在运行”，等它退完就成了一句假话，还留下一个没人管的窗口。
+    # 做法：不打扰用户，等待旧托盘释放互斥体，再由本次启动直接接管。
+    Write-Log 'tray' '上一份托盘正在退出，本次启动等它结束后接管'
+    $deadline = (Get-Date).AddSeconds(125)
+    $takeover = $false
+    while ((Get-Date) -lt $deadline) {
+      Start-Sleep -Milliseconds 250
+      try {
+        $script:trayMutex = [System.Threading.Mutex]::new($false, 'Local\CoReadTray', [ref]$mutexCreatedNew)
+      } catch { $script:trayMutex = $null }
+      if ($mutexCreatedNew) { $takeover = $true; break }
+      if ($script:trayMutex) { try { $script:trayMutex.Dispose() } catch {} }
+      $script:trayMutex = $null
+      if (-not (Test-TrayExiting)) {
+        # “退出中”标记消失：旧托盘刚退完，或互斥体被另一个同时等待的启动抢走了。
+        # 再宽容地试 2 秒：抢到了就接管；始终抢不到就是别人已经在跑了 → 走气泡提示。
+        $grace = (Get-Date).AddSeconds(2)
+        while ((Get-Date) -lt $grace) {
+          Start-Sleep -Milliseconds 100
+          try {
+            $script:trayMutex = [System.Threading.Mutex]::new($false, 'Local\CoReadTray', [ref]$mutexCreatedNew)
+          } catch { $script:trayMutex = $null }
+          if ($mutexCreatedNew) { $takeover = $true; break }
+          if ($script:trayMutex) { try { $script:trayMutex.Dispose() } catch {} }
+          $script:trayMutex = $null
+        }
+        break
+      }
+    }
+    if ($takeover) {
+      Write-Log 'tray' '上一份托盘已退出，本次启动接管'
+    } elseif ((Get-Date) -ge $deadline) {
+      Write-Log 'tray' '等待上一份托盘退出超时（125 秒），本次启动放弃'
+      [System.Windows.Forms.MessageBox]::Show(
+        ("上一份 CoRead 还没退干净（可能仍在保存记忆）。" + [Environment]::NewLine + [Environment]::NewLine +
+         "请等它完全结束后，再双击 Start-CoRead.vbs。"),
+        'CoRead', 'OK', 'Information') | Out-Null
+      exit 0
+    } else {
+      $alreadyRunning = $true
+    }
+  } else {
+    $alreadyRunning = $true
+  }
+}
+if ($alreadyRunning) {
+  # 真有一份在正常跑着。别自己弹窗：请那一份用托盘气泡作答（气泡自己会消失，
+  # 不产生第二个窗口），本进程发完信号就退出。
+  $notified = $false
+  $tryUntil = (Get-Date).AddMilliseconds(800)
+  while ($true) {
+    $ev = $null
+    try {
+      $ev = [System.Threading.EventWaitHandle]::OpenExisting('Local\CoReadTrayNotify')
+      [void]$ev.Set()
+      $notified = $true
+      break
+    } catch {
+      if ((Get-Date) -ge $tryUntil) { break }
+      Start-Sleep -Milliseconds 100
+    } finally {
+      if ($ev) { try { $ev.Dispose() } catch {} }
+    }
+  }
+  if ($notified) {
+    Write-Log 'tray' '已有实例在运行，已请它用托盘气泡提示；本次启动退出'
+  } else {
+    # 兜底：占着互斥体的是没有气泡通道的旧版本托盘。只在这时用一次弹窗；
+    # 句柄上面已经关掉了，这个窗口不会再把后面的启动判成“仍在运行”。
+    Write-Log 'tray' '已有实例在运行（旧版托盘，无气泡通道），本次启动退出'
+    [System.Windows.Forms.MessageBox]::Show(
+      ("CoRead 已经在运行了。" + [Environment]::NewLine + [Environment]::NewLine +
+       "请看屏幕右下角托盘里的图标。" + [Environment]::NewLine +
+       "右键那个图标可以退出 CoRead，退出后再重新启动即可。"),
+      'CoRead', 'OK', 'Information') | Out-Null
+  }
   exit 0
+}
+
+# ── “已在运行”的气泡通道（2026-12）────────────────────────────────────
+# 新启动的进程发现已有实例时，不自己弹窗，而是 Set 这个事件后立即退出；
+# 正在运行的托盘在 100ms 定时器里 WaitOne(0) 取到，用托盘气泡提示用户。
+# AutoReset：一次 Set 只对应一次提示。尽量在其它初始化之前建好，别让新进程等。
+$script:notifyEvent = $null
+try {
+  $script:notifyEvent = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::AutoReset, 'Local\CoReadTrayNotify')
+} catch {
+  Write-Log 'tray' ("提示事件 Local\CoReadTrayNotify 创建失败（不影响启动）：" + $_.Exception.Message)
 }
 
 # ── 拉起一个子进程 ──────────────────────────────────────────────────
@@ -1550,6 +1689,11 @@ $itemExt.add_Click({
 })
 $menu.Items.Add($itemExt) | Out-Null
 
+$itemProgram = New-Object System.Windows.Forms.ToolStripMenuItem
+$itemProgram.Text = '打开程序文件夹'
+$itemProgram.add_Click({ Start-Process 'explorer.exe' $PackageRoot })
+$menu.Items.Add($itemProgram) | Out-Null
+
 $itemData = New-Object System.Windows.Forms.ToolStripMenuItem
 $itemData.Text = '打开数据文件夹（我的记录）'
 # 2026-10 目录重构后，数据就在包根的 data\（与 internal\ 同级）。
@@ -1562,6 +1706,38 @@ $itemLogs.Text = '查看日志（出错时看这里）'
 $itemLogs.add_Click({ Start-Process 'explorer.exe' $LogDir })
 $menu.Items.Add($itemLogs) | Out-Null
 
+# ── 检查更新（2026-12）：托盘只负责把这个独立窗口拉起来 ────────────────
+# 真正的活（验签 → 下载 → 核对 → 交给 Update-CoRead.cmd）在 self-update.ps1 里。
+# 为什么不在托盘进程里直接干：下载 340 MB 要几十秒到几分钟，而且更新器会把托盘一起停掉。
+# 开发目录不适用（那里没有 Update-CoRead.cmd），菜单项置灰。
+$itemUpdate = New-Object System.Windows.Forms.ToolStripMenuItem
+$itemUpdate.Text = '检查更新（下载后装回这个文件夹）'
+$itemUpdate.Enabled = $IsPortable
+if (-not $IsPortable) { $itemUpdate.ToolTipText = '开发目录不适用；请在便携包里使用' }
+$itemUpdate.add_Click({
+  try {
+    $helper = Join-Path $InternalDir 'self-update.ps1'
+    if (-not (Test-Path -LiteralPath $helper)) {
+      [System.Windows.Forms.MessageBox]::Show(
+        ("这个文件夹里没有 self-update.ps1，无法自动更新。" + [Environment]::NewLine +
+         "请解压一份完整的新包，或把新 zip 拖到这里的 Update-CoRead.cmd 上。"),
+        'CoRead 更新', 'OK', 'Warning') | Out-Null
+      return
+    }
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
+    $updateRoot = $PackageRoot.TrimEnd('\')
+    Start-Process -FilePath $psExe -WindowStyle Hidden -ArgumentList @(
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$helper`"", '-Root', "`"$updateRoot`""
+    ) | Out-Null
+    Write-Log 'tray' '已打开更新检查窗口（self-update.ps1）'
+  } catch {
+    Write-Log 'tray' ('启动更新检查失败：' + $_.Exception.Message)
+    [System.Windows.Forms.MessageBox]::Show(('启动更新检查失败：' + $_.Exception.Message), 'CoRead 更新', 'OK', 'Error') | Out-Null
+  }
+})
+$menu.Items.Add($itemUpdate) | Out-Null
+
 $menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
 
 $itemQuit = New-Object System.Windows.Forms.ToolStripMenuItem
@@ -1569,9 +1745,11 @@ $itemQuit.Text = '退出 CoRead'
 $itemQuit.add_Click({
   if ($script:quitting) { $script:quitForm.Activate(); return }
   $script:quitting = $true          # 先置位，避免自愈逻辑在退出途中又把进程拉起来
+  # 挂出“退出中”标记（存在即表示正在退出；进程退出后内核自动回收）。
+  # 这期间再双击 Start-CoRead.vbs 的那一份会等我们退完再接管，而不是弹出一个
+  # “已经在运行”的窗 —— 那个说法几秒后就不成立了，还会留在屏幕上没人管。
+  try { $script:trayExiting = [System.Threading.Mutex]::new($false, 'Local\CoReadTrayExiting') } catch {}
   $timer.Stop()
-  $jobTimer.Stop()
-  $notify.Text = 'CoRead 正在退出…'
   $menu.Enabled = $false
   $script:quitForm = New-Object System.Windows.Forms.Form
   $script:quitForm.Text = 'CoRead 正在退出'
@@ -1629,7 +1807,19 @@ $timer.add_Tick({
 $timer.Start()
 $jobTimer = New-Object System.Windows.Forms.Timer
 $jobTimer.Interval = 100
-$jobTimer.add_Tick({ Receive-TrayJobs })
+$jobTimer.add_Tick({
+  Receive-TrayJobs
+  # 另一个启动尝试发来的“已在运行”提示：用托盘气泡回答，不另开窗口（气泡会自己消失）。
+  if ($script:notifyEvent) {
+    try {
+      if ($script:notifyEvent.WaitOne(0)) {
+        $notify.BalloonTipTitle = 'CoRead 已经在运行'
+        $notify.BalloonTipText = '图标在屏幕右下角。双击打开阅读器，右键可退出。'
+        $notify.ShowBalloonTip(6000)
+      }
+    } catch {}
+  }
+})
 $jobTimer.Start()
 
 # 首启气泡已经挪进状态轮询的**第一次**刷新里（2026-11 改，理由见 tick 里那段注释）。

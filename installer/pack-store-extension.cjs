@@ -1,4 +1,9 @@
 // node installer/pack-store-extension.cjs
+//
+// 打「浏览器商店用的纯扩展包」：CoRead-<扩展版本>-browser-store.zip（约 3 MB，只含 extension\ 的运行文件）。
+// 2026-12 起，.github/workflows/release.yml 每次发版都会在便携包之后自动跑一遍 —— 一次发版出两个 zip；
+// 本地想一次拿到两个包就双击 installer\Build-Release.cmd。
+// 注意：vendor\ 与 icons\ 走 git ls-files，只收已提交的文件 —— 发版前先把新文件 commit 掉。
 const fs = require('node:fs')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
@@ -6,8 +11,10 @@ const { execFileSync } = require('node:child_process')
 const root = path.resolve(__dirname, '..')
 const extension = path.join(root, 'extension')
 const manifest = JSON.parse(fs.readFileSync(path.join(extension, 'manifest.json'), 'utf8'))
-if (!/^\d+\.\d+\.\d*[13579]$/.test(manifest.version)) {
-  throw new Error('扩展版本必须是三段数字，最后一段为奇数')
+// 只要求三段数字：和 Windows 后台（末位偶数）不同，扩展版本按改动大小正常进位（可能是偶数）。
+// 之前这里限定末位奇数，没有任何文档依据，而且 2.0.2 这种正常的偶数版本会被直接拒掉。
+if (!/^\d+\.\d+\.\d+$/.test(manifest.version)) {
+  throw new Error('扩展版本必须是三段数字（x.y.z）')
 }
 const output = path.join(__dirname, 'build', 'out')
 const zip = path.join(output, `CoRead-${manifest.version}-browser-store.zip`)

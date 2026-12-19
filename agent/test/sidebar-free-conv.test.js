@@ -69,6 +69,7 @@ function makeEl(id = '') {
     focus() {},
     select() {},
     setSelectionRange() {},
+    getClientRects() { return this.hidden ? [] : [this.getBoundingClientRect()] },
     getBoundingClientRect() { return { top: 0, left: 0, width: 100, height: 100 } },
     closest() { return null },
     contains() { return false },
@@ -114,10 +115,10 @@ function buildDom() {
 }
 
 // 一次装载：跑完 sidebar.js 的顶层代码 + 把要断言的对象暴露出来
-function loadSidebar({ convList = [], archiveOk = true, pingOk = true } = {}) {
+function loadSidebar({ convList = [], rememberedKey = convList[0]?.key || '', createOk = true, pingOk = true } = {}) {
   const { doc, ids, getById } = buildDom()
   const calls = []   // 记录 fetch 调用 [{url, method, body}]
-  const storage = {}
+  const storage = { freeConvKey: rememberedKey }
   const convs = convList.map((c) => ({ ...c }))   // 可变的清单替身（create/rename/delete 后 GET 能看到变化）
 
   const fetchStub = async (url, opts = {}) => {
@@ -136,12 +137,20 @@ function loadSidebar({ convList = [], archiveOk = true, pingOk = true } = {}) {
       return json({ current: active[0] ? active[0].key : null, lastActive: active[0] ? active[0].key : null, active, archived: [] })
     }
     if (u.endsWith('/free-conversations') && body && body.action === 'create') {
+      if (!createOk) return json({}, false)
       const c = { key: '__coread_free_ffffffff__', title: '', messages: 0, createdAt: 900, updatedAt: 900, lastAt: 0, status: 'active' }
       convs.unshift(c)
       return json({ ok: true, key: c.key, conversation: c })
     }
+    if (u.endsWith('/free-conversations') && body?.action === 'delete') {
+      const index = convs.findIndex(c => c.key === body.key)
+      if (index === -1) return json({ error: '这场自由对话已关闭。' }, false)
+      convs.splice(index, 1)
+      return json({ ok: true })
+    }
     if (u.endsWith('/free-conversations')) return json({ ok: true })
-    if (u.endsWith('/free-archive')) return json({ ok: archiveOk, timestamp: 123 })
+    if (u.endsWith('/free-consolidate')) return json({ ok: true })
+    if (u.endsWith('/free-incognito')) return json({ reply: '无痕回答' })
     if (u.includes('/stack-hits')) return json({ hits: [] })
     if (u.endsWith('/graph')) return json({ nodes: [], edges: [] })
     return json({})
@@ -163,7 +172,7 @@ function loadSidebar({ convList = [], archiveOk = true, pingOk = true } = {}) {
 
   const ctx = {
     document: doc,
-    window: { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
+    window: { CoReadVideoUrl: { xhsId: () => '', isVideoUrl: () => false }, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
     chrome: chromeStub,
     fetch: fetchStub,
     EventSource: EventSourceStub,
@@ -172,6 +181,9 @@ function loadSidebar({ convList = [], archiveOk = true, pingOk = true } = {}) {
     // ReferenceError: AbortController is not defined，整份 sidebar.js 都装不进来
     // （实测：14 个测试一起失败，报错都指向 loadSidebar）。
     AbortController,
+    Element: class {},
+    getComputedStyle: (el) => el.style,
+    crypto: globalThis.crypto,
     console: { log() {}, warn() {}, error() {} },
     // 定时器**不执行回调**：扩展页里的恢复轮询/防抖都是 setTimeout 驱动，同步执行会让
     // loadHistory ↔ scheduleRecoverPoll 互相递归到爆栈。测试只关心显式调用路径。
@@ -187,9 +199,9 @@ function loadSidebar({ convList = [], archiveOk = true, pingOk = true } = {}) {
   ctx.self = ctx
 
   const src = fs.readFileSync(JS, 'utf8')
-  const expose = '\n;globalThis.__X = { toggleFreeMode, renderFreeConvBar, renderFreeConvList, openFreeConvList, closeFreeConvList, openFreeArchive, closeFreeArchive, submitFreeArchive, switchFreeConversation, submit, createFreeConversation, loadFreeConversations, freeConvTitle, freeConvMeta, syncIntro, effectiveBookBase, effectiveBook, isFreeConvKey, deleteFreeConversation, removeConversationBubbles, renderCurrentBook, applyBookFilter, getState: () => ({ freeMode: _freeMode, freeKey: _freeKey, freeConvs: _freeConvs, archived: _freeArchived }) };'
+  const expose = '\n;globalThis.__X = { toggleFreeMode, renderFreeConvBar, renderFreeConvList, openFreeConvList, closeFreeConvList, switchFreeConversation, submit, createFreeConversation, loadFreeConversations, freeConvTitle, syncIntro, effectiveBookBase, effectiveBook, isFreeConvKey, consolidateIdleItem, removeConversationBubbles, renderCurrentBook, applyBookFilter, getState: () => ({ privateCount: incognitoConversations.size, freeMode: _freeMode, freeKey: _freeKey, freeConvs: _freeConvs, archived: _freeArchived }) };'
   vm.createContext(ctx)
-  vm.runInContext(src + expose, ctx, { filename: 'sidebar.js' })
+  vm.runInContext(src + expose + '\n_freeKey = ' + JSON.stringify(rememberedKey), ctx, { filename: 'sidebar.js' })
 
   return { X: ctx.__X, calls, storage, doc, ids, getById, convs, ctx }
 }
@@ -202,10 +214,10 @@ const CONV_B = { key: '__coread_free_bbbbbbbb__', title: '', messages: 0, create
 
 // ── 载入与初始态 ────────────────────────────────────────────────────────────
 test('侧栏脚本可在扩展页 DOM 上装载（顶层代码不抛错，无未定义 id 崩溃）', () => {
-  const { X } = loadSidebar({ convList: [CONV_A, CONV_B] })
+  const { X } = loadSidebar({ convList: [CONV_A, CONV_B], rememberedKey: '' })
   assert.ok(X, '上下文里的函数已暴露 = 顶层代码执行完毕')
   assert.equal(X.getState().freeMode, false, '默认读书模式')
-  assert.equal(X.getState().freeKey, '__coread_free_mode__', '默认落在历史哨兵对话上')
+  assert.equal(X.getState().freeKey, '', '未选择自由对话')
 })
 
 test('sidebar.js 引用的 DOM id 全部存在于 sidebar.html', () => {
@@ -236,21 +248,20 @@ test('进入自由模式：拉到对话清单、当前对话标题正确、对�
   assert.equal(X.effectiveBookBase(), st.freeKey)
 })
 
-test('清单为空时自动建第一场对话，并切过去（且不会无限递归）', async () => {
-  const { X, calls } = loadSidebar({ convList: [] })
-  X.toggleFreeMode()
-  await flush(12)
-  const created = calls.filter((c) => c.method === 'POST' && c.body && c.body.action === 'create')
-  assert.equal(created.length, 1, '只建了一场（递归被 autoCreate=false 挡住）')
-  assert.equal(X.getState().freeKey, '__coread_free_ffffffff__', '当前对话 = 新建的那场')
-  assert.equal(X.getState().freeConvs.length, 1, '清单已有这场对话')
+test('空清单和旧版默认对话都不会触发自动创建', async () => {
+  for (const convList of [[], [{ key: '__coread_free_mode__', title: '默认对话' }]]) {
+    const { X, calls, getById } = loadSidebar({ convList, rememberedKey: '' })
+    await X.toggleFreeMode()
+    assert.equal(calls.some((c) => c.body?.action === 'create'), false)
+    assert.equal(X.effectiveBookBase(), '')
+    assert.equal(X.getState().freeConvs.length, 0)
+    assert.equal(getById('input').disabled, true)
+  }
 })
-
 test('当前 key 不在活动清单里（被归档/删除）→ 落到清单里最近活跃的一场', async () => {
-  const { X } = loadSidebar({ convList: [CONV_A, CONV_B] })
+  const { X } = loadSidebar({ convList: [CONV_A, CONV_B], rememberedKey: '__coread_free_00000000__' })
   X.toggleFreeMode()
   await flush()
-  // 默认哨兵不在清单里 → 落到 lastActive（CONV_A）
   assert.equal(X.getState().freeKey, CONV_A.key)
   assert.equal(X.effectiveBookBase(), CONV_A.key)
 })
@@ -261,26 +272,18 @@ test('切到自由模式的那一刻：对话条与「＋ 新对话」就已就�
   X.toggleFreeMode()   // 不 flush：模拟"刚点开关"的那一帧
   assert.equal(getById('free-conv-bar').hidden, false, '对话条立刻可见')
   assert.equal(getById('fc-new').hidden, false, '＋ 新对话立刻可用')
-  assert.equal(getById('fc-archive').hidden, false, '⤓ 归档立刻可用')
+  // 2026-12：常驻的「⤓ 归档」按钮已撤掉（一场只用一次的动作收进「⋯」菜单）
+  assert.equal(getById('fc-archive'), null, '⤓ 归档不再常驻对话条')
+  assert.equal(getById('mm-consolidate').hidden, true, '自由模式隐藏手动整理入口')
   assert.equal(getById('fc-title').textContent, '新对话', '清单还没回来时标题先占位')
 })
 
-test('对话条显示对话总数徽标；空对话给出指路提示行', async () => {
+test('对话条显示对话总数', async () => {
   const { X, getById } = loadSidebar({ convList: [CONV_A, CONV_B] })
-  X.toggleFreeMode()
-  await flush()
-  assert.equal(getById('fc-count').textContent, '2', '徽标 = 对话总数')
+  await X.toggleFreeMode()
+  assert.equal(getById('fc-count').textContent, '2')
   assert.equal(getById('fc-count').hidden, false)
-  // CONV_A 有 6 条消息 → 不是空对话，提示行隐藏
-  assert.equal(getById('fc-hint').hidden, true, '有消息的对话不显示指路行')
-  // 切到空对话 CONV_B → 提示行出现，并点出"再开一场"
-  await X.switchFreeConversation(CONV_B.key)
-  X.renderFreeConvBar()
-  assert.equal(getById('fc-hint').hidden, false, '空对话显示指路行')
-  assert.match(getById('fc-hint').textContent, /＋ 新对话/)
-  assert.match(getById('fc-hint').textContent, /互不影响/)
 })
-
 test('会话开场：空对话显示、归属当前对话、有消息的对话不显示（2026-11 取代原来的指路气泡）', async () => {
   const { X, getById } = loadSidebar({ convList: [CONV_A, CONV_B] })
   X.toggleFreeMode()
@@ -327,8 +330,8 @@ test('切换对话：上下文 key 换掉、标题跟着换', async () => {
   const st = X.getState()
   assert.equal(st.freeKey, CONV_B.key, '当前对话已切换')
   assert.equal(X.effectiveBookBase(), CONV_B.key, '有效上下文跟着换（消息过滤/发送归属都按新 key）')
-  assert.equal(X.freeConvTitle(CONV_B.key), '对话 2', '无标题的新对话按序号兜底显示')
-  assert.equal(getById('fc-title').textContent, '对话 2')
+  assert.equal(X.freeConvTitle(CONV_B.key), '新对话', '无标题时显示新对话')
+  assert.equal(getById('fc-title').textContent, '新对话')
 })
 
 test('切换对话 = 切 key：新对话的消息气泡与旧对话不共用 dataset.book', async () => {
@@ -346,13 +349,13 @@ test('切换对话 = 切 key：新对话的消息气泡与旧对话不共用 dat
   assert.equal(b1.style.display, 'none', 'B 的消息隐藏')
   // 切到 B：A 的气泡被摘下（不用等下一条消息就切干净），B 的显示
   await X.switchFreeConversation(CONV_B.key)
-  assert.equal(msgs.children.includes(a1), false, 'A 的气泡已从 DOM 摘下')
-  assert.equal(msgs.children.includes(a2), false)
+  assert.equal(a1.style.display, 'none', 'A 的气泡在另一场对话中隐藏')
+  assert.equal(a2.style.display, 'none')
   assert.equal(msgs.children.includes(b1), true, 'B 的气泡保留')
   assert.equal(b1.style.display, '', 'B 的消息可见')
 })
 
-test('对话列表渲染：当前对话打「当前」标记，行内三个动作按钮齐全', async () => {
+test('对话列表渲染：当前对话打「当前」标记，行内可重命名和删除', async () => {
   const { X, getById } = loadSidebar({ convList: [CONV_A, CONV_B] })
   X.toggleFreeMode()
   await flush()
@@ -362,94 +365,79 @@ test('对话列表渲染：当前对话打「当前」标记，行内三个动�
   const html = list.children.map((c) => c.innerHTML).join('\n')
   assert.match(html, /哥萨克问题/)
   assert.match(html, /data-act="rename"/)
-  assert.match(html, /data-act="archive"/)
+  assert.doesNotMatch(html, /data-act="archive"/)
   assert.match(html, /data-act="delete"/)
   assert.match(html, /当前/, '当前对话有「当前」标记')
 })
 
-// ── 归档：确认弹窗 → /free-archive ─────────────────────────────────────────
-test('归档弹窗：默认两项都勾上（归档默认走完整正常程序），可取消', async () => {
-  const { X, getById } = loadSidebar({ convList: [CONV_A, CONV_B] })
+test('删除最后一场普通对话要确认，删除后不自动新建', async () => {
+  const { X, calls, getById } = loadSidebar({ convList: [CONV_A] })
   X.toggleFreeMode()
   await flush()
-  const mem = getById('fa-memory'); mem.checked = false      // 先弄脏，验证会被默认值覆盖
-  const graph = getById('fa-graph'); graph.checked = false
-  await X.openFreeArchive(CONV_A.key)
-  assert.equal(mem.checked, true, '保存记忆默认勾上')
-  assert.equal(graph.checked, true, '收口进拓扑图默认勾上')
-  assert.equal(getById('free-archive-overlay').classList.contains('on'), true, '弹窗打开')
-  assert.match(getById('fa-conv').textContent, /哥萨克问题/, '弹窗显示对话标题与消息数')
-  assert.match(getById('fa-conv').textContent, /6 条消息/)
-})
-
-test('归档默认值只在首次生效：取消并归档后，下次打开沿用上次选择', async () => {
-  const h = loadSidebar({ convList: [CONV_A, CONV_B] })
-  h.X.toggleFreeMode()
+  const clickDelete = () => {
+    const row = getById('fcv-list').children[0]
+    row.dispatch('click', { target: { closest: () => ({ dataset: { act: 'delete' } }) }, stopPropagation() {} })
+  }
+  clickDelete()
+  getById('confirm-cancel-btn').dispatch('click')
   await flush()
-  await h.X.openFreeArchive(CONV_A.key)
-  h.getById('fa-memory').checked = false      // 这次不留记忆
-  h.getById('fa-graph').checked = false       // 也不收口
-  await h.X.submitFreeArchive()
-  // 再开一次（模拟下一场对话归档）：沿用上次的取消，而不是又回到双勾
-  await h.X.openFreeArchive(CONV_B.key)
-  assert.equal(h.getById('fa-memory').checked, false, '沿用上次取消')
-  assert.equal(h.getById('fa-graph').checked, false, '沿用上次取消')
-  // 逐项断言（storage 里的对象来自 VM 上下文，跨 realm 用 deepStrictEqual 会栽在原型上）
-  const pref = h.storage.freeArchiveOpts
-  assert.equal(pref && pref.memory, false, 'memory 选择已落 storage')
-  assert.equal(pref && pref.graph, false, 'graph 选择已落 storage')
-  // 勾回来 → 又被记住（openFreeArchive 会异步回读上次选择，所以必须在它之后再改）
-  await h.X.openFreeArchive(CONV_B.key)
-  h.getById('fa-memory').checked = true
-  h.getById('fa-graph').checked = true
-  await h.X.submitFreeArchive()
-  await h.X.openFreeArchive(CONV_A.key)
-  assert.equal(h.getById('fa-memory').checked, true, '勾回来也记住')
-  assert.equal(h.getById('fa-graph').checked, true)
-})
-
-test('确认归档：POST /free-archive 带上 key 与勾选项（默认勾上的两项 = true/true）', async () => {
-  const { X, calls, getById } = loadSidebar({ convList: [CONV_A, CONV_B] })
-  X.toggleFreeMode()
+  assert.equal(calls.some(c => c.body?.action === 'delete'), false)
+  assert.equal(X.getState().freeKey, CONV_A.key)
+  clickDelete()
+  getById('confirm-ok-btn').dispatch('click')
   await flush()
-  await X.openFreeArchive(CONV_A.key)
-  await X.submitFreeArchive()
-  const req = calls.find((c) => c.url.endsWith('/free-archive'))
-  assert.ok(req, '发出了归档请求')
-  assert.deepEqual(req.body, { key: CONV_A.key, memory: true, graph: true })
-  assert.equal(getById('free-archive-overlay').classList.contains('on'), false, '弹窗已关闭')
+  assert.equal(calls.find(c => c.body?.action === 'delete')?.body.key, CONV_A.key)
+  assert.equal(X.getState().freeConvs.length, 0)
+  assert.equal(X.getState().freeKey, '')
+  assert.equal(calls.some(c => c.body?.action === 'create'), false)
 })
 
-test('确认归档：取消两项后如实传 false/false（这次不留痕）', async () => {
-  const { X, calls, getById } = loadSidebar({ convList: [CONV_A, CONV_B] })
-  X.toggleFreeMode()
-  await flush()
-  await X.openFreeArchive(CONV_A.key)
-  getById('fa-memory').checked = false
-  getById('fa-graph').checked = false
-  await X.submitFreeArchive()
-  const req = calls.find((c) => c.url.endsWith('/free-archive'))
-  assert.deepEqual(req.body, { key: CONV_A.key, memory: false, graph: false })
+test('保留原文的自动整理走专用入口', async () => {
+  const { X, calls } = loadSidebar({ convList: [CONV_A] })
+  assert.equal(await X.consolidateIdleItem({ kind: 'free', key: CONV_A.key, lastAt: 200 }), true)
+  const request = calls.find((c) => c.url.endsWith('/free-consolidate'))
+  assert.deepEqual(request.body, { key: CONV_A.key, through: 200 })
+  assert.equal(calls.some((c) => c.url.endsWith('/free-archive')), false)
 })
 
-test('归档请求失败（接收端未启动）：弹窗保持打开、按钮恢复可用', async () => {
-  const h = loadSidebar({ convList: [CONV_A] })
-  h.X.toggleFreeMode()
-  await flush()
-  h.X.openFreeArchive(CONV_A.key)
-  // 换上一定失败的 fetch（模拟接收端未启动）后确认归档
-  h.ctx.fetch = async () => { throw new Error('ECONNREFUSED') }
-  await h.X.submitFreeArchive()
-  assert.equal(h.getById('free-archive-overlay').classList.contains('on'), true, '失败时弹窗不关')
-  assert.equal(h.getById('fa-ok').disabled, false, '按钮恢复可用（可重试）')
+test('无痕对话只在本侧栏创建和显示，问答走独立入口', async () => {
+  const { X, calls, getById, storage } = loadSidebar({ convList: [CONV_A] })
+  await X.toggleFreeMode()
+  const input = getById('input')
+  input.value = '普通对话草稿'
+  const key = await X.createFreeConversation({ incognito: true })
+  assert.match(key, /^__coread_free_incognito_/)
+  assert.equal(input.value, '')
+  assert.equal(X.getState().privateCount, 1)
+  assert.equal(storage.freeConvKey, CONV_A.key)
+  input.value = '无痕第一问'
+  await X.submit()
+  input.value = '无痕第二问'
+  await X.submit()
+  const requests = calls.filter((c) => c.url.endsWith('/free-incognito'))
+  assert.equal(requests.length, 2)
+  assert.deepEqual(requests[1].body.messages.map((m) => m.content), ['无痕第一问', '无痕回答', '无痕第二问'])
+  assert.equal(calls.some((c) => c.url.endsWith('/chat') || c.body?.action === 'create'), false)
+  assert.equal(calls.some((c) => c.url.includes(key)), false)
+  assert.doesNotMatch(JSON.stringify(storage), /无痕第一问|无痕回答/)
 })
 
+test('新建失败保留现有对话的草稿', async () => {
+  const { X, getById } = loadSidebar({ convList: [CONV_A], createOk: false })
+  await X.toggleFreeMode()
+  getById('input').value = '草稿'
+  assert.equal(await X.createFreeConversation(), null)
+  assert.equal(getById('input').value, '草稿')
+  assert.equal(X.effectiveBookBase(), CONV_A.key)
+})
 // ── 新建对话 ────────────────────────────────────────────────────────────────
-test('新建对话：POST create → 切到新 key', async () => {
-  const { X, calls } = loadSidebar({ convList: [CONV_A, CONV_B] })
+test('新建对话成功后切换并清空草稿', async () => {
+  const { X, calls, getById } = loadSidebar({ convList: [CONV_A, CONV_B] })
   X.toggleFreeMode()
   await flush()
+  getById('input').value = '草稿'
   await X.createFreeConversation()
+  assert.equal(getById('input').value, '')
   const created = calls.find((c) => c.method === 'POST' && c.body && c.body.action === 'create')
   assert.ok(created, 'create 请求已发出')
   assert.equal(X.getState().freeKey, '__coread_free_ffffffff__')
@@ -529,25 +517,6 @@ function cssRuleBody(html, selector) {
   const m = new RegExp('(?:^|[},])\\s*' + esc2 + '\\s*(?:,[^{}]*)?\\{([^}]*)\\}', 'm').exec(html)
   return m ? m[1] : ''
 }
-
-// 删除确认框必须压在"能弹出它的面板"之上（2026-12 实机 bug）：
-// 从自由对话列表点 🗑 时，列表(1400)比确认框(1250)高 —— 确认框其实就在屏幕正中，
-// 只是被列表的半透明遮罩 + 不透明白面板整个盖住，用户看到的是"弹窗跑到下面去了 / 几乎看不见"。
-// 这里只钉层号顺序：真浏览器里的视觉在这里复现不了，但这一类事故已经犯过两次
-// （上一次是译文对照面板 1200 盖住确认框，见 sidebar.html 里 #confirm-overlay 那段注释），
-// 所以用数字把它锁住，第三次加浮层面板时会当场失败。
-test('删除确认框：层号必须高于自由对话列表，且低于会意图整屏视图', () => {
-  const html = htmlSource()
-  const z = (sel) => Number((/z-index\s*:\s*(\d+)/.exec(cssRuleBody(html, sel)) || [])[1] || 0)
-  const confirm = z('#confirm-overlay')
-  const list = z('#free-conv-overlay')
-  const graph = z('#graph-overlay')
-  assert.ok(confirm > 0 && list > 0, '两条规则都得有层号（否则本测试等于没测）')
-  assert.ok(confirm > list,
-    `确认框(${confirm}) 必须高于自由对话列表(${list})，否则从列表里删对话时确认框会被列表盖住`)
-  assert.ok(confirm < graph,
-    `确认框(${confirm}) 不该压过会意图整屏视图(${graph})`)
-})
 
 test('读书模式：对话条与「本次引用」窗体都不可见（CSS 层强制 hidden 生效）', () => {
   const html = htmlSource()

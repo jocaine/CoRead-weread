@@ -26,7 +26,7 @@ import { l3Block } from './lib/l3-context.js'  // L3 上下文渲染（2026-10 �
 // 相处规则（2026-10 定调）：用户对 AI 的长期要求。2026-12 起主入口是侧栏「⋯ → 相处规则」
 // 面板（receiver 的 /agreement* 接口）；这里仍处理用户手打的 /相处 消息。
 // 增删改全是机械操作（不调 LLM），见 lib/agreement.js 头部——AI 自己**不写**这份文件。
-import { handleCommand as handleAgreement, parseRules, isLegacyProse } from './lib/agreement.js'
+import { handleCommand as handleAgreement, agreementSystemTail, agreementFingerprint, AGREEMENT_PREVIEW_QUESTION } from './lib/agreement.js'
 import { splitQuotedQuestion } from './lib/chat-input.js'
 import { resolveApiConfig, isConfigured } from './lib/api-config.js'
 import { createGraphVectorSearch } from './lib/graph-vector-search.js'
@@ -42,7 +42,9 @@ import { openChatStore } from './lib/chat-store.js'
 import { withReplyAnnotations as formatReplyAnnotations, replyAnnotationsOf } from './lib/reply-annotations.js'
 // 自由模式多对话（2026-11 用户定调）：每个自由对话 = 一个独立 bookKey（隔离链路复用
 // "按书隔离"），注册表管标题/活跃时间/归档状态；归档时可选择保存记忆、收编进正式拓扑图。
-import { isFreeKey, LEGACY_FREE_KEY, archiveConversation } from './lib/free-conversation.js'
+import { isFreeKey, LEGACY_FREE_KEY } from './lib/free-conversation.js'
+// 会话归属（2026-12-19）：视频代读会话不算书——收口出的节点恒不带书名，与自由对话的节点同池。
+import { isBooklessConversation, isVideoConversationKey } from './lib/conversation-ownership.js'
 import { stashFreeClosedStack, closedStacksOf, dropFreeClosedStacks } from './lib/free-closed-stacks.js'  // 自由对话中途弹栈的旧讨论暂存（2026-11 修）
 // agent 身份应答（2026-11）：单实例管道兼职"问话"通道，托盘拨一次就知道"有没有 agent、
 // 是不是它那一份"。协议与托盘侧的 Get-AgentPipeInfo 是一份跨语言契约，见该模块头部。
@@ -66,7 +68,7 @@ import { stopTargetsTurn, isStaleStop } from './lib/session-stop.js'
 import { recordUsage, readUsage, inferKind } from './lib/usage-log.js'
 // L3 装配（2026-10-24）：旧路径（全量来路，每轮重发）保留，新路径（课题组分包）并列加，
 import { assembleCallHist } from './lib/l3-driver.js'
-// L3 新路径（2026-10-24）：课题组分包 R1 草稿 → 派课题 → R3 判父 → R4 汇总。
+// L3 新路径（2026-10-24）：事实核查清单 → 按原问读取旧讨论与联网 → 最终回复。
 // 纯逻辑（材料渲染、提示词、报告解析、流水线），LLM 调用与图查询都由 say() 注入，
 // 所以能拿假模型跑整条链路（test/l3-tasks.test.js）。
 import { runTasksPipeline } from './lib/l3-tasks.js'
@@ -109,7 +111,7 @@ import {
   HIST_CURSOR_FILE, SESSIONS_DIR, LOGS_DIR, LAYOUT_KIND, layoutSummary,
   L3_DUMP_FILE, L3_DUMP_JSON, L3_DEBUG_FILE, L3_TRACE_DIR,
   ensureDirs, migrateRenamedFiles, detectUnmigrated, scriptCommand,
-  sessionStopFile, listSessionStopFiles, CONCURRENCY_LOG,
+  sessionStopFile, listSessionStopFiles, CONCURRENCY_LOG, AGREEMENT_PREVIEW_DIR,
   PACKAGE_ROOT,
 } from './lib/paths.js'
 
@@ -686,12 +688,8 @@ const BASE_SYSTEM = buildSystemInstruction()
 // _meta 不带：它的专用合并提示词已经定义了自己的输出，不需要用户的对话规则。
 function currentSystem(opts = {}) {
   if (opts.conv === '_meta') return BASE_SYSTEM
-  const raw = readIfExists(AGREEMENT_FILE)
-  const rules = parseRules(raw)
-  // 只把条目本身放进 system；文件的标题、维护说明不是给答题模型看的。
-  const body = rules.length ? rules.map((r, i) => (i + 1) + '. ' + r).join('\n') : (isLegacyProse(raw) ? String(raw || '').trim() : '')
-  if (!body) return BASE_SYSTEM
-  return BASE_SYSTEM + '\n\n【相处规则】（用户对你（AI）的长期要求，回答按它来）\n' + body
+  // 规则段与 receiver 的效果预览共用 agreementSystemTail：预览里模型看到的就是真实对话这一段。
+  return BASE_SYSTEM + agreementSystemTail(readIfExists(AGREEMENT_FILE))
 }
 
 // 会话上下文按书隔离（AI-001）：key = baseBookId | '_common' | '_meta'
@@ -1210,10 +1208,15 @@ function openInBrowser(file) {
 // 调用方不再各自 appendChatOutput，保证每条回复只产生一组流记录 + 一条最终记录。
 async function say(userText, options = {}) {
   // AI-001：写入归属书/上下文的历史；元任务（记忆重写）由调用方显式传 _meta
+  // 相处规则效果预览（2026-12）：走同一条 say() 正式流程（同一份 AGENT.md + persona + 本轮消息锚点
+  // + 事实核查/取材/回复流程；相处规则由 currentSystem 现读），但用一次性空历史，
+  // 不写 chat 库 / journal / 流式通道 / L3 记录 / 图事件，也不污染任何真实对话或历史。
+  const isPreview = options.preview === true
   const key = options.bookKey || currentBookKey || '_common'
-  const hist = options.guidedReading ? [] : histFor(key)
+  const hist = isPreview ? [] : (options.guidedReading ? [] : histFor(key))
   noteAgreementChange()
   const checkStop = () => {
+    if (isPreview) return
     if (consumeSessionStop(key, options.replyToTs)) throw abortedError()
     if (options.guidedReading && options.replyTo && !chatStore().hasMessage(options.replyTo)) throw abortedError()
   }
@@ -1233,7 +1236,7 @@ async function say(userText, options = {}) {
   // 单独把这场对话喂给记忆合并（见 archiveFreeConversation）。
   // 代读整轮都不进流水账（2026-12-08 用户定）：请求侧是书摘+程序标签，成稿侧是独立生成物，
   // 两边都不是"这场讨论里说的话"，喂给记忆固化只会把书里的字和 AI 的成稿当用户的话。
-  if (key !== '_meta' && !isFreeKey(key) && !options.guidedReading) journalAppend({ kind: 'msg', bookKey: key, role: 'user', content: storeText })  // 同步落盘，强杀也不丢
+  if (!isPreview && key !== '_meta' && !isFreeKey(key) && !options.guidedReading) journalAppend({ kind: 'msg', bookKey: key, role: 'user', content: storeText })  // 同步落盘，强杀也不丢
   let fullContent = ''
   let displayContent = ''  // 展示文本（历史遗留的 MEMORIZE 标记会被剥掉，见 stripMemorize）
   let started = false  // 是否已写过流式记录
@@ -1274,7 +1277,7 @@ async function say(userText, options = {}) {
     // 区别只在**要不要每轮自动用浏览器打开**——那个仍然只由 debug 开关决定，免得弹窗打断阅读。
     // 2026-10-27 晚：`tasks` 成了正式路径（旧路径关闭），所以它也每轮写记录——以前这份记录是
     const debugOn = l3DebugWanted()
-    const recordOn = debugOn || path === 'tasks'
+    const recordOn = !isPreview && (debugOn || path === 'tasks')
     let trace = null
     let tree = null
     if (recordOn) {
@@ -1304,7 +1307,7 @@ async function say(userText, options = {}) {
     }
     // kind/conv 只进用量流水：_meta 是"记忆合并"这类元任务（同一入口，但报表里要分开看，
     // 否则画像重写那几笔大输入会被算进"读书问答"里，看不出是哪一类在花钱）
-    const usageKind = key === '_meta' ? '记忆固化' : '主回复'
+    const usageKind = isPreview ? '相处规则预览' : key === '_meta' ? '记忆固化' : '主回复'
     // 图命中事件（2026-10-27 改口径）：**图上只亮这一轮真读过、交了料的节点**。
     // 等材料检查完成后，由 used 事件统一记录实际使用的讨论节点。
     //   inheritedHits：同一段讨论继续时从上轮继承来的节点 → reason 里标「（上轮继承）」
@@ -1340,7 +1343,7 @@ async function say(userText, options = {}) {
         return callLLM(o.maxTokens, o.messages, {
           ...(o.system !== undefined ? { system: o.system } : {}),
           ...(o.temperature !== undefined ? { temperature: o.temperature } : {}),
-          // 流水线为草稿启用思考，为派题和报告关闭思考，内部步骤只收正文。
+          // 流水线为事实清单启用思考，为派题和报告关闭思考，内部步骤只收正文。
           ...(o.contentOnly ? { contentOnly: true } : {}),
           ...(o.thinking !== undefined ? { thinking: o.thinking } : {}),
           ...(o.tools ? { tools: o.tools, toolChoice: o.toolChoice, returnMessage: o.returnMessage } : {}),
@@ -1367,6 +1370,7 @@ async function say(userText, options = {}) {
       log: (m) => console.log(`  [l3] ${m}`),
       // 全过程事件（调试开关打开时才有人接收，关着就是空操作）：Markdown 与脑图各收一份
       onEvent: (e) => {
+        if (isPreview) return   // 预览不写 live / 图命中 / 材料条目等任何副作用
         if (trace) trace.write(e); if (tree) tree.write(e)
         // 这一轮 live 事件 → 更新这场讨论可继承的清单（同栈继续时才会用到）：
         //   **并上**这一轮成功上报的来路节点（以前 live 过的都留着，不然讨论每往后走一轮
@@ -1483,7 +1487,7 @@ async function say(userText, options = {}) {
       fullContent = accumulated
       // 节流：约 100ms 一条（content 是累计文本，中间跳过的写会在下一条覆盖）。
       // 流式时先剥历史遗留的 MEMORIZE 标记（新协议已不发它，只为老数据兜底）；_meta 不写库
-      if (key !== '_meta' && !options.guidedReading && (started || accumulated.trim()) && (!started || now - lastWrite >= 100)) {
+      if (!isPreview && key !== '_meta' && !options.guidedReading && (started || accumulated.trim()) && (!started || now - lastWrite >= 100)) {
         appendChatOutputStream(stripMemorize(accumulated), key, options.replyToTs)
         if (!started) options.onFirstText?.()
         started = true
@@ -1516,7 +1520,7 @@ async function say(userText, options = {}) {
     // 收尾展示文本：剥掉历史遗留的 MEMORIZE 标记（新协议已不发它）
     displayContent = stripMemorize(fullContent)
 
-    if (key !== '_meta') {
+    if (key !== '_meta' && !isPreview) {
       // 2026-10-18 删除「会话中实时记忆」：模型不再发 MEMORIZE 标记，这里不再立即重写画像、
       // 不再追加"（CoRead 记住了你的话）"回执。画像只在两个时机更新——会话结束固化
       // （saveSessionMemory）与自由对话归档时勾选「保存记忆」。
@@ -1547,9 +1551,9 @@ async function say(userText, options = {}) {
     // 停止是"这一轮不存在"（什么都不留）。
     if (isAborted(e)) {
       // 这一步的 -1 也带身份证：侧栏据此知道"这条流属于已弃掉的那一轮"，收尾时不画气泡
-      if (key !== '_meta' && started) appendChatOutputStreamEnd(key, options.replyToTs)
+      if (!isPreview && key !== '_meta' && started) appendChatOutputStreamEnd(key, options.replyToTs)
       hist.pop()                                                        // 半句话不进上下文
-      if (key !== '_meta' && !isFreeKey(key) && !options.guidedReading) voidJournalUserMsg(key, storeText)  // 用户原话不进画像
+      if (!isPreview && key !== '_meta' && !isFreeKey(key) && !options.guidedReading) voidJournalUserMsg(key, storeText)  // 用户原话不进画像
       console.log('  ⏹ 本轮已停止（回答丢弃、记忆作废、不入栈）')
       return ABORTED_REPLY
     }
@@ -1563,7 +1567,7 @@ async function say(userText, options = {}) {
         ? '模型服务余额不足，已停止本次代读。充值后可重新发起。'
         : '模型服务未通过账号验证，已停止本次代读。请检查侧栏中的模型配置后重试。'
       : e.message
-    if (key !== '_meta') {
+    if (key !== '_meta' && !isPreview) {
       if (started) appendChatOutputStreamEnd(key, options.replyToTs)
       appendChatOutput('assistant', `⚠️ ${message}`, key, {
         status: 'failed', error: String(message).slice(0, 200), replyTo: options.replyTo,
@@ -1572,7 +1576,7 @@ async function say(userText, options = {}) {
     }
     // 余额/鉴权类致命错误：登记给 poller → 中止本轮队列 + 暂停（否则队列里每条消息都会
     // 各写一个 ⚠️ 气泡，2026-09-28 一次刷了 213 个）
-    if (fatal && !options.guidedReading) options.fatalError = e
+    if (fatal && !options.guidedReading && !isPreview) options.fatalError = e
     hist.pop()
     return `⚠️ ${message}`
   }
@@ -1584,7 +1588,7 @@ async function say(userText, options = {}) {
   // 否则回复含代码块时，跨会话恢复的历史与在线历史从那条起失配，缓存前缀全部断裂（2026-10）
   // 代读成稿不进流水账（2026-12-08 用户定）：它是独立的内容生成，不是"这场讨论里 AI 说了什么"。
   // 进了流水账就会在会话结束时被当对话喂给记忆固化，几千字的成稿变成画像材料（还白烧 token）。
-  if (key !== '_meta' && !isFreeKey(key) && !options.guidedReading) journalAppend({ kind: 'msg', bookKey: key, role: 'assistant', content: displayContent, ...(options.assistantSelected ? { assistantSelected: options.assistantSelected } : {}) })
+  if (!isPreview && key !== '_meta' && !isFreeKey(key) && !options.guidedReading) journalAppend({ kind: 'msg', bookKey: key, role: 'assistant', content: displayContent, ...(options.assistantSelected ? { assistantSelected: options.assistantSelected } : {}) })
   return stripCodeBlocks(displayContent)
 }
 
@@ -1899,8 +1903,9 @@ let lastReplyByBook = {}  // 每本书最近一轮 AI 回复 { bookKey: { conten
 async function consolidateClosed(closed, opts = {}) {
   const { isFree = false, targetGraph = graph, logTag = '', bookKey = '' } = opts
   // 自由对话的节点恒无书名（图上灰色）；读书模式必须有书名，取不到才空着。
+  // 视频代读会话同理（2026-12-19 用户定调：不会因为一个视频开一本新书）。
   // 不给 bookKey（老调用方）时按读书模式处理，退回"只认划线"的老行为，不静默丢书名。
-  const bookless = bookKey ? isFreeKey(bookKey) : false
+  const bookless = bookKey ? isBooklessConversation(bookKey) : false
   let keptClosed = null
   let sameFailed = 0   // 分段判同一性失败次数（isFree 分支恒 0；上报给调用方/归档回执）
       if (isFree) {
@@ -2005,7 +2010,7 @@ async function forceConsolidate(bookKey) {
   if (!stack.length) return { reply: '当前没有进行中的讨论可收口。' }
   // 自由对话（任意自由 key）：收编与否是**归档时的用户选择**，不走 /收口 ——
   // 否则会出现"没勾选收编却在对话中偷偷写图"的隐性固化。
-  if (isFreeKey(bookKey)) return { reply: '自由对话请在「归档」时选择要不要收口进拓扑图（对话条右侧 ⤓ 归档）。' }
+  if (isFreeKey(bookKey)) return { reply: '普通自由对话会自动整理，原文仍会保留。' }
   const closed = { ts: Date.now(), entries: stack }
   try {
     const { keptClosed } = await consolidateClosed(closed, { isFree: false, targetGraph: graph, bookKey })
@@ -2189,7 +2194,7 @@ async function archiveFreeConversation(key, opts = {}) {
         }
         if (stashed.length) console.log(`  [自由模式] 归档含中途弹栈旧讨论 ${stashed.length} 段（已一并收口）`)
         if (kept) {
-          lines.push(`收口未完成（${kept} 段固化 0 节点产出）—— 对话内容仍会随归档删除`)
+          lines.push(`收口未完成（${kept} 段固化 0 节点产出），原文已保留`)
         }
         const newNodes = graph.nodes.slice(nodesBefore)
         nodeCount = newNodes.length
@@ -2212,33 +2217,76 @@ async function archiveFreeConversation(key, opts = {}) {
     skipped.push('未收口进拓扑图')
   }
 
-  // ③ 清理 + 墓碑：归档即删除（含中途弹栈的暂存——已收口的清掉；没收口的也随之作废，
-  //    因为它们属于这场即将被删掉的对话）
   topicStacks[key] = []
   saveTopicStacks(topicStacks)
-  if (dropFreeClosedStacks(key)) console.log(`  [自由模式] 归档清掉中途弹栈暂存 ${key}`)
-  histories.delete(key)
-  lastReplyByBook && delete lastReplyByBook[key]
-  if (histCutCursors && key in histCutCursors) { delete histCutCursors[key]; saveHistCursors() }
-  // 删这场对话在聊天库里的消息与事件（事务删除；旧实现是整文件重写两遍 jsonl）
-  const del = (() => {
-    try { const r = chatStore().deleteConversation(key); return { input: r.messages, output: r.events } } catch (e) {
-      console.log(`  ⚠️ 归档清理失败：${e.message}`)
-      return { input: 0, output: 0 }
-    }
-  })()
-  const note = lines.join('；') || '已归档'
-  archiveConversation(SESSIONS_DIR, key, { archive: { memory: memoryOk, graph: wantGraph && nodeCount > 0 }, note, now: Date.now() })
-
-  const head = `对话已归档并删除${skipped.length ? '（' + skipped.join('、') + '）' : ''}。`
+  dropFreeClosedStacks(key)
+  const head = '已自动整理这场对话，原文仍在。'
   // 把收口产出的知识点列出来（最多 5 条）：用户要看的是"收成了什么"，
   // 一个节点数说明不了问题——读书模式收口出来的是分段的多个节点，这里同构。
   const pointLine = newPoints.length
     ? `\n收口出的知识点：\n` + newPoints.slice(0, 5).map((p) => '· ' + p).join('\n') +
       (newPoints.length > 5 ? `\n· …等 ${newPoints.length} 个` : '')
     : ''
-  console.log(`  [自由模式] 归档 ${key}：${lines.join('；') || '零产物'}（清理消息 input×${del.input} output×${del.output}）`)
   return { reply: head + (lines.length ? lines.join('；') + '。' : '') + pointLine }
+}
+
+// ── 视频代读会话删除 → 收口归档（2026-12-19 用户定调）──────────────────────────
+// 视频列表里删一项 = 删这场对话，但它收口出来的知识点要留下：
+//   · 无论删除发生在列表还是结果页，receiver 都只入队一条 '/归档视频对话' 指令
+//     （payload.videoArchive = { key }），不直接删库；
+//   · 这里对这场对话的讨论栈跑与读书模式同一条收口程序。视频不算一本书——节点恒无书名
+//     （consolidateClosed 里的 bookless，见 lib/conversation-ownership.js），落正式图，
+//     和自由对话的节点同一个池子；
+//   · 收完（或失败）再清栈、清历史、删消息。删除是用户的明确动作，收口失败也不能让它
+//     "删不掉"：失败只写日志，不把消息留着变成删不掉的列表项；
+//   · 只删 id <= throughId 的消息（这条指令及更早的）：指令排队期间用户又对同一视频发起
+//     新代读，新写入的消息 id 更大，不能被这次旧归档连带删掉。
+async function archiveVideoConversation(key, { throughId } = {}) {
+  if (!isVideoConversationKey(key)) return { nodeCount: 0, edgeCount: 0, removed: null }
+  const stack = topicStacks[key] || []
+  const stashed = closedStacksOf(key)
+  const workStacks = [...stashed.map((s) => s.entries), ...(stack.length ? [stack] : [])]
+  const nodesBefore = graph.nodes.length
+  const edgeKeysBefore = new Set(graph.edges.map((e) => `${e.from}|${e.to}|${e.kind || 'user'}`))
+  let kept = 0
+  let segFailedTotal = 0
+  for (const entries of workStacks) {
+    try {
+      const { keptClosed, sameFailed } = await consolidateClosed(
+        { ts: Date.now(), entries },
+        { isFree: false, targetGraph: graph, logTag: '[视频·归档]', bookKey: key },
+      )
+      if (keptClosed && keptClosed.length) kept++
+      segFailedTotal += sameFailed || 0
+    } catch (e) {
+      console.log(`  [视频·归档] 收口失败（继续删除）: ${e.message}`)
+    }
+  }
+  if (kept) console.log(`  [视频·归档] ${kept} 段收口 0 节点产出（模型/归纳失败），不保留重试`)
+  if (segFailedTotal) console.log(`  [视频·归档] 分段判定失败 ${segFailedTotal} 次，已按切分处理（节点可能偏细）`)
+  const nodeCount = graph.nodes.length - nodesBefore
+  const edgeCount = graph.edges.filter((e) => !edgeKeysBefore.has(`${e.from}|${e.to}|${e.kind || 'user'}`)).length
+
+  // 清运行时态：讨论栈（跨会话持久化文件）、暂存的旧段、上一轮回复、继承记忆、
+  // 内存历史与它的截尾点位——它们都指着这场即将被删掉的对话。
+  try { topicStacks[key] = []; saveTopicStacks(topicStacks) } catch (e) { console.log(`  [视频·归档] 清讨论栈失败: ${e.message}`) }
+  try { dropFreeClosedStacks(key) } catch {}
+  try { clearLive(key) } catch {}
+  delete lastReplyByBook[key]
+  histories.delete(key)
+  if (histCutCursors[key]) { try { delete histCutCursors[key]; saveHistCursors() } catch {} }
+
+  let removed = { messages: 0, events: 0 }
+  try {
+    removed = chatStore().deleteConversation(key, { throughId })
+  } catch (e) {
+    console.log(`  [视频·归档] 删除消息失败: ${e.message}`)
+  }
+  try {
+    const left = chatStore().db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conv = ?').get(key)?.n || 0
+    if (!left) chatStore().db.prepare('DELETE FROM conversations WHERE key = ?').run(key)
+  } catch {}
+  return { nodeCount, edgeCount, removed }
 }
 
 // ── 长期记忆（画像）的语义定义 ───────────────────────────────────────────────
@@ -2627,7 +2675,7 @@ function enrichChatMessage(msg) {
 async function main() {
   console.log('📖 CoRead 共读 agent 已启动')
   console.log(`   ${layoutSummary()}`)
-  console.log('   回答流程：提纲 → 检查讨论材料 → 联网查证 → 汇总回答（/l3 debug on|off 控制调试）')
+  console.log('   回答流程：核查事实清单 → 联网与读取旧讨论 → 直接回复（/l3 debug on|off 控制调试）')
   // 升级告警（2026-10 目录重构）：老用户的数据还在旧位置、还没迁移时，新库会**静默地空**——
   // 用户只会觉得"我的记录没了"。所以这里显式拦住并指路，别让人对着空历史猜。
   const unmigrated = detectUnmigrated()
@@ -2686,6 +2734,59 @@ async function main() {
   const FATAL_PAUSE_MS = 10 * 60 * 1000
   let queuePausedUntil = 0
 
+  // ── 相处规则效果预览（2026-12）────────────────────────────────────────────
+  // receiver 写 <id>.req.json → 这里用同一条 say({ preview: true }) 正式流程试答 → 写 <id>.res.json。
+  // preview 用一次性空历史，跳过 chat 库/journal/流式/L3 记录/图事件，不污染任何真实对话；
+  // system 走 say() 的 currentSystem：同一份 AGENT.md + 当前 agreement.md，提示词不会和正式流程漂移。
+  try {
+    fs.mkdirSync(AGREEMENT_PREVIEW_DIR, { recursive: true })
+    // 只清理上次残留的结果/临时文件；还没处理的 .req.json 留着，下一轮扫描会接手。
+    for (const n of fs.readdirSync(AGREEMENT_PREVIEW_DIR)) {
+      if (!n.endsWith('.req.json')) { try { fs.unlinkSync(path.join(AGREEMENT_PREVIEW_DIR, n)) } catch {} }
+    }
+  } catch {}
+  const previewRunning = new Set()
+  async function processAgreementPreviewFile(name) {
+    const dir = AGREEMENT_PREVIEW_DIR
+    const reqFile = path.join(dir, name)
+    const id = name.slice(0, -'.req.json'.length)
+    const resFile = path.join(dir, id + '.res.json')
+    const tmpFile = resFile + '.tmp'
+    const t0 = Date.now()
+    let out
+    try {
+      let req = {}
+      try { req = JSON.parse(fs.readFileSync(reqFile, 'utf8')) } catch {}
+      const question = String((req && req.question) || AGREEMENT_PREVIEW_QUESTION).trim() || AGREEMENT_PREVIEW_QUESTION
+      console.log(`  [相处预览] ${id.slice(0, 8)} 按正式流程试答…`)
+      // 记下这一轮 say() 实际看到的规则指纹：receiver 按它把结果存成「这份规则的上次试答」。
+      let rulesRaw = ''
+      try { rulesRaw = fs.readFileSync(AGREEMENT_FILE, 'utf8') } catch {}
+      const rulesHash = agreementFingerprint(rulesRaw)
+      const reply = await say(question, { preview: true, bookKey: '_agreement_preview', storeText: question, maxTokens: 8192 })
+      if (typeof reply === 'string' && reply.startsWith('⚠️')) out = { id, ok: false, error: reply.replace(/^⚠️\s*/, ''), rulesHash, ms: Date.now() - t0 }
+      else out = { id, ok: true, reply: String(reply || ''), rulesHash, ms: Date.now() - t0 }
+    } catch (e) {
+      out = { id, ok: false, error: (e && e.message) || String(e), ms: Date.now() - t0 }
+    }
+    try {
+      fs.writeFileSync(tmpFile, JSON.stringify(out), 'utf8')
+      fs.renameSync(tmpFile, resFile)
+    } catch (e) { console.log(`  ⚠️ 相处预览结果写盘失败：${e.message}`) }
+    try { fs.unlinkSync(reqFile) } catch {}
+    previewRunning.delete(name)
+    console.log(`  [相处预览] ${id.slice(0, 8)} ${out.ok ? '完成（' + out.ms + 'ms）' : '失败：' + out.error}`)
+  }
+  function scanAgreementPreviewQueue() {
+    let names = []
+    try { names = fs.readdirSync(AGREEMENT_PREVIEW_DIR) } catch { return }
+    for (const name of names) {
+      if (!name.endsWith('.req.json') || previewRunning.has(name)) continue
+      previewRunning.add(name)
+      void processAgreementPreviewFile(name)
+    }
+  }
+
   // 清掉上次残留的停机哨兵（2026-10 修）。哨兵是"请求**正在跑的** agent 停机"的信号；
   // 若上一次停机时 agent 已经死了，写下的哨兵就没人消费，留在磁盘上——新 agent 启动后
   // 轮询第一轮（≤3 秒）读到它就会**立刻自杀**。实测：18:04 启动 → 秒退，用户看到的是
@@ -2732,22 +2833,30 @@ async function main() {
       console.log('\n[侧栏] ' + r.reply + '\n')
       return
     }
-    // /归档：归档一场自由对话（2026-11 用户定调）。侧栏归档弹窗发出——请求带
-    // archive = { key, memory, graph }（勾选项，现在由「聊天库」承载在 payload 里，
-    // 老版本是顶层 msg.archive，两个位置都认）。归档 = 这场对话结束并删除：默认勾选的
-    // 两项 = 保存记忆 + 收口进正式拓扑图（读书模式那套正常程序）；完成后清栈、清消息、
-    // 注册表留墓碑。
-    if (String(msg.content || '').trim() === '/归档') {
-      const ar = (msg.payload && msg.payload.archive) || msg.archive || {}
-      const target = ar.key ? baseBookId(ar.key) : key
-      const reply = isFreeKey(target)
-        ? (await archiveFreeConversation(target, ar)).reply
-        : '只能归档自由模式的对话（读书模式的讨论用 /收口）。'
-      // 不带 replyTo（2026-11 修）：archiveFreeConversation 已经把这场对话的消息
-      // 连这条 /归档 指令一起删了，再引用它就会撞外键、回执整条丢失。
-      appendChatOutput('system', reply, target)
+    const command = String(msg.content || '').trim()
+    // /归档视频对话：视频列表/结果页删除一项时由 receiver 入队的指令（2026-12-19）。
+    // 先收口归档（无书节点、写正式图），再清栈清消息；没有 payload 的手打同名消息只当无操作。
+    if (command === '/归档视频对话') {
+      const request = msg.payload?.videoArchive
+      if (request?.key === key && isVideoConversationKey(key)) {
+        try {
+          const r = await archiveVideoConversation(key, { throughId: msg.id })
+          console.log(`  [视频·归档] ${key} 删除前收口 ${r.nodeCount} 个节点 / ${r.edgeCount} 条边，删除 ${r.removed?.messages ?? 0} 条消息`)
+        } catch (e) {
+          console.log(`  [视频·归档] 归档失败（不影响删除）: ${e.message}`)
+        }
+      }
       markMessage(msg.id, { status: 'ok' })
-      console.log('\n[侧栏] ' + reply + '\n')
+      return
+    }
+    if (command === '/归档' || command === '/自动整理自由对话') {
+      const request = msg.payload?.freeConsolidation
+      if (command === '/自动整理自由对话' && isFreeKey(key) && key !== LEGACY_FREE_KEY &&
+          request?.key === key && Number.isSafeInteger(request.through)) {
+        const { reply } = await archiveFreeConversation(key, { memory: true, graph: true })
+        appendChatOutput('system', reply, key, { replyTo: msg.id })
+      }
+      markMessage(msg.id, { status: 'ok' })
       return
     }
     // /相处：相处规则（agreement.md）的**唯一入口**（2026-10 定调）。指令消息不进栈、
@@ -2953,6 +3062,7 @@ async function main() {
       running.set(msg.id, task)
       recordConcurrency({ ...info, type: 'start' })
     }
+    scanAgreementPreviewQueue()
     if (!running.size) embeddingTraining.notifyIdle()
   }, 300)
 

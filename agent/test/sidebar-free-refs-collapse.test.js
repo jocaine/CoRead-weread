@@ -129,7 +129,7 @@ function loadSidebar() {
   class EventSourceStub { constructor() {} close() {} }
   const ctx = {
     document: doc,
-    window: { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
+    window: { CoReadVideoUrl: { xhsId: () => '', isVideoUrl: () => false }, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
     chrome: chromeStub,
     fetch: fetchStub,
     EventSource: EventSourceStub,
@@ -177,7 +177,7 @@ function loadSidebar() {
       freeMode: _freeMode,
     }
   },
-};`
+}; _freeKey = "__coread_free_aaaaaaaa__";`
   vm.createContext(ctx)
   vm.runInContext(fs.readFileSync(JS, 'utf8') + expose, ctx, { filename: 'sidebar.js' })
   return { X: ctx.__X, doc, ids, getById, ctx }

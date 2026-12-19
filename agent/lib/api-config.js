@@ -186,6 +186,146 @@ export function writeTtsConfig(value, file = API_CONFIG_FILE) {
   try { fs.chmodSync(file, 0o600) } catch {}
   return payload
 }
+// ── 给侧栏表单用的安全视图与「留空不改 Key」更新（2026-12）────────────────────
+// 以前 GET /api-config 会把明文 Key 发给扩展预填输入框；翻译改走本机服务后，
+// 唯一还需要 Key 的就是这个表单。现在响应只有尾号掩码 + 是否已保存，侧栏输入框留空。
+// 保存时：填了新 Key = 换新；留空 = 保留原值；勾选清除 = 写空串（文件里显式空值会压住 .env）。
+
+/** 只给尾号，够用户认出是哪一把 Key，不泄露可用部分。 */
+export function maskApiKey(key) {
+  const s = String(key ?? '').trim()
+  if (!s) return ''
+  if (s.length <= 8) return '••••'
+  return '••••' + s.slice(-4)
+}
+
+function writeConfigPayload(file, payload) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 })
+  try { fs.chmodSync(file, 0o600) } catch {}
+}
+
+function hasOwn(obj, key) { return Object.prototype.hasOwnProperty.call(obj, key) }
+
+function validateFormBase(raw, label) {
+  const apiBase = String(raw ?? '').trim().replace(/\/+$/, '')
+  if (!apiBase) return { ok: false, error: '请填写 ' + label }
+  let url = null
+  try { url = new URL(apiBase) } catch { return { ok: false, error: label + '不是合法的 URL' } }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return { ok: false, error: label + '只支持 http / https' }
+  return { ok: true, value: apiBase }
+}
+
+/**
+ * GET /api-config 的响应体：生效配置的形状，但**不含任何明文 Key**。
+ * hasApiKey 看生效值（含环境变量回退）；vision/tts 的 custom.hasApiKey 看覆盖项自己的值。
+ */
+export function apiConfigForClient(env = process.env, configFile = API_CONFIG_FILE, envFile = ENV_FILE) {
+  const cfg = resolveApiConfig(env, configFile, envFile)
+  const vision = resolveVisionConfig(env, configFile, envFile)
+  const tts = resolveTtsConfig(env, configFile, envFile)
+  return {
+    apiBase: cfg.apiBase,
+    model: cfg.model,
+    configured: isConfigured(cfg),
+    source: cfg.source,
+    hasApiKey: !!cfg.apiKey,
+    apiKeyMasked: maskApiKey(cfg.apiKey),
+    vision: {
+      custom: {
+        apiBase: vision.visionBase,
+        model: vision.visionModel,
+        hasApiKey: !!vision.visionKey,
+        apiKeyMasked: maskApiKey(vision.visionKey),
+      },
+      effective: {
+        apiBase: vision.effective.apiBase,
+        model: vision.effective.model,
+        hasApiKey: !!vision.effective.apiKey,
+        apiKeyMasked: maskApiKey(vision.effective.apiKey),
+      },
+      configured: vision.configured,
+    },
+    tts: {
+      custom: {
+        apiBase: tts.ttsBase,
+        model: tts.ttsModel,
+        hasApiKey: !!tts.ttsKey,
+        apiKeyMasked: maskApiKey(tts.ttsKey),
+      },
+      effective: {
+        apiBase: tts.effective.apiBase,
+        model: tts.effective.model,
+        hasApiKey: !!tts.effective.apiKey,
+        apiKeyMasked: maskApiKey(tts.effective.apiKey),
+      },
+      configured: tts.configured,
+    },
+  }
+}
+
+/** 更新对话模型配置（表单版）。apiKey 留空且未 clearApiKey = 不改动已保存的 Key。 */
+export function updateApiConfigFromForm(data, { env = process.env, configFile = API_CONFIG_FILE, envFile = ENV_FILE } = {}) {
+  const base = validateFormBase(data?.apiBase, 'API 地址')
+  if (!base.ok) return base
+  const model = String(data?.model ?? '').trim()
+  if (!model) return { ok: false, error: '请填写模型名' }
+  const newKey = typeof data?.apiKey === 'string' ? data.apiKey.trim() : ''
+  const clearKey = data?.clearApiKey === true
+  if (newKey && clearKey) return { ok: false, error: '不能同时填写新的 API Key 并勾选清除' }
+  const existing = readApiConfigFile(configFile)
+  if (!newKey && !clearKey && !resolveApiConfig(env, configFile, envFile).apiKey) {
+    return { ok: false, error: '请填写 API Key' }
+  }
+  const payload = { ...existing, apiBase: base.value, model }
+  if (newKey) payload.apiKey = newKey
+  else if (clearKey) payload.apiKey = ''
+  // 留空不改：已有 apiKey 就原样留在 payload；文件里本来没有（走 env）就继续没有。
+  writeConfigPayload(configFile, payload)
+  return { ok: true, value: { apiBase: base.value, model, keyAction: newKey ? 'set' : (clearKey ? 'clear' : 'keep') } }
+}
+
+/** 更新「翻译与识图」覆盖项（表单版）。visionKey 留空且未 clearVisionKey = 不改动已保存的覆盖 Key。 */
+export function updateVisionConfigFromForm(data, { configFile = API_CONFIG_FILE } = {}) {
+  let visionBase = String(data?.visionBase ?? '').trim().replace(/\/+$/, '')
+  if (visionBase) {
+    const base = validateFormBase(visionBase, '翻译与识图的 API 地址')
+    if (!base.ok) return base
+    visionBase = base.value
+  }
+  const visionModel = String(data?.visionModel ?? '').trim()
+  const newKey = typeof data?.visionKey === 'string' ? data.visionKey.trim() : ''
+  const clearKey = data?.clearVisionKey === true
+  if (newKey && clearKey) return { ok: false, error: '不能同时填写新的 Key 并勾选清除' }
+  const existing = readApiConfigFile(configFile)
+  const payload = { ...existing, visionBase, visionModel }
+  if (newKey) payload.visionKey = newKey
+  else if (clearKey) payload.visionKey = ''
+  else if (hasOwn(existing, 'visionKey')) payload.visionKey = String(existing.visionKey ?? '').trim()
+  writeConfigPayload(configFile, payload)
+  return { ok: true, value: { visionBase, visionModel, keyAction: newKey ? 'set' : (clearKey ? 'clear' : 'keep') } }
+}
+
+/** 更新「语音合成」覆盖项（表单版）。ttsKey 留空且未 clearTtsKey = 不改动已保存的覆盖 Key。 */
+export function updateTtsConfigFromForm(data, { configFile = API_CONFIG_FILE } = {}) {
+  let ttsBase = String(data?.ttsBase ?? '').trim().replace(/\/+$/, '')
+  if (ttsBase) {
+    const base = validateFormBase(ttsBase, '语音合成的 API 地址')
+    if (!base.ok) return base
+    ttsBase = base.value
+  }
+  const ttsModel = String(data?.ttsModel ?? '').trim()
+  const newKey = typeof data?.ttsKey === 'string' ? data.ttsKey.trim() : ''
+  const clearKey = data?.clearTtsKey === true
+  if (newKey && clearKey) return { ok: false, error: '不能同时填写新的 Key 并勾选清除' }
+  const existing = readApiConfigFile(configFile)
+  const payload = { ...existing, ttsBase, ttsModel }
+  if (newKey) payload.ttsKey = newKey
+  else if (clearKey) payload.ttsKey = ''
+  else if (hasOwn(existing, 'ttsKey')) payload.ttsKey = String(existing.ttsKey ?? '').trim()
+  writeConfigPayload(configFile, payload)
+  return { ok: true, value: { ttsBase, ttsModel, keyAction: newKey ? 'set' : (clearKey ? 'clear' : 'keep') } }
+}
 
 /**
  * 生效配置 = 配置文件（若该字段存在）> 进程环境变量 > agent/.env 文件。

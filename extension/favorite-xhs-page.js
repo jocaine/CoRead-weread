@@ -105,7 +105,7 @@
       const title = page?.title || document.querySelector('h1, .board-title')?.textContent?.trim() || document.title
       if (!items.size) {
         const copy = document.body?.innerText || ''
-        if (/暂无笔记|还没有笔记|专辑为空|专辑里还没有|还没有收藏任何笔记/.test(copy)) return { ok: true, title, items: [] }
+        if (/暂无笔记|还没有笔记|专辑为空|专辑里还没有|还没有收藏任何笔记/.test(copy)) return { ok: true, title, items: [], complete: true, ordered: true }
         if (/专辑不存在|无权访问|无权限查看|当前内容无法展示|访问受限|安全验证/.test(copy)) {
           return { ok: false, error: '小红书专辑无法打开，请登录并在网页版确认能查看此专辑' }
         }
@@ -113,7 +113,12 @@
       }
       stable = items.size === before ? stable + 1 : 0
       // 页面状态明确说没有更多了，就不用再等三轮稳定判定
-      if (page?.notes?.length && page.hasMore === false) return { ok: true, title, items: [...items.values()] }
+      if (page?.notes?.length && page.hasMore === false) {
+        const ids = [...new Set(page.notes.map(note => note.noteId))]
+        const complete = page.allNotesRecognized === true
+        const ordered = complete && ids.length === items.size
+        return { ok: true, title, items: ordered ? ids.map(id => items.get(id)) : [...items.values()], complete, ordered }
+      }
       if (stable >= 3 && !document.querySelector('[aria-busy="true"]')) return { ok: true, title, items: [...items.values()] }
       // 触发加载更多：滚到目前最后一张卡片；DOM 里还没有卡片时粗粒度往下滚一屏。
       const last = [...items.keys()].pop()

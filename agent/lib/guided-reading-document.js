@@ -101,7 +101,12 @@ export function manageReading(store, id, action) {
   const next = { conv: message.bookKey, role: 'user', content: question.content, ts: Date.now(), status: 'pending',
     bookId: question.bookId, bookTitle: question.bookTitle, chapter: question.chapter, chapterUid: question.chapterUid, selectedText: question.selectedText,
     payload: { guidedReading: { ...question.payload.guidedReading, regeneratesReadingId: message.id } } }
-  if (question.payload.guidedReading.scope === 'video') {
+  // 在视频列表里的一整类（视频 / 笔记 / 图文，对话 key 都是 video_ 开头）重新生成时，
+  // 要和首次发起走同一个队列：删掉旧稿（列表不会退回旧的一版），并且删掉的结果编号
+  // 由接口带回去（接收端据此通知侧栏：这一项立刻变成不可点的「正在代读…」）。
+  // 以前只认 scope === 'video'，笔记 / 图文重新生成走了普通插入——旧稿没被替换、
+  // 也不回 deletedIds，侧栏收不到信号，列表停在原样、不显示代读进度（2026-12-19 用户实报）。
+  if (/^video_/.test(String(message.bookKey || ''))) {
     const queued = store.queueVideoReading(next)
     return { ok: true, pending: true, questionId: queued.id, bookId: message.bookKey, deletedIds: queued.deletedIds }
   }

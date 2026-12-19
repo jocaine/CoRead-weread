@@ -12,7 +12,14 @@
   const scheduleStart = el('schedule-start'), scheduleEnd = el('schedule-end')
   const scheduleValue = el('schedule-value')
   const autoError = el('auto-error')
-  const storageKeys = { douyin: 'coreadDouyinFavoriteBinding', bilibili: 'coreadFavoriteBinding', xiaohongshu: 'coreadXhsFavoriteBinding' }
+  const platforms = {
+    douyin: ['coreadDouyinFavoriteBinding', 'video_dy_'],
+    bilibili: ['coreadFavoriteBinding', 'video_'],
+    xiaohongshu: ['coreadXhsFavoriteBinding', 'video_xhs_'],
+  }
+  const bindings = new Map()
+  const preparing = new Map()
+  let checkOutcome = ''
   /**
    * 每个平台的文案。description / help 必须**三条都写出来、叠在同一格**（见下面挂 DOM 那段）：
    * 只改当前那条的 textContent 时，说明行数不同会让工具箱忽长忽短（2026-12 用户报"点到抖音整块界面
@@ -129,6 +136,28 @@
     tomorrow.setDate(tomorrow.getDate() + 1)
     return at.toDateString() === tomorrow.toDateString() ? `明天 ${time}` : `${at.getMonth() + 1}月${at.getDate()}日 ${time}`
   }
+  function favoriteQueue(history = []) {
+    const known = new Map(history.map(item => [item.key, item]))
+    const waitAt = formatWaitAt(autoSettings.schedule)
+    const outOfWindow = !AUTO.isWithinAutoReadWindow(autoSettings.schedule)
+    const items = []
+    for (const [name, state] of bindings) {
+      const prefix = platforms[name][1]
+      for (const [id, job] of Object.entries(state?.jobs || {})) {
+        const key = prefix + id
+        const prior = known.get(key)
+        if (job.status !== 'waiting' || prior?.pending || (prior && !job.readdedAt && !job.requestedAt)) continue
+        const fetching = preparing.get(name) === id
+        const favoritePhase = fetching ? '正在读取内容…'
+          : state.paused ? '自动代读已暂停'
+            : job.error ? '读取失败，等待重试'
+              : outOfWindow ? `等待定时 · ${waitAt} 起` : '排队待代读'
+        items.push({ ...prior, key, title: job.title, favoritePhase, fetching, cover: job.cover, error: job.error })
+      }
+    }
+    return items.sort((a, b) => Number(b.fetching) - Number(a.fetching))
+  }
+  window.coreadFavoriteQueue = favoriteQueue
   function showAutoError(message) {
     autoError.textContent = message
     autoError.hidden = !message
@@ -221,9 +250,10 @@
     // 用“上次尝试”而不是“上次成功”：失败时也要让用户看见它确实在检查，而不是停在旧时间上。
     const attemptedAt = state.lastAttemptAt || state.checkedAt
     const time = attemptedAt ? new Date(attemptedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
-    status.textContent = waitingForWindow
+    const fetching = state.jobs?.[preparing.get(selectedSite())]
+    status.textContent = fetching ? `正在读取「${fetching.title || '收藏内容'}」…` : checkOutcome || (waitingForWindow
       ? `${waiting.length} ${unit}待处理${waitAt ? ' · ' + waitAt + ' 起' : ''}`
-      : `${waiting.length ? waiting.length + ' ' + unit + '待处理 · ' : ''}${time ? (paused ? '上次尝试 ' : '') + time + (paused ? '' : ' 检查') : (paused ? '已暂停' : '')}`
+      : `${waiting.length ? waiting.length + ' ' + unit + '待处理 · ' : ''}${time ? (paused ? '上次尝试 ' : '') + time + (paused ? '' : ' 检查') : (paused ? '已暂停' : '')}`)
     if (issue) {
       error.textContent = paused
         ? `${issue}。${retryIssue ? '本次重试失败：' + retryIssue + '。' : ''}已暂停自动检查；先别连续重试，恢复后再点「立即检查」。`
@@ -234,6 +264,7 @@
   async function run(operation) {
     if (working) return
     working = true
+    checkOutcome = ''
     controls()
     const button = operation === 'bind' ? save : operation === 'check' ? check : null
     const oldText = button?.textContent
@@ -245,6 +276,7 @@
       if (!result?.ok) throw Error(result?.error || '后台未响应，请重新加载 CoRead 扩展')
       if (operation === 'bind' || operation === 'unbind') editing = false
       if (operation === 'unbind') { input.value = ''; existing.checked = false }
+      if (operation === 'check') checkOutcome = result.outcome || ''
       paint(result.state)
     } catch (e) { error.textContent = String(e.message || e); error.hidden = false }
     finally {
@@ -258,7 +290,8 @@
   async function selectSite() {
     const version = ++siteVersion
     const siteName = selectedSite()
-    const key = storageKeys[siteName]
+    const [key] = platforms[siteName]
+    checkOutcome = ''
     editing = false
     input.value = ''
     existing.checked = false
@@ -323,14 +356,43 @@
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return
     if (changes[AUTO.KEY]) applyAutoSettings(changes[AUTO.KEY].newValue)
-    const bindingChange = changes[storageKeys[selectedSite()]]
+    const bindingChange = changes[platforms[selectedSite()][0]]
     if (bindingChange) {
       siteVersion++
+      checkOutcome = ''
       paint(bindingChange.newValue)
     }
-    if ((changes.coreadDouyinFavoriteBinding || changes.coreadFavoriteBinding || changes.coreadXhsFavoriteBinding)
-      && typeof refreshVideoHistory === 'function') refreshVideoHistory()
+    let bindingChanged = false
+    for (const [name, [key]] of Object.entries(platforms)) {
+      if (!changes[key]) continue
+      bindings.set(name, changes[key].newValue)
+      bindingChanged = true
+    }
+    if ((bindingChanged || changes[AUTO.KEY]) && typeof paintVideoHistory === 'function') paintVideoHistory()
+    if (bindingChanged && typeof refreshVideoHistory === 'function') void refreshVideoHistory()
   })
+  chrome.runtime.onMessage?.addListener((msg, sender) => {
+    if (msg?.action !== 'coreadFavoritePreparing' || sender.id !== chrome.runtime.id || sender.tab
+      || !Object.hasOwn(platforms, msg.site)) return
+    preparing.set(msg.site, msg.id)
+    if (msg.site === selectedSite()) paint(current)
+    if (typeof paintVideoHistory === 'function') paintVideoHistory()
+  })
+  for (const [name, [key]] of Object.entries(platforms)) {
+    void chrome.storage.local.get(key).then(data => {
+      if (!bindings.has(name)) bindings.set(name, data[key])
+      if (typeof paintVideoHistory === 'function') {
+        paintVideoHistory()
+        if (data[key]) void refreshVideoHistory()
+      }
+    }).catch(() => {})
+    void chrome.runtime.sendMessage({ action: 'coreadFavoriteBinding', operation: 'status', site: name }).then(result => {
+      if (!result?.ok || preparing.has(name)) return
+      preparing.set(name, result.preparingId)
+      if (name === selectedSite()) paint(current)
+      if (typeof paintVideoHistory === 'function') paintVideoHistory()
+    }).catch(() => {})
+  }
   void loadAutoSettings()
   selectSite()
 })()

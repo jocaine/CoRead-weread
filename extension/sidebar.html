@@ -560,8 +560,7 @@ color-scheme: light;
     #free-conv-bar .fc-count[hidden],
     #free-conv-bar .fc-hint[hidden] { display: none !important; }
 
-    #free-conv-overlay,
-    #free-archive-overlay {
+    #free-conv-overlay {
       display: none;
       position: fixed;
       inset: 0;
@@ -570,9 +569,7 @@ color-scheme: light;
       align-items: center;
       justify-content: center;
     }
-    #free-conv-overlay.on,
-    #free-archive-overlay.on { display: flex; }
-    #free-archive-overlay { z-index: 1450; }
+    #free-conv-overlay.on { display: flex; }
     .fcv-panel {
       width: min(360px, 90%);
       max-height: 78%;
@@ -724,6 +721,9 @@ color-scheme: light;
     .fa-opt .fa-opt-main { flex: 1; min-width: 0; }
     .fa-opt .fa-opt-name { display: block; font-size: 13px; font-weight: 600; color: #333; }
     .fa-opt .fa-opt-desc { display: block; font-size: 11px; color: var(--co-text-3); line-height: var(--lh-read); margin-top: 2px; }
+    #free-create-dialog { width: min(360px, 90%); padding: 0; border: 0; border-radius: 12px; color: var(--co-text-1); background: var(--co-canvas); }
+    #free-create-dialog .fa-box { width: auto; }
+    #free-create-dialog::backdrop { background: rgba(0,0,0,.35); }
     .fa-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
     .fa-btn {
       border: 1px solid var(--co-border);
@@ -1265,7 +1265,8 @@ color-scheme: light;
       white-space: pre-wrap;
       word-break: break-word;
     }
-    .msg-assistant { display: flex; justify-content: flex-start; }
+    /* position:relative 给朗读按钮当参照：按钮绝对定位在气泡右侧留白里，不占排版高度。 */
+    .msg-assistant { display: flex; justify-content: flex-start; position: relative; }
     /* 助理气泡中的引用指示条 */
     .msg-assistant.ref-reply { flex-direction: row; align-items: stretch; position: relative; padding-left: 34px; }
     .msg-assistant.ref-reply .bubble {
@@ -1381,6 +1382,7 @@ color-scheme: light;
       background: #fbfcfe;
     }
     .msg-assistant .bubble {
+      position: relative;
       background: var(--co-canvas);
       border: 1px solid var(--co-sep);
       border-radius: 12px 12px 12px 2px;
@@ -1398,21 +1400,32 @@ color-scheme: light;
        否则生成 HTML 里的换行会被当成空白多顶出行高。 */
     .msg-assistant .bubble.md { white-space: normal; }
     /* 助手回复的朗读入口：不常驻，鼠标移到这条回复上或键盘进入时才出现；
-       正在播放时保持可见。朗读过程中真正的“停止”在底部常驻条里，滚多远都够得到。 */
+       正在播放时保持可见。朗读过程中真正的“停止”在底部常驻条里，滚多远都够得到。
+       绝对定位在气泡右下角的外侧、紧挨着气泡右边框，脱离文档流：不占正文宽度，也不改变
+       消息高度，不会把回复多挤出一行。按钮位置固定，不随滚动上下跳；真正和右侧提问跳转条
+       撞上时只把跳转条暂时收起，指针离开气泡（或朗读/批注结束）就恢复（2026-12-17 用户实报）。 */
     .reply-actions {
+      position: absolute;
+      left: calc(100% + 6px);
+      right: auto;
+      bottom: 4px;
+      z-index: 1;
       display: flex;
       justify-content: flex-end;
-      max-height: 0;
-      margin-top: 0;
       opacity: 0;
-      overflow: hidden;
+      pointer-events: none;
       user-select: none;
-      transition: max-height 120ms ease-out, opacity 120ms ease-out, margin-top 120ms ease-out;
+      transition: opacity 120ms ease-out;
     }
     .msg-assistant:hover .reply-actions,
     .msg-assistant:focus-within .reply-actions,
-    .reply-actions:has(.reply-speak[aria-pressed="true"]) { max-height: 40px; margin-top: 8px; opacity: 1; }
-    @media (hover: none) { .reply-actions { max-height: 40px; margin-top: 8px; opacity: 1; } }
+    /* 划线后「添加到对话」浮层开着时也保持可见：鼠标移向浮层会离开本条回复。 */
+    .msg-assistant.reply-comments-open .reply-actions,
+    .msg-assistant:has(.reply-speak[aria-pressed="true"]) .reply-actions { opacity: 1; pointer-events: auto; }
+    @media (hover: none) { .reply-actions { opacity: 1; pointer-events: auto; } }
+    #jump-fab.is-yielding-reply,
+    body:has(.msg-assistant.reply-comments-open) #jump-fab,
+    body:has(.reply-speak[aria-pressed="true"]) #jump-fab { opacity: 0; pointer-events: none; }
     .reply-speak {
       display: inline-flex;
       align-items: center;
@@ -2492,6 +2505,25 @@ color-scheme: light;
       background: var(--co-canvas);
     }
     #no-book-view[hidden] { display: none; }
+    /* 未连接时整块只解释连接问题，不同时引导用户找书或发起代读。 */
+    #no-book-view.is-disconnected > :not(#nb-connection) { display: none !important; }
+    #nb-connection { gap: 12px; }
+    .nb-connection-icon { width: 40px; height: 40px; margin-bottom: 4px; color: var(--co-text-3); }
+    #nb-connection .nb-msg-sub { margin-top: 0; line-height: var(--lh-read); }
+    .nb-connection-help {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      min-height: 36px;
+      padding: 4px 10px;
+      border-radius: 8px;
+      font-size: 13px;
+      color: var(--co-accent-text);
+      text-decoration: none;
+    }
+    .nb-connection-help:hover { background: var(--co-accent-soft); }
+    .nb-connection-help:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    .nb-connection-help svg { width: 14px; height: 14px; }
     /* 页签行（书籍 / 视频）：**必须是这一页的第一个元素**，不能挪到状态卡下面。
        踩过（2026-12）：原先它排在 .nb-head 之后，视频页签又把 .nb-head 整张藏掉，
        于是上面少了 85px、下面所有东西往上一跳 —— 用户看到的就是"点视频页签，
@@ -2875,7 +2907,7 @@ color-scheme: light;
     .nb-favorite-help-copy > p { grid-area: 1 / 1; visibility: hidden; }
     .nb-favorite-help-copy > p[data-active="true"] { visibility: visible; }
     @media (pointer: coarse) {
-      .nb-favorite-actions button, .nb-favorite-help-btn, #nb-favorite-input, #voice-quote-trigger, .nb-favorite-segment span, .segmented-option span, .voice-button, .voice-link, .voice-details summary, .nb-auto-number, .nb-auto-time, .nb-disclosure-summary, .nb-toggle-row { min-height: 44px; }
+      .nb-favorite-actions button, .nb-favorite-help-btn, #nb-favorite-input, .nb-favorite-segment span, .segmented-option span, .voice-button, .voice-link, .voice-details summary, .nb-auto-number, .nb-auto-time, .nb-disclosure-summary, .nb-toggle-row { min-height: 44px; }
       .nb-favorite-summary { min-height: 44px; box-sizing: border-box; }
     }
     @media (prefers-reduced-motion: reduce) {
@@ -2958,6 +2990,26 @@ color-scheme: light;
     /* 按下反馈（HIG：每个控件都要有按下态，不能只有 hover） */
     .nv-del:active { background: rgba(0, 0, 0, .06); }
     .nv-del svg { width: 14px; height: 14px; }
+    /* 失败行的「重试」（2026-12-19）：文本动作，和元信息同一行同一基线、同一层字号；
+       绿色是动作语义（见 docs/color-system.md），不用底色/描边。它排在来源站左边，
+       最右端那格仍留给平时隐身、悬停才出现的删除按钮，两者不抢位。 */
+    .nv-retry {
+      flex: 0 0 auto;
+      border: 0;
+      background: transparent;
+      padding: 0 2px;
+      margin: 0;
+      font: inherit;
+      font-size: 11px;
+      line-height: 16px;
+      color: var(--co-accent-text);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .nv-retry:hover { text-decoration: underline; }
+    .nv-retry:focus-visible { outline: 2px solid var(--co-accent-text); outline-offset: 2px; border-radius: 2px; }
+    .nv-retry:active { opacity: .7; }
+    .nv-retry:disabled { color: var(--co-text-4); cursor: default; text-decoration: none; }
     .nv-dur {
       position: absolute;
       right: 4px;
@@ -3549,6 +3601,19 @@ color-scheme: light;
     }
     .api-input:focus { border-color: var(--co-accent-text); background: var(--co-canvas); }
     .api-input:focus-visible { box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .api-key-clear {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      width: fit-content;
+      margin-top: 6px;
+      font-size: 11px;
+      line-height: 16px;
+      color: var(--co-text-3);
+      cursor: pointer;
+    }
+    .api-key-clear[hidden] { display: none; }
+    .api-key-clear input { margin: 0; accent-color: var(--co-accent-text); }
     .api-err { font-size: 11px; color: var(--co-danger); line-height: 20px; min-height: 15px; margin-bottom: 6px; }
     .api-actions { display: flex; gap: 8px; padding: 0 16px 16px; }
     .api-actions button {
@@ -3582,8 +3647,10 @@ color-scheme: light;
     .tb-panel { display: flex; flex-direction: column; width: min(380px, 92%); overflow: hidden; }
     .tb-panel .api-head { flex-shrink: 0; }
 
-    /* 相处规则弹窗（2026-12）：入口 = 头部「⋯」菜单的「相处规则」。
-       全局生效，不需要先打开一本书或进入对话；列表可删，底部输入走 AI 整理或直接添加。 */
+    /* 相处规则（2026-12）：入口 = 头部「⋯」菜单的「相处规则」。
+       一张自适应面板：壳层用暖灰，规则与试答各是一张同规格的白色圆角卡（同一张面板里的两组内容）。
+       不管侧栏多宽，始终左右并排（规则在左、预览在右）——没有任何把预览掉到下面的档位。
+       窄侧栏只收紧间距与气泡内边距，不改变左右关系。宽窗口时整张面板居中显示。 */
     #agreement-overlay {
       display: none;
       position: fixed;
@@ -3594,41 +3661,147 @@ color-scheme: light;
       justify-content: center;
     }
     #agreement-overlay.on { display: flex; }
-    .ag-panel { width: min(380px, 92%); max-height: min(calc(100vh - 32px), 640px); display: flex; flex-direction: column; overflow: hidden; }
-    .ag-body { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 16px 4px; }
-    .ag-hint { margin: 0 0 10px; font-size: 11px; line-height: 18px; color: var(--co-text-3); }
-    .ag-receipt { margin: 0 0 10px; padding: 7px 9px; border-radius: 8px; background: var(--co-surface); color: var(--co-text-2); font-size: 11px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .ag-sheet {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      background: var(--co-shell);
+      animation: ag-sheet-in 260ms cubic-bezier(.4, 0, .2, 1);
+    }
+    @keyframes ag-sheet-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    @media (min-width: 760px) {
+      .ag-sheet { width: min(880px, calc(100% - 32px)); height: min(720px, calc(100% - 32px)); border-radius: 12px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.28); }
+    }
+    #agreement-overlay.is-reminding .ag-sheet { display: none; }
+
+    .ag-head { flex: none; display: flex; align-items: flex-start; gap: 12px; padding: 16px 16px 12px; }
+    .ag-head-text { flex: 1; min-width: 0; }
+    .ag-title { margin: 0; font-size: 17px; font-weight: 600; line-height: 24px; color: var(--co-text-1); }
+    .ag-subtitle { margin: 2px 0 0; font-size: 12px; line-height: 18px; color: var(--co-text-3); }
+    .ag-done { flex: none; border: none; background: none; color: var(--co-accent-text); font: inherit; font-size: 15px; font-weight: 600; line-height: 24px; padding: 4px 8px; border-radius: 8px; cursor: pointer; transition: background-color 120ms cubic-bezier(.4, 0, .2, 1); }
+    .ag-done:hover { background: var(--co-accent-soft); }
+    .ag-done:active { background: var(--co-accent-border); }
+    .ag-done:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+
+    /* 主内容只有一列：规则卡在上、可折叠的预览披露区在下。默认收起预览，让规则与输入成为主角；
+       规则一改，预览自动展开并按正式流程试答。这是 macOS 设置面板里常见的主内容 + 可展开详情，不再硬塞两栏。 */
+    .ag-content { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; padding: 0 16px 12px; overflow: hidden; }
+    /* 规则是一组内容：一张白底圆角卡装下所有条目；规则多了在卡内滚。 */
+    .ag-rules { flex: 1 1 auto; min-height: 0; overflow-y: auto; background: var(--co-canvas); border-radius: 12px; padding: 12px 16px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06); }
+    .ag-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-height: 18px; margin-bottom: 8px; }
+    .ag-section-title { font-size: 12px; font-weight: 600; line-height: 18px; color: var(--co-text-3); }
+    .ag-count { flex: none; font-size: 11px; line-height: 16px; color: var(--co-text-4); font-variant-numeric: tabular-nums; }
+    .ag-receipt { margin: 0 0 8px; padding: 10px 12px; border-radius: 8px; background: var(--co-surface); color: var(--co-text-2); font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
     .ag-receipt[hidden] { display: none; }
-    .ag-list { display: flex; flex-direction: column; gap: 6px; }
-    .ag-item { display: flex; align-items: flex-start; gap: 8px; padding: 7px 8px 7px 10px; border: 1px solid var(--co-sep); border-radius: 8px; background: var(--co-canvas); }
+    .ag-list { display: flex; flex-direction: column; }
+    .ag-item { display: flex; align-items: flex-start; gap: 8px; padding: 12px 0; }
+    .ag-item + .ag-item { border-top: 1px solid var(--co-sep); }
     .ag-num { flex: none; width: 16px; font-size: 11px; line-height: 20px; color: var(--co-text-4); font-variant-numeric: tabular-nums; }
-    .ag-text { flex: 1; font-size: 12px; line-height: 20px; color: var(--co-text-1); overflow-wrap: anywhere; }
-    .ag-del { flex: none; border: none; background: none; color: var(--co-text-4); font: inherit; font-size: 11px; line-height: 20px; padding: 0 2px; cursor: pointer; border-radius: 4px; }
-    .ag-del:hover { color: var(--co-danger); }
-    .ag-del:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
-    .ag-edit { flex: none; border: none; background: none; color: var(--co-text-4); font: inherit; font-size: 11px; line-height: 20px; padding: 0 2px; cursor: pointer; border-radius: 4px; }
-    .ag-edit:hover { color: var(--co-text-1); }
-    .ag-edit:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
-    .ag-edit-area { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
-    .ag-edit-input { width: 100%; box-sizing: border-box; resize: vertical; min-height: 44px; max-height: 140px; border: 1px solid var(--co-border); border-radius: 6px; padding: 5px 6px; font: inherit; font-size: 12px; line-height: 18px; color: var(--co-text-1); background: var(--co-canvas); outline: none; }
-    .ag-edit-input:focus { border-color: var(--co-accent-text); }
-    .ag-edit-input:focus-visible { box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
-    .ag-edit-actions { display: flex; justify-content: flex-end; gap: 6px; }
-    .ag-edit-save { border: none; border-radius: 6px; padding: 4px 9px; font: inherit; font-size: 11px; cursor: pointer; background: var(--co-accent-text); color: var(--co-canvas); }
+    .ag-text { flex: 1; min-width: 0; font-size: 13px; line-height: 20px; color: var(--co-text-1); overflow-wrap: anywhere; }
+    .ag-edit, .ag-del { flex: none; border: none; background: none; color: var(--co-text-3); font: inherit; font-size: 12px; line-height: 20px; padding: 4px 4px; margin: -4px 0; cursor: pointer; border-radius: 8px; transition: color 120ms cubic-bezier(.4, 0, .2, 1), background-color 120ms cubic-bezier(.4, 0, .2, 1); }
+    .ag-edit:hover { color: var(--co-accent-text); background: var(--co-accent-soft); }
+    .ag-edit:active { color: var(--co-accent-text); background: var(--co-accent-border); }
+    .ag-del:hover { color: var(--co-danger-text); background: var(--co-danger-soft); }
+    .ag-del:active { color: var(--co-danger-text); background: var(--co-danger-soft); }
+    .ag-edit:focus-visible, .ag-del:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    .ag-edit-area { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+    .ag-edit-input { width: 100%; box-sizing: border-box; resize: vertical; min-height: 44px; max-height: 140px; border: 1px solid var(--co-border-strong); border-radius: 8px; padding: 10px 12px; font: inherit; font-size: 13px; line-height: 22px; color: var(--co-text-1); background: var(--co-canvas); outline: none; transition: border-color 120ms cubic-bezier(.4, 0, .2, 1), box-shadow 120ms cubic-bezier(.4, 0, .2, 1); }
+    .ag-edit-input:focus { border-color: var(--co-accent-text); box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .ag-edit-actions { display: flex; justify-content: flex-end; gap: 8px; }
+    .ag-edit-save, .ag-edit-cancel { border-radius: 8px; padding: 6px 12px; font: inherit; font-size: 12px; font-weight: 600; line-height: 18px; cursor: pointer; transition: background-color 120ms cubic-bezier(.4, 0, .2, 1), color 120ms cubic-bezier(.4, 0, .2, 1); }
+    .ag-edit-save { border: none; background: var(--co-accent-text); color: var(--co-on-accent); }
     .ag-edit-save:hover { background: var(--co-accent-solid-hover); }
-    .ag-edit-cancel { border: none; border-radius: 6px; padding: 4px 9px; font: inherit; font-size: 11px; cursor: pointer; background: var(--co-sep); color: var(--co-text-2); }
-    .ag-empty { margin: 18px 0; text-align: center; font-size: 12px; color: var(--co-text-4); }
+    .ag-edit-save:active { box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.18); }
+    .ag-edit-cancel { border: none; background: none; color: var(--co-text-3); }
+    .ag-edit-cancel:hover { background: var(--co-surface); color: var(--co-text-1); }
+    .ag-edit-cancel:active { background: var(--co-sep); }
+    .ag-edit-save:focus-visible, .ag-edit-cancel:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    .ag-empty { margin: 24px 0; text-align: center; font-size: 13px; line-height: 20px; color: var(--co-text-3); }
     .ag-empty[hidden] { display: none; }
-    .ag-compose { flex: none; padding: 10px 16px 14px; border-top: 1px solid var(--co-sep); }
-    .ag-compose textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 52px; max-height: 140px; border: 1px solid var(--co-border); border-radius: 8px; padding: 7px 8px; font: inherit; font-size: 12px; line-height: 18px; color: var(--co-text-1); background: var(--co-surface); outline: none; }
-    .ag-compose textarea:focus { border-color: var(--co-accent-text); background: var(--co-canvas); }
-    .ag-compose textarea:focus-visible { box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
-    .ag-compose-row { display: flex; align-items: center; gap: 8px; margin-top: 7px; }
-    .ag-count { flex: 1; font-size: 11px; color: var(--co-text-4); font-variant-numeric: tabular-nums; }
-    .ag-submit { border: none; border-radius: 8px; padding: 7px 10px; font: inherit; font-size: 12px; cursor: pointer; background: var(--co-accent-text); color: var(--co-canvas); white-space: nowrap; }
-    .ag-submit:hover { background: var(--co-accent-solid-hover); }
-    .ag-submit:disabled { opacity: 0.6; cursor: default; }
-    .ag-err { min-height: 15px; margin-top: 4px; font-size: 11px; line-height: 16px; color: var(--co-danger); }
+
+    /* 效果预览 = macOS 式可折叠披露区：
+       默认只有一行「效果预览 + 状态 + 折叠箭头」，不占对话空间；
+       规则一改，自动展开、状态变「正在试答…」，正式流程答完在这里显示对话；
+       可随时再收起/展开，状态留在那一行上，成功结果由后台保存。 */
+    .ag-preview { flex: none; display: flex; flex-direction: column; overflow: hidden; background: var(--co-canvas); border-radius: 12px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06); }
+    .ag-preview.is-open { flex: 0 0 auto; max-height: calc(100% - 72px); }
+    .ag-pv-toggle { width: 100%; box-sizing: border-box; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border: none; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; border-radius: 12px; transition: background-color 120ms cubic-bezier(.4, 0, .2, 1); }
+    .ag-pv-toggle:hover { background: var(--co-surface-2); }
+    .ag-pv-toggle:active { background: var(--co-surface); }
+    .ag-pv-toggle:focus-visible { outline: 2px solid var(--co-focus); outline-offset: -2px; }
+    .ag-pv-meta { flex: none; display: inline-flex; align-items: center; gap: 8px; }
+    .ag-pv-state { font-size: 11px; line-height: 16px; color: var(--co-text-3); white-space: nowrap; }
+    .ag-pv-state[data-kind="error"] { color: var(--co-danger-text); }
+    .ag-pv-chevron { flex: none; width: 16px; height: 16px; color: var(--co-text-3); transition: transform 180ms cubic-bezier(.4, 0, .2, 1); }
+    .ag-preview.is-open .ag-pv-chevron { transform: rotate(180deg); }
+    .ag-pv-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding: 10px 16px 12px; border-top: 1px solid var(--co-sep); animation: ag-disclosure-in 180ms ease-out; }
+    .ag-pv-body[hidden] { display: none; }
+    @keyframes ag-disclosure-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
+    .ag-pv-dialog { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 2px 0 8px; }
+    .ag-pv-q, .ag-pv-a { margin: 0; padding: 8px 12px; font-size: var(--msg-font-size, 13px); line-height: var(--lh-read, 1.6); white-space: pre-wrap; overflow-wrap: anywhere; }
+    .ag-pv-q { align-self: flex-end; max-width: 88%; background: var(--co-accent-soft); color: var(--co-accent-text); border: 1px solid var(--co-accent-border); border-radius: 12px 12px 2px 12px; }
+    .ag-pv-a { align-self: flex-start; max-width: 92%; background: var(--co-canvas); color: var(--co-text-1); border: 1px solid var(--co-sep); border-radius: 12px 12px 12px 2px; }
+    .ag-pv-a.is-empty, .ag-pv-a.is-busy { color: var(--co-text-3); }
+    .ag-pv-a.is-error { color: var(--co-danger-text); border-color: var(--co-danger); background: var(--co-danger-soft); }
+    .ag-pv-foot-row { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 8px; border-top: 1px solid var(--co-sep); }
+    .ag-pv-foot { flex: 1; min-width: 0; margin: 0; font-size: 11px; line-height: 18px; color: var(--co-text-3); }
+    .ag-pv-retry { flex: none; border: none; background: none; color: var(--co-accent-text); font: inherit; font-size: 12px; font-weight: 600; line-height: 16px; padding: 4px 8px; border-radius: 8px; cursor: pointer; transition: background-color 120ms cubic-bezier(.4, 0, .2, 1); }
+    .ag-pv-retry[hidden] { display: none; }
+    .ag-pv-retry:hover { background: var(--co-accent-soft); }
+    .ag-pv-retry:active { background: var(--co-accent-border); }
+    .ag-pv-retry:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+
+    .ag-compose { flex: none; padding: 12px 16px 16px; border-top: 1px solid var(--co-sep); background: var(--co-shell); }
+    .ag-compose-box { display: flex; align-items: flex-end; gap: 8px; }
+    .ag-compose textarea { flex: 1; min-width: 0; width: auto; box-sizing: border-box; resize: none; min-height: 44px; max-height: 120px; border: 1px solid var(--co-border-strong); border-radius: 8px; padding: 10px 12px; font: inherit; font-size: 13px; line-height: 22px; color: var(--co-text-1); background: var(--co-canvas); outline: none; transition: border-color 120ms cubic-bezier(.4, 0, .2, 1), background-color 120ms cubic-bezier(.4, 0, .2, 1), box-shadow 120ms cubic-bezier(.4, 0, .2, 1); }
+    .ag-compose textarea::placeholder { color: var(--co-text-4); }
+    .ag-compose textarea:focus { border-color: var(--co-accent-text); background: var(--co-canvas); box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .ag-submit { flex: none; height: 44px; border: none; border-radius: 8px; padding: 0 16px; font: inherit; font-size: 13px; font-weight: 600; line-height: 20px; white-space: nowrap; cursor: pointer; background: var(--co-accent-text); color: var(--co-on-accent); transition: background-color 120ms cubic-bezier(.4, 0, .2, 1), opacity 120ms cubic-bezier(.4, 0, .2, 1); }
+    .ag-submit:hover:not(:disabled) { background: var(--co-accent-solid-hover); }
+    .ag-submit:active:not(:disabled) { box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.18); }
+    .ag-submit:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    .ag-submit:disabled { opacity: 0.5; cursor: default; }
+    .ag-helper { margin: 8px 0 0; font-size: 11px; line-height: 18px; color: var(--co-text-3); }
+    .ag-err { margin-top: 8px; font-size: 12px; line-height: 18px; color: var(--co-danger-text); }
+    .ag-err:empty { display: none; }
+
+    /* 又窄又矮时藏起脚注文字，把高度让给刚弹出的试答；出错时「重试」仍在右下角。 */
+    @media (max-width: 479px) and (max-height: 680px) { .ag-pv-foot { display: none; } .ag-pv-foot-row { justify-content: flex-end; } }
+    /* 很矮的窗口里预览展开时，规则卡只留标题条（避免半行文字被裁掉的尴尬）；收起预览即恢复完整列表。 */
+    @media (max-height: 580px) { .ag-content:has(.ag-preview.is-open) .ag-rules { max-height: 42px; overflow: hidden; padding: 8px 16px; } }
+    @media (min-width: 760px) {
+      .ag-head { padding: 20px 20px 12px; }
+      .ag-content { padding: 0 20px 16px; }
+      .ag-compose { padding: 12px 20px 16px; }
+    }
+
+    /* 退出前的提醒：只在本次真的改过规则时出现，短、可返回，不写成第二篇说明书。 */
+    .ag-remind { width: min(360px, calc(100% - 32px)); display: flex; background: var(--co-canvas); border-radius: 12px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.28); overflow: hidden; animation: ag-sheet-in 180ms ease-out; }
+    .ag-remind[hidden] { display: none; }
+    .ag-remind-card { flex: 1; min-width: 0; padding: 20px 20px 16px; }
+    .ag-remind-title { margin: 0 0 8px; font-size: 17px; font-weight: 600; line-height: 24px; color: var(--co-text-1); }
+    .ag-remind-body p { margin: 0 0 8px; font-size: 13px; line-height: 21px; color: var(--co-text-2); }
+    .ag-remind-body p:last-child { margin-bottom: 0; }
+    .ag-remind-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+    .ag-remind-back, .ag-remind-ok { border: none; border-radius: 8px; padding: 8px 16px; font: inherit; font-size: 13px; font-weight: 600; line-height: 20px; cursor: pointer; transition: background-color 120ms cubic-bezier(.4, 0, .2, 1), color 120ms cubic-bezier(.4, 0, .2, 1); }
+    .ag-remind-back { background: none; color: var(--co-text-2); }
+    .ag-remind-back:hover { background: var(--co-surface); color: var(--co-text-1); }
+    .ag-remind-back:active { background: var(--co-sep); }
+    .ag-remind-ok { background: var(--co-accent-text); color: var(--co-on-accent); }
+    .ag-remind-ok:hover { background: var(--co-accent-solid-hover); }
+    .ag-remind-ok:active { box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.18); }
+    .ag-remind-back:focus-visible, .ag-remind-ok:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) {
+      .ag-sheet, .ag-remind, .ag-pv-body { animation: none; }
+      .ag-done, .ag-pv-toggle, .ag-pv-chevron, .ag-edit, .ag-del, .ag-edit-input, .ag-edit-save, .ag-edit-cancel, .ag-compose textarea, .ag-submit, .ag-remind-back, .ag-remind-ok { transition: none; }
+    }
+    @media (pointer: coarse) {
+      .ag-done, .ag-remind-back, .ag-remind-ok, .ag-pv-toggle { min-height: 44px; }
+      .ag-edit, .ag-del { min-width: 44px; min-height: 44px; margin-top: -12px; margin-bottom: -12px; }
+      .ag-edit-save, .ag-edit-cancel { min-height: 44px; }
+    }
 
     /* 译文对照（入口：**只有阅读器顶栏的「译文」**，外加阅读器里翻译完成时自动弹出。
        2026-11 用户定调删掉了「⋯」菜单里那一项：译文对照是"阅读器里那本书"的东西，
@@ -3645,28 +3818,222 @@ color-scheme: light;
     }
     #reader-notes.on { display: flex; }
     #rn-body { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+    /* 工具箱页签：iOS 分段控件式的浮起胶囊。灰底槽 + 白色选中片，靠层级而不是下划线。 */
     .tb-tabs {
       display: flex;
-      gap: 4px;
-      padding: 0 10px;
-      border-bottom: 1px solid var(--co-sep);
+      gap: 2px;
+      margin: 10px 12px 2px;
+      padding: 3px;
+      border-radius: 12px;
+      background: var(--co-surface);
       flex-shrink: 0;
+      overflow-x: auto;
+      overflow-y: hidden;
+      overscroll-behavior-x: contain;
+      scrollbar-width: none;
+      -webkit-tap-highlight-color: transparent;
     }
+    .tb-tabs::-webkit-scrollbar { display: none; width: 0; height: 0; }
     .tb-tab {
+      flex: 1 1 0;
+      min-width: max-content;
+      text-align: center;
       border: none;
-      background: none;
-      padding: 8px 10px;
-      margin-bottom: -1px;
+      border-radius: 8px;
+      background: transparent;
+      padding: 7px 8px;
       font-size: 13px;
+      line-height: var(--lh-ui);
       font-family: inherit;
-      color: var(--co-text-3);
+      font-weight: 400;
+      color: var(--co-text-2);
+      white-space: nowrap;
       cursor: pointer;
-      border-bottom: 2px solid transparent;
+      outline: none;
+      -webkit-tap-highlight-color: transparent;
+      transition: color 120ms cubic-bezier(.4,0,.2,1), background-color 120ms cubic-bezier(.4,0,.2,1), box-shadow 120ms cubic-bezier(.4,0,.2,1);
     }
-    .tb-tab:hover { color: #333; }
-    .tb-tab.on { color: var(--co-accent-text); border-bottom-color: var(--co-accent-text); font-weight: 600; }
+    .tb-tab:hover { color: var(--co-text-1); }
+    .tb-tab:active { background: var(--co-sep); }
+    .tb-tab:focus-visible { box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .tb-tab.on {
+      background: var(--co-canvas);
+      color: var(--co-text-1);
+      font-weight: 600;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, .06);
+    }
+    .tb-tab.on:focus-visible { box-shadow: 0 1px 4px rgba(0, 0, 0, .06), 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    @media (prefers-reduced-motion: reduce) { .tb-tab { transition: none; } }
     .tb-body { min-height: 0; overflow-y: auto; padding: 12px 16px 16px; }
     .tb-page[hidden] { display: none; }
+    /* 工具箱「随身共读」页：iOS 设置式分组。浅灰页底 → 白色内嵌圆角卡 → 细分隔线；
+       三张卡各司其职：控制与状态 / 账号登录 / 代读自动发送。只用语义角色色与既定刻度。 */
+    .tb-page.qq-page {
+      margin: -12px -16px -16px;
+      padding: 20px 16px 24px;
+      background: var(--co-surface);
+      min-height: 100%;
+      box-sizing: border-box;
+    }
+    .qq-hero { padding: 2px 2px 18px; }
+    .qq-hero-title { margin: 0 0 6px; font-size: 17px; font-weight: 700; line-height: var(--lh-tight); letter-spacing: -.01em; color: var(--co-text-1); }
+    .qq-hero-sub { margin: 0; font-size: 13px; line-height: var(--lh-read); color: var(--co-text-3); }
+    .qq-card { background: var(--co-canvas); border-radius: 12px; margin-bottom: 12px; overflow: hidden; box-shadow: 0 1px 4px rgba(0, 0, 0, .06); }
+    .qq-row { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; padding: 0 16px; box-sizing: border-box; }
+    .qq-row + .qq-row::before { content: ''; position: absolute; top: 0; left: 16px; right: 0; height: 1px; background: var(--co-sep); }
+    .qq-row-title { min-width: 0; font-size: 15px; font-weight: 600; line-height: var(--lh-ui); color: var(--co-text-1); }
+    .qq-row-label { font-size: 13px; line-height: var(--lh-ui); color: var(--co-text-1); }
+    .qq-value { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; min-width: 0; max-width: 68%; font-size: 13px; line-height: var(--lh-ui); color: var(--co-text-3); text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+    #qq-state { color: var(--co-text-2); }
+    .qq-toggle-row { min-height: 52px; padding-top: 4px; padding-bottom: 4px; }
+    .qq-page .mode-switch { padding: 0; }
+    .qq-page .mode-switch .ms-state { display: none; }
+    .qq-page .mode-switch .ms-track { width: 42px; height: 24px; border-radius: 12px; }
+    .qq-page .mode-switch .ms-thumb { width: 20px; height: 20px; }
+    .qq-page .mode-switch:focus-visible { outline: none; border-radius: 12px; box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .qq-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--co-text-4); flex-shrink: 0; }
+    .qq-dot[data-state="connected"] { background: var(--co-accent); }
+    .qq-dot[data-state="connecting"] { background: var(--co-warn); }
+    .qq-dot[data-state="error"] { background: var(--co-danger); }
+    .qq-footnote { margin: 8px 4px 20px; font-size: 12px; line-height: var(--lh-read); color: var(--co-text-3); }
+    .qq-card-desc { margin: 4px 0 0; font-size: 12px; line-height: var(--lh-read); color: var(--co-text-3); }
+    .qq-login-head { min-height: 52px; }
+    .qq-login-desc { margin: 0; padding: 0 16px 14px; }
+    .qq-login-badge { flex-shrink: 0; padding: 4px 8px; border-radius: 4px; background: var(--co-surface); color: var(--co-text-3); font-size: 11px; font-weight: 600; line-height: var(--lh-tight); white-space: nowrap; }
+    .qq-login-badge[data-tone="ok"] { background: var(--co-accent-soft); color: var(--co-accent-text); }
+    .qq-login-badge[data-tone="warn"] { background: var(--co-warn-soft); color: var(--co-warn); }
+    .qq-qr-shell { margin: 0 16px; padding: 16px 0 18px; border-top: 1px solid var(--co-sep); text-align: center; }
+    .qq-qr-shell[hidden] { display: none; }
+    .qq-qr { background: #fff; border: 1px solid var(--co-border); border-radius: 12px; padding: 8px; width: 176px; margin: 0 auto 10px; box-sizing: content-box; }
+    .qq-qr[hidden] { display: none; }
+    .qq-qr svg { display: block; width: 176px; height: 176px; }
+    .qq-qr-tip { margin: 0 auto 12px; max-width: 236px; font-size: 12px; line-height: var(--lh-read); color: var(--co-text-3); }
+    .qq-qr-tip[hidden], .qq-qr-actions[hidden] { display: none; }
+    .qq-share-body { padding: 16px; }
+    .qq-share-form { margin-top: 0; }
+    .qq-field-label { display: block; margin: 0 0 6px; font-size: 12px; line-height: var(--lh-ui); color: var(--co-text-2); }
+    .qq-share-row { display: flex; align-items: center; gap: 8px; }
+    .qq-share-row .api-input, .qq-field .api-input { width: 100%; min-width: 0; box-sizing: border-box; padding: 10px 12px; border: 1px solid transparent; border-radius: 8px; background: var(--co-surface); color: var(--co-text-1); font-family: inherit; font-size: 13px; line-height: var(--lh-ui); outline: none; transition: background-color 120ms cubic-bezier(.4,0,.2,1), border-color 120ms cubic-bezier(.4,0,.2,1), box-shadow 120ms cubic-bezier(.4,0,.2,1); }
+    .qq-share-row .api-input { flex: 1; }
+    .qq-share-row .api-input::placeholder, .qq-field .api-input::placeholder { color: var(--co-text-2); opacity: 1; }
+    .qq-share-row .api-input:focus, .qq-field .api-input:focus { background: var(--co-canvas); border-color: var(--co-focus); box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .qq-share-row .api-input:disabled { opacity: 0.5; }
+    .qq-primary, .qq-secondary { appearance: none; border: none; border-radius: 8px; padding: 10px 14px; font-family: inherit; font-size: 13px; font-weight: 600; line-height: var(--lh-ui); cursor: pointer; transition: background-color 120ms cubic-bezier(.4,0,.2,1), opacity 120ms cubic-bezier(.4,0,.2,1); }
+    .qq-primary { background: var(--co-accent); color: var(--co-on-accent); }
+    .qq-primary:hover { opacity: 0.9; }
+    .qq-primary:active { opacity: 0.8; }
+    .qq-secondary { background: var(--co-surface); color: var(--co-text-1); }
+    .qq-secondary:hover { background: var(--co-sep); }
+    .qq-secondary:active { background: var(--co-border); }
+    .qq-primary:disabled, .qq-secondary:disabled { opacity: 0.45; cursor: default; }
+    .qq-primary:focus-visible, .qq-secondary:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .qq-search-btn { appearance: none; flex-shrink: 0; border: 0; border-radius: 8px; padding: 10px 16px; background: var(--co-accent-soft); color: var(--co-accent-text); font-family: inherit; font-size: 13px; font-weight: 600; line-height: var(--lh-ui); cursor: pointer; transition: background-color 120ms cubic-bezier(.4,0,.2,1), opacity 120ms cubic-bezier(.4,0,.2,1); }
+    .qq-search-btn:hover { background: var(--co-accent-border); }
+    .qq-search-btn:active { opacity: 0.7; }
+    .qq-search-btn:disabled { opacity: 0.45; cursor: default; }
+    .qq-search-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .qq-share-hint { margin: 8px 0 0; font-size: 12px; line-height: var(--lh-read); color: var(--co-text-3); overflow-wrap: anywhere; }
+    .qq-share-hint[hidden] { display: none; }
+    .qq-share-hint[data-tone="warn"] { color: var(--co-warn); }
+    .qq-search-results { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--co-sep); }
+    .qq-search-results[hidden], .qq-saved[hidden] { display: none; }
+    .qq-saved { padding: 12px 16px 8px; border-top: 1px solid var(--co-sep); }
+    .qq-subhead { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 4px; padding: 0 2px; font-size: 12px; line-height: var(--lh-ui); color: var(--co-text-3); }
+    #qq-saved-count { font-variant-numeric: tabular-nums; }
+    .qq-recipient-list { margin: 0; }
+    .qq-person { display: flex; align-items: center; gap: 10px; min-height: 56px; padding: 10px 0; box-sizing: border-box; }
+    .qq-person + .qq-person { border-top: 1px solid var(--co-sep); }
+    .qq-person-avatar { display: flex; align-items: center; justify-content: center; flex: 0 0 34px; width: 34px; height: 34px; border-radius: 50%; background: var(--co-surface); color: var(--co-text-2); font-size: 14px; font-weight: 600; line-height: 1; }
+    .qq-person-main { flex: 1 1 auto; min-width: 0; }
+    .qq-person-name { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 15px; font-weight: 600; line-height: var(--lh-ui); color: var(--co-text-1); }
+    .qq-person-name-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .qq-person-tag { flex-shrink: 0; padding: 2px 6px; border-radius: 4px; background: var(--co-accent-soft); color: var(--co-accent-text); font-size: 11px; font-weight: 600; line-height: var(--lh-tight); }
+    .qq-person-tag[data-tone="quiet"] { background: var(--co-surface); color: var(--co-text-3); }
+    .qq-person-meta { display: flex; align-items: center; gap: 6px; min-width: 0; margin-top: 4px; font-size: 12px; line-height: var(--lh-ui); color: var(--co-text-3); font-variant-numeric: tabular-nums; }
+    .qq-person-meta-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .qq-person-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+    .qq-mini { appearance: none; border: 0; border-radius: 6px; background: transparent; color: var(--co-accent-text); padding: 8px 6px; font-family: inherit; font-size: 12px; font-weight: 600; line-height: var(--lh-ui); cursor: pointer; white-space: nowrap; transition: background-color 120ms cubic-bezier(.4,0,.2,1), opacity 120ms cubic-bezier(.4,0,.2,1); }
+    .qq-mini:hover { background: var(--co-accent-soft); }
+    .qq-mini:active { opacity: .7; }
+    .qq-mini[data-tone="quiet"] { color: var(--co-text-3); font-weight: 400; }
+    .qq-mini[data-tone="quiet"]:hover { background: var(--co-surface); color: var(--co-text-1); }
+    .qq-mini:disabled { opacity: .45; cursor: default; }
+    .qq-mini:disabled:hover { background: transparent; }
+    .qq-mini:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .qq-saved-foot { display: flex; justify-content: flex-start; padding: 2px 0 0; }
+    .qq-saved-foot .qq-mini { margin-left: -6px; }
+    .qq-saved-foot .qq-mini[hidden] { display: none; }
+    .qq-empty { margin: 6px 0 4px; font-size: 12px; line-height: var(--lh-read); color: var(--co-text-3); }
+    .qq-format-block { padding: 12px 16px 16px; border-top: 1px solid var(--co-sep); }
+    .qq-format-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .qq-format-label { font-size: 13px; line-height: var(--lh-ui); color: var(--co-text-1); }
+    .qq-format-control { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 9px; background: var(--co-surface); }
+    .qq-format-btn { appearance: none; border: 0; border-radius: 7px; padding: 5px 10px; background: transparent; color: var(--co-text-3); font-family: inherit; font-size: 12px; font-weight: 600; line-height: var(--lh-ui); white-space: nowrap; cursor: pointer; transition: background-color 120ms cubic-bezier(.4,0,.2,1), color 120ms cubic-bezier(.4,0,.2,1), box-shadow 120ms cubic-bezier(.4,0,.2,1), opacity 120ms cubic-bezier(.4,0,.2,1); }
+    .qq-format-btn[aria-pressed="true"] { background: var(--co-canvas); color: var(--co-text-1); box-shadow: 0 1px 3px rgba(0, 0, 0, .10); }
+    .qq-format-btn:disabled { opacity: .45; cursor: default; }
+    .qq-format-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .qq-format-note { margin: 8px 0 0; font-size: 12px; line-height: var(--lh-read); color: var(--co-text-3); }
+    .qq-error { margin: 0 4px 12px; padding: 10px 12px; border-radius: 8px; background: var(--co-warn-soft); color: var(--co-warn); font-size: 12px; line-height: var(--lh-read); }
+    .qq-error[hidden] { display: none; }
+    .qq-advanced { background: var(--co-canvas); border-radius: 12px; overflow: hidden; box-shadow: 0 1px 4px rgba(0, 0, 0, .06); }
+    .qq-advanced > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; list-style: none; cursor: pointer; padding: 14px 16px; border-radius: 12px; font-size: 13px; font-weight: 400; line-height: var(--lh-ui); color: var(--co-text-1); }
+    .qq-advanced > summary::-webkit-details-marker { display: none; }
+    .qq-advanced > summary::after { content: ''; width: 6px; height: 6px; margin: 0 3px 3px 0; border-right: 1.5px solid var(--co-text-3); border-bottom: 1.5px solid var(--co-text-3); transform: rotate(45deg); transition: transform 180ms cubic-bezier(.4,0,.2,1); }
+    .qq-advanced[open] > summary::after { transform: rotate(225deg); margin-bottom: 0; }
+    .qq-advanced > summary:focus-visible { outline: none; box-shadow: inset 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .qq-advanced-body { padding: 0 16px 16px; border-top: 1px solid var(--co-sep); }
+    .qq-advanced-hint { margin: 12px 0 14px; font-size: 12px; line-height: var(--lh-read); color: var(--co-text-3); }
+    .qq-field { margin-bottom: 12px; }
+    .qq-actions { display: flex; gap: 8px; margin-top: 4px; }
+    .qq-actions button { flex: 1; }
+    /* 随身共读（渐进披露）：总开关 → 机器人账号 / 扫码 → 接收代读。侧栏窄，首屏不把后续选项全摊开。 */
+    .qq-start-title { font-size: 17px; line-height: var(--lh-tight); }
+    .qq-start-copy { flex: 1 1 auto; min-width: 0; padding: 12px 0; }
+    .qq-start-summary { margin-top: 4px; font-size: 13px; line-height: var(--lh-read); color: var(--co-text-3); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+    .qq-start-summary[data-tone="warn"] { color: var(--co-warn); }
+    #qq-enabled-content[hidden], .qq-share-card[hidden], .qq-share-panel[hidden], .qq-format-block[hidden], .qq-modal[hidden], .qq-login-badge[hidden], .qq-switch-btn[hidden] { display: none; }
+    .qq-reveal { animation: qq-reveal-in 180ms ease-out; }
+    @keyframes qq-reveal-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+    .qq-account-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 16px 0; }
+    .qq-account-main { flex: 1 1 auto; min-width: 0; }
+    .qq-account-kicker { font-size: 12px; line-height: var(--lh-ui); color: var(--co-text-3); }
+    .qq-account-title { margin-top: 4px; font-size: 17px; font-weight: 600; line-height: var(--lh-tight); color: var(--co-text-1); letter-spacing: .01em; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+    .qq-account-card .qq-login-desc { margin-top: 6px; }
+    .qq-login-desc[data-has-note="true"] { padding-bottom: 6px; }
+    .qq-login-desc[data-tone="conflict"] { color: var(--co-text-2); font-size: 13px; }
+    .qq-account-rule { margin: 0; padding: 0 16px 14px; font-size: 12px; line-height: var(--lh-read); color: var(--co-text-3); }
+    .qq-account-rule[hidden] { display: none; }
+    .qq-account-head .qq-login-badge { align-self: flex-start; margin-top: 1px; }
+    .qq-switch-btn { flex-shrink: 0; padding: 8px 12px; }
+    .qq-share-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; }
+    .qq-share-top .mode-switch { flex-shrink: 0; }
+    .qq-share-toggle { appearance: none; display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border: 0; border-top: 1px solid var(--co-sep); border-radius: 0; background: transparent; color: inherit; font-family: inherit; text-align: left; cursor: pointer; transition: background-color 120ms cubic-bezier(.4,0,.2,1); }
+    .qq-share-toggle:hover { background: var(--co-surface-2); }
+    .qq-share-toggle:active { background: var(--co-surface); }
+    .qq-share-toggle:disabled { cursor: default; }
+    .qq-share-toggle:disabled:hover, .qq-share-toggle:disabled:active { background: transparent; }
+    .qq-share-toggle:disabled .qq-share-action { color: var(--co-text-3); font-weight: 400; }
+    .qq-share-toggle:focus-visible { outline: none; box-shadow: inset 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .qq-share-head { display: flex; flex: 1 1 auto; flex-direction: column; gap: 4px; min-width: 0; }
+    .qq-share-title { font-size: 15px; font-weight: 600; line-height: var(--lh-ui); color: var(--co-text-1); }
+    .qq-share-more-text { flex: 1 1 auto; min-width: 0; font-size: 13px; line-height: var(--lh-read); color: var(--co-text-2); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+    .qq-share-summary { font-size: 13px; line-height: var(--lh-read); color: var(--co-text-3); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+    .qq-share-action { display: inline-flex; flex-shrink: 0; align-items: center; gap: 4px; color: var(--co-accent-text); font-size: 13px; font-weight: 600; line-height: var(--lh-ui); }
+    .qq-disclosure-chevron { display: block; width: 6px; height: 6px; margin: 0 2px 0 0; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform 180ms cubic-bezier(.4,0,.2,1); }
+    .qq-share-toggle[aria-expanded="true"] .qq-disclosure-chevron { transform: rotate(45deg); }
+    .qq-share-panel { border-top: 1px solid var(--co-sep); }
+    .qq-modal { position: fixed; inset: 0; z-index: 90; display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
+    .qq-modal-scrim { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.28); }
+    .qq-modal-card { position: relative; width: min(320px, 100%); padding: 20px; border-radius: 12px; background: var(--co-canvas); box-sizing: border-box; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.28); animation: qq-sheet-in 180ms ease-out; }
+    .qq-modal-title { margin: 0 0 10px; font-size: 17px; font-weight: 700; line-height: var(--lh-tight); color: var(--co-text-1); }
+    .qq-modal-desc { margin: 0 0 10px; font-size: 13px; line-height: var(--lh-read); color: var(--co-text-2); }
+    .qq-modal-desc strong { font-weight: 600; color: var(--co-text-1); font-variant-numeric: tabular-nums; }
+    .qq-modal-actions { display: flex; gap: 8px; margin-top: 16px; }
+    .qq-modal-actions button { flex: 1; min-height: 44px; }
+    @keyframes qq-sheet-in { from { opacity: 0; transform: translateY(6px) scale(.99); } to { opacity: 1; transform: none; } }
+    @media (prefers-reduced-motion: reduce) { .qq-primary, .qq-secondary, .qq-mini, .qq-search-btn, .qq-format-btn, .qq-advanced > summary::after, .tb-tab, .qq-share-row .api-input, .qq-field .api-input { transition: none; } }
+    @media (prefers-reduced-motion: reduce) { .qq-reveal, .qq-modal-card { animation: none; } .qq-share-toggle, .qq-disclosure-chevron { transition: none; } }
+    @media (pointer: coarse) { .qq-row { min-height: 44px; } .qq-primary, .qq-secondary, .qq-mini, .qq-search-btn { min-height: 44px; } .qq-person { min-height: 56px; } .qq-format-btn { min-height: 36px; } }
     .tr-act {
       display: flex;
       align-items: center;
@@ -3704,32 +4071,6 @@ color-scheme: light;
       white-space: nowrap;
       max-width: 62%;
     }
-    .tr-warn {
-      font-size: 11px;
-      color: var(--co-warn);
-      background: #fffaf0;
-      border: 1px solid var(--co-warn-soft);
-      border-radius: 8px;
-      padding: 8px;
-      line-height: var(--lh-read);
-      margin-bottom: 10px;
-      word-break: break-all;
-    }
-    .tr-warn[hidden] { display: none; }
-    .tr-grant {
-      display: block;
-      width: 100%;
-      margin-top: 6px;
-      border: none;
-      border-radius: 8px;
-      background: var(--co-warn);
-      color: var(--co-canvas);
-      padding: 6px 0;
-      font-size: 12px;
-      font-family: inherit;
-      cursor: pointer;
-    }
-    .tr-grant:hover { background: #a1750a; }
     .tr-actions { display: flex; gap: 8px; margin-bottom: 4px; }
     .tr-actions button {
       flex: 1;
@@ -3842,6 +4183,28 @@ color-scheme: light;
     #reading-onward-start:disabled { cursor: default; }
     #reading-start { background: var(--co-accent); border-color: var(--co-accent-text); color: var(--co-canvas); }
     .reading-actions button:disabled { opacity: .5; cursor: wait; }
+
+    /* ── 对话很久没继续 → 收口提醒（7 天到期，全局弹窗每周最多一次）── */
+                .ib-btn { border:1px solid var(--co-border-strong); background:var(--co-canvas); color:var(--co-text-2); border-radius:8px; padding:4px 10px; font:inherit; font-size:12px; line-height:1.6; cursor:pointer; transition:background 120ms, border-color 120ms; }
+    .ib-btn:hover { border-color:var(--co-text-4); }
+    .ib-btn:active { background:var(--co-surface); }
+    .ib-btn:focus-visible { outline:none; border-color:var(--co-focus); box-shadow:0 0 0 3px rgba(10,125,67,.18); }
+    .ib-btn.ib-ok { background:var(--co-accent); border-color:var(--co-accent); color:var(--co-on-accent); font-weight:600; }
+    #idle-overlay { display:none; position:fixed; inset:0; background:rgba(0,0,0,.35); z-index:1500; align-items:center; justify-content:center; }
+    #idle-overlay.on { display:flex; }
+    .idle-box { width:min(360px,90%); max-height:78vh; overflow:auto; background:var(--co-canvas); border-radius:12px; padding:14px 16px 12px; box-shadow:0 6px 24px rgba(0,0,0,.18); }
+    .idle-title { font-size:17px; font-weight:700; color:var(--co-text-1); line-height:1.4; }
+    .idle-desc { margin:6px 0 10px; font-size:13px; color:var(--co-text-2); line-height:1.6; }
+    .idle-list { display:flex; flex-direction:column; gap:6px; margin-bottom:10px; }
+    .idle-row { display:flex; align-items:flex-start; gap:8px; padding:8px 10px; border:1px solid var(--co-sep); border-radius:8px; cursor:pointer; transition:background 120ms, border-color 120ms; }
+    .idle-row:hover { border-color:var(--co-border); background:var(--co-surface); }
+    .idle-row input { margin:2px 0 0; flex:0 0 auto; accent-color:var(--co-accent-text); }
+    .idle-row-main { flex:1; min-width:0; }
+    .idle-row-title { display:block; font-size:13px; font-weight:600; color:var(--co-text-1); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .idle-row-meta { display:block; font-size:11px; color:var(--co-text-3); line-height:1.6; margin-top:2px; }
+    .idle-note { font-size:11px; color:var(--co-text-3); line-height:1.6; margin-top:8px; }
+    .idle-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:12px; }
+    @media (prefers-reduced-motion: reduce) { .ib-btn, .idle-row { transition:none; } }
   </style>
   <link rel="stylesheet" href="speech-ui.css">
 </head>
@@ -3864,7 +4227,6 @@ color-scheme: light;
     </button>
     <span class="title" id="current-book"><em>We read to know we are not alone.</em></span>
     <span id="dot" title="CoRead 本机服务连接状态"></span>
-    <a id="desktop-setup" href="setup.html" target="_blank" hidden>连接 CoRead</a>
     <button class="mode-switch" id="free-switch" role="switch" aria-checked="false"
             title="阅读模式 / 自由模式：阅读模式跟着当前打开的书或视频，自由模式为临时讨论，不写入会意图">
       <span class="ms-state">阅读</span>
@@ -3892,9 +4254,17 @@ color-scheme: light;
       </div>
       <!-- 相处规则（2026-12）：把原先藏在斜杠菜单里的 /相处 提到「⋯」菜单，行为一致——
            落成输入框里的命令块，接着打要求；单独回车 = 列出全部规则。 -->
-      <div class="mm-item" role="menuitem" tabindex="0" id="mm-agreement" title="相处规则：点开后直接说你的要求（AI 会整理成条目、合并重复、报告冲突）；只想看清单就直接回车">
+      <!-- 2026-12-19：按用户要求先把这个入口藏起来（加 hidden）。面板、接口和后台逻辑都保留，
+           以后要恢复只需去掉本行的 hidden。 -->
+      <div class="mm-item" role="menuitem" tabindex="0" id="mm-agreement" hidden title="相处规则：点开后直接说你的要求（AI 会整理成条目、合并重复、报告冲突）；只想看清单就直接回车">
         <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-rules"></use></svg></span><span class="mm-name">相处规则</span>
 
+      </div>
+      <!-- 收口进知识库（2026-12）：一场对话只用一次的动作，不常驻界面——放「⋯」菜单。
+           不点也没关系：这场对话超过 7 天没继续，系统会提醒；再拖 7 天自动整理。 -->
+      <div class="mm-item" role="menuitem" tabindex="0" id="mm-consolidate" title="把读书讨论整理进知识库">
+        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-target"></use></svg></span><span class="mm-name">归档对话知识点</span>
+        <span class="mm-desc" id="mm-consolidate-desc">整理读书讨论</span>
       </div>
       <!-- 「📖 译文对照」入口已删（2026-11 用户定调）：译文对照是**阅读器里那本书**的东西，
            入口只留阅读器顶栏的「译文」一处——两个入口两套说法，用户还得猜哪个是新的。
@@ -3948,6 +4318,12 @@ color-scheme: light;
        网页阅读源卡片（AI-021，常驻底部）。显示 / 隐藏与书单渲染见
        sidebar.js renderNoBookView / renderNoBookList。 -->
   <div id="no-book-view" hidden>
+    <div id="nb-connection" class="nb-msg" hidden>
+      <svg class="nb-connection-icon" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="6" width="22" height="16" rx="2.5"/><path d="M12 27h8M16 22v5"/></svg>
+      <div class="nb-msg-title">尚未连接 CoRead</div>
+      <div class="nb-msg-sub">启动电脑上的 CoRead，即可开始共读。<br>启动后会自动连接。</div>
+      <a class="nb-connection-help" href="setup.html" target="_blank" rel="noopener">连接帮助<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg></a>
+    </div>
     <!-- 两枚图标各写一遍：状态卡 / 空态（sidebar.js 的消息里）都用 <use> 引
          · nb-book-glyph —— 书本，讲"书"的地方用
          · nb-video-glyph —— 电视 + 播放三角，讲"视频"的地方用（以前视频空态借的是书本图标，
@@ -4063,14 +4439,14 @@ color-scheme: light;
   <div id="free-conv-bar" hidden>
     <button class="fc-cur" id="fc-cur" title="切换 / 新建自由对话">
       <span class="fc-dot"></span>
-      <span class="fc-title" id="fc-title">新对话</span>
+      <span class="fc-title" id="fc-title">选择对话</span>
       <span class="fc-count" id="fc-count" hidden></span>
       <span class="fc-caret">▾</span>
     </button>
     <button class="fc-btn fc-new" id="fc-new" title="新建对话：开启独立的讨论上下文，与当前对话互不影响">＋ 新对话</button>
-    <button class="fc-btn fc-archive" id="fc-archive" title="归档本对话：可选择保存记忆、收口进会意图；归档后对话与消息一并删除">⤓ 归档</button>
-    <div class="fc-hint" id="fc-hint" hidden></div>
+    <!-- 归档/收口不再常驻在这里：一场只用一次的动作收进右上角「⋯」菜单的「收口进知识库」。 -->
   </div>
+  <!-- 很久没继续的对话：只在"已到期"时出现的一次性提示（不是常驻按钮） -->
 
   <!-- 会意图引导（2026-10-20）：教程 PDF 里不讲会意图（用户定调），所以这段由程序在
        **恰当的时机**给——用户第一个知识点节点自然产生的那一刻（sidebar.js 的
@@ -4155,10 +4531,6 @@ color-scheme: light;
         <span class="cmd-name">/收口</span>
         <span class="cmd-desc">收口本书讨论（读完时手动执行）</span>
       </div>
-      <div class="cmd-item" data-cmd="/归档" data-when="free" title="归档当前自由对话：可选择保存记忆、收口进会意图" hidden>
-        <span class="cmd-name">/归档</span>
-        <span class="cmd-desc">归档当前自由对话（保存记忆 / 收口进会意图）</span>
-      </div>
     </div>
     <button id="attach-btn" title="上传文本附件（.md / .txt）：内容读入本次讨论，不留存原文件">📎</button>
     <input type="file" id="file-input" accept=".md,.markdown,.txt,.text" hidden>
@@ -4192,7 +4564,7 @@ color-scheme: light;
         <span class="fcv-title">自由对话</span>
         <button class="fcv-close" id="fcv-close-btn" title="关闭">✕</button>
       </div>
-      <div class="fcv-hint">每个对话有独立的消息、引用与讨论栈；归档时可选择是否保存记忆、是否收口进会意图。</div>
+      <div class="fcv-hint">普通对话会保留原文。无痕对话仅在当前侧栏中可见。</div>
       <div class="fcv-list" id="fcv-list"></div>
       <div class="fcv-msg" id="fcv-empty" hidden>暂无自由对话</div>
       <div class="fcv-arch" id="fcv-arch-wrap" hidden>
@@ -4241,28 +4613,31 @@ color-scheme: light;
        这类产物"——**默认都勾上**（归档默认就把这场对话完整走一遍正常程序），可以取消
        （取消只对这一次生效；下次打开沿用上次的选择，见 sidebar.js loadArchivePref）。
        勾上 = 按读书模式那套正常程序走完整链路，不是"压成一个节点"。 -->
-  <div id="free-archive-overlay">
-    <div class="fa-box">
-      <div class="fa-title">归档自由对话</div>
-      <div class="fa-conv" id="fa-conv"></div>
-      <div class="fa-desc">归档后对话与消息将<strong>一并删除</strong>，不可恢复。以下两项<strong>默认勾选</strong>，不需要留痕时取消即可：</div>
-      <label class="fa-opt" for="fa-memory">
-        <input type="checkbox" id="fa-memory">
-        <span class="fa-opt-main">
-          <span class="fa-opt-name">保存记忆</span>
-          <span class="fa-opt-desc">将这场对话中关于你自己的内容（你的处境、你在做的事、你关心什么）合并进长期画像，此后每次共读都会带上</span>
-        </span>
-      </label>
-      <label class="fa-opt" for="fa-graph">
-        <input type="checkbox" id="fa-graph">
-        <span class="fa-opt-main">
-          <span class="fa-opt-name">收口进会意图</span>
-          <span class="fa-opt-desc">按阅读模式的收口流程：切分并归纳讨论、派生知识点节点、建立引用边与衍生边，写入会意图后可被引用解析命中</span>
-        </span>
+  <!-- 收口确认（2026-12 简化）：不再让用户勾"保存记忆 / 收口进会意图"——两项都直接做。
+       这里只说清两件事：会留下什么（知识点 + 关于你的事），会失去什么（对话原文）。 -->
+  <dialog id="free-create-dialog" aria-labelledby="free-create-title">
+    <form method="dialog" class="fa-box" id="free-create-form">
+      <div class="fa-title" id="free-create-title">新建自由对话</div>
+      <label class="fa-opt"><input type="checkbox" id="free-create-incognito">
+        <span class="fa-opt-main"><span class="fa-opt-name">无痕模式</span>
+        <span class="fa-opt-desc">这场对话不会写入 CoRead 的聊天记录或知识库。关闭侧栏后，内容会消失。消息仍会发送给你配置的对话模型。</span></span>
       </label>
       <div class="fa-actions">
-        <button class="fa-btn" id="fa-cancel">取消</button>
-        <button class="fa-btn fa-ok" id="fa-ok">归档并删除</button>
+        <button type="button" class="fa-btn" id="free-create-cancel">取消</button>
+        <button type="submit" class="fa-btn" id="free-create-ok">创建</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="idle-overlay" role="dialog" aria-modal="true" aria-labelledby="idle-title">
+    <div class="idle-box">
+      <div class="idle-title" id="idle-title">这几场对话很久没继续了</div>
+      <div class="idle-desc" id="idle-desc">超过 7 天没再打开的对话，系统会把里面聊过的内容整理成知识点存进知识库，以后提问时还能用上，不会白白忘掉。到时会先问你；一直没人管，才会自动整理。正在聊的对话不会动。你也可以现在就整理。</div>
+      <div class="idle-list" id="idle-list"></div>
+      <div class="idle-note" id="idle-note">不用手动收口：只有很久没用的对话才会自动整理。</div>
+      <div class="idle-actions">
+        <button class="fa-btn" id="idle-later" type="button">先放着</button>
+        <button class="fa-btn fa-ok" id="idle-ok" type="button">现在整理</button>
       </div>
     </div>
   </div>
@@ -4329,6 +4704,7 @@ color-scheme: light;
                target="_blank" rel="noopener noreferrer">没有 API Key？去 DeepSeek 申请</a>
           </div>
           <input type="password" class="api-input" id="api-key" dir="ltr" placeholder="sk-…" autocomplete="off" spellcheck="false">
+          <label class="api-key-clear" id="api-key-clear-wrap" hidden><input type="checkbox" id="api-key-clear">清除已保存的 Key</label>
         </div>
         <div class="api-field">
           <label class="api-label" for="api-model">模型</label>
@@ -4368,6 +4744,7 @@ color-scheme: light;
           <div class="api-field">
             <label class="api-label" for="tts-key">API Key</label>
             <input type="password" class="api-input" id="tts-key" dir="ltr" placeholder="沿用对话模型的 Key" autocomplete="off" spellcheck="false">
+            <label class="api-key-clear" id="tts-key-clear-wrap" hidden><input type="checkbox" id="tts-key-clear">清除自定义 Key</label>
           </div>
           <div class="api-field">
             <label class="api-label" for="tts-model">模型</label>
@@ -4394,6 +4771,7 @@ color-scheme: light;
             <label class="api-label" for="vision-key">API Key</label>
             <input type="password" class="api-input" id="vision-key" dir="ltr"
                    placeholder="沿用对话模型的 Key" autocomplete="off" spellcheck="false">
+            <label class="api-key-clear" id="vision-key-clear-wrap" hidden><input type="checkbox" id="vision-key-clear">清除自定义 Key</label>
           </div>
           <div class="api-field">
             <label class="api-label" for="vision-model">模型</label>
@@ -4472,8 +4850,12 @@ color-scheme: light;
         <button class="api-close" id="tb-close-btn" title="关闭">✕</button>
       </div>
       <div class="tb-tabs" id="tb-tabs">
-        <button class="tb-tab on" data-tab="translate" aria-pressed="true">翻译</button>
-        <button class="tb-tab" data-tab="reading" aria-pressed="false">自动代读</button>
+        <!-- 2026-12-19 按产品重要度排序：先讲 CoRead 独有的「代读 + 随身续聊」，
+             再放通用能力（翻译 / 语音输入），最后才是设置一次就不再动的快捷键。
+             默认选中第一项「自动代读」。 -->
+        <button class="tb-tab on" data-tab="reading" aria-pressed="true">自动代读</button>
+        <button class="tb-tab" data-tab="qq" aria-pressed="false">随身共读</button>
+        <button class="tb-tab" data-tab="translate" aria-pressed="false">翻译</button>
         <button class="tb-tab" data-tab="voice" aria-pressed="false">语音输入</button>
         <button class="tb-tab" data-tab="shortcuts" aria-pressed="false">快捷键</button>
       </div>
@@ -4488,7 +4870,7 @@ color-scheme: light;
               <span class="ms-state act" id="tr-enable-on">启用</span>
             </button>
           </div>
-          <div class="api-hint">框选屏幕区域，或按快捷键翻译选中的文字。模型与 Key 在「模型 API 配置 → 翻译与识图」里。</div>
+          <div class="api-hint">框选屏幕区域，或按快捷键翻译选中的文字。</div>
           <button class="tr-act" id="tr-region-btn">框选翻译<span class="tr-key" id="tr-key-region">Alt+S</span></button>
           <button class="tr-act" id="tr-selection-btn">划词翻译<span class="tr-key" id="tr-key-selection">Alt+T</span></button>
           <!-- 最近一次翻译的诊断：放在动作按钮正下方，不用滚动就能看到 -->
@@ -4500,7 +4882,6 @@ color-scheme: light;
               <button class="tr-link" id="tr-clear-btn">清除</button>
             </span>
           </div>
-          <div class="tr-warn" id="tr-grant-warn" hidden>尚未授权访问模型域名 <span id="tr-origin"></span>，翻译请求将被浏览器拦截。<button class="tr-grant" id="tr-grant-btn">授权访问模型域名</button></div>
           <div class="api-err" id="tr-err"></div>
           <div class="tr-actions">
             <button id="tr-test-btn">测试连接</button>
@@ -4607,7 +4988,6 @@ color-scheme: light;
             <div class="tr-enable-row">
               <span class="tr-enable-label">懒人模式</span>
               <button class="mode-switch" id="voice-lazy" role="switch" aria-checked="false"
-                      aria-controls="voice-dependent"
                       title="开启后自动发送识别结果并朗读回答；关闭时文字只进输入框">
                 <span class="ms-state" id="voice-lazy-off">关</span>
                 <span class="ms-track"><span class="ms-thumb"></span></span>
@@ -4615,17 +4995,6 @@ color-scheme: light;
               </button>
             </div>
             <p class="api-hint voice-summary">开启后自动发送并朗读回答；关闭时识别结果只停在输入框。</p>
-            <div class="voice-dependent" id="voice-dependent" aria-hidden="true" inert>
-              <div class="voice-dependent-inner">
-                <div class="voice-dependent-card">
-                  <p class="voice-label" id="voice-quote-trigger-label">自动划线口令</p>
-                  <input type="text" class="api-input" id="voice-quote-trigger" maxlength="60"
-                         autocomplete="off" spellcheck="false" placeholder="划一下"
-                         aria-labelledby="voice-quote-trigger-label" aria-describedby="voice-quote-trigger-note">
-                  <p class="voice-note" id="voice-quote-trigger-note">语音里说到它，才会在自带的 PDF 阅读器里自动引用原文。多个用逗号分隔；留空关闭。</p>
-                </div>
-              </div>
-            </div>
           </section>
           <section class="voice-section">
             <h3 class="voice-section-title">语音输入</h3>
@@ -4683,33 +5052,206 @@ color-scheme: light;
           <div class="tr-warn" id="sc-voice-warn" role="status" hidden></div>
           <div class="api-hint">语音输入可在 Chrome 后台使用；其余快捷键仅在 Chrome 内生效。</div>
         </div>
+        <div class="tb-page qq-page" data-page="qq" hidden>
+          <header class="qq-hero">
+            <h2 class="qq-hero-title">随身共读</h2>
+            <p class="qq-hero-sub">在手机 QQ 里继续和 CoRead 对话，也能把完成的代读送到你手里。</p>
+          </header>
+
+          <section class="qq-card qq-start-card" aria-label="随身共读">
+            <div class="qq-row qq-toggle-row">
+              <div class="qq-start-copy">
+                <div class="qq-row-title qq-start-title">随身共读</div>
+                <div class="qq-start-summary" id="qq-start-summary" role="status">开启后，在手机 QQ 里继续和 CoRead 对话。</div>
+              </div>
+              <button class="mode-switch" id="qq-enable" type="button" role="switch" aria-checked="false" aria-label="启用随身共读" title="开启或关闭随身共读">
+                <span class="ms-state act" id="qq-enable-off">关</span>
+                <span class="ms-track"><span class="ms-thumb"></span></span>
+                <span class="ms-state" id="qq-enable-on">开</span>
+              </button>
+            </div>
+          </section>
+
+          <p class="qq-error" id="qq-err" role="status" hidden></p>
+
+          <!-- 渐进披露：关闭时只留总开关。打开并真正需要时才依次出现账号、登录、接收设置。 -->
+          <div id="qq-enabled-content" class="qq-reveal" hidden>
+            <section class="qq-card qq-account-card" id="qq-account-card" aria-labelledby="qq-account-title">
+              <div class="qq-account-head">
+                <div class="qq-account-main">
+                  <div class="qq-account-kicker">机器人 QQ</div>
+                  <div class="qq-account-title" id="qq-account-title">正在准备…</div>
+                </div>
+                <span class="qq-login-badge" id="qq-login-state" role="status">正在启动…</span>
+                <button class="qq-secondary qq-switch-btn" id="qq-switch-account" type="button" aria-haspopup="dialog" aria-controls="qq-switch-dialog" hidden>切换账号</button>
+              </div>
+              <p class="qq-card-desc qq-login-desc" id="qq-login-desc">正在启动本机的 QQ 组件，稍等片刻。</p>
+              <p class="qq-account-rule" id="qq-account-rule" hidden></p>
+              <div class="qq-qr-shell" id="qq-qr-shell" hidden>
+                <div class="qq-qr" id="qq-qr" hidden></div>
+                <p class="qq-qr-tip" id="qq-qr-tip" hidden>打开手机 QQ 扫一扫，登录这个机器人专用账号。</p>
+                <div class="qq-qr-actions" id="qq-qr-actions" hidden>
+                  <button class="qq-secondary" id="qq-qr-refresh" type="button">刷新二维码</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="qq-card qq-share-card" id="qq-share-card" aria-labelledby="qq-share-title" hidden>
+              <div class="qq-share-top">
+                <div class="qq-share-head">
+                  <span class="qq-share-title" id="qq-share-title">把代读发到 QQ</span>
+                  <span class="qq-share-summary" id="qq-share-summary">先选择接收人，再开启自动发送。</span>
+                </div>
+                <button class="mode-switch" id="qq-autosend-toggle" type="button" role="switch" aria-checked="false" aria-label="自动发送代读结果" title="控制是否自动发送新完成的代读">
+                  <span class="ms-state act" id="qq-autosend-off">关</span>
+                  <span class="ms-track"><span class="ms-thumb"></span></span>
+                  <span class="ms-state" id="qq-autosend-on">开</span>
+                </button>
+              </div>
+              <button class="qq-share-toggle" id="qq-share-toggle" type="button" aria-expanded="false" aria-controls="qq-share-panel">
+                <span class="qq-share-more-text" id="qq-share-more-text">选择接收人和发送格式</span>
+                <span class="qq-share-action"><span id="qq-share-toggle-label">设置</span><span class="qq-disclosure-chevron" aria-hidden="true"></span></span>
+              </button>
+              <div class="qq-share-panel" id="qq-share-panel" hidden>
+                <div class="qq-share-body">
+                  <div class="qq-share-form">
+                    <div class="qq-share-row">
+                      <input class="api-input" type="text" id="qq-share-qq" placeholder="搜索 QQ 号、昵称或备注" autocomplete="off" spellcheck="false" enterkeyhint="search" aria-label="查找机器人好友" aria-describedby="qq-share-hint">
+                      <button class="qq-search-btn" id="qq-share-save" type="button">搜索</button>
+                    </div>
+                    <p class="qq-share-hint" id="qq-share-hint" role="status" hidden></p>
+                  </div>
+                  <div class="qq-search-results" id="qq-search-results" hidden></div>
+                </div>
+                <div class="qq-saved" id="qq-saved" hidden>
+                  <div class="qq-subhead"><span>接收账号</span><span id="qq-saved-count"></span></div>
+                  <div class="qq-recipient-list" id="qq-share-list"></div>
+                </div>
+                <div class="qq-format-block" id="qq-format-block" hidden>
+                  <div class="qq-format-line">
+                    <span class="qq-format-label" id="qq-format-label">发送格式</span>
+                    <div class="qq-format-control" role="group" aria-labelledby="qq-format-label">
+                      <button class="qq-format-btn" type="button" data-qq-format="pdf" aria-pressed="true">PDF</button>
+                      <button class="qq-format-btn" type="button" data-qq-format="html" aria-pressed="false">网页 HTML</button>
+                    </div>
+                  </div>
+                  <p class="qq-format-note" id="qq-format-note">PDF 打开更快，网页版可看原文、换外观。</p>
+                </div>
+              </div>
+            </section>
+
+            <details class="qq-advanced" id="qq-advanced">
+              <summary>高级连接设置</summary>
+              <div class="qq-advanced-body">
+                <p class="qq-advanced-hint">通常无需改动，仅在排查本机连接时使用。</p>
+                <div class="qq-field">
+                  <label class="qq-field-label" for="qq-ws-url">本机地址</label>
+                  <input class="api-input" type="text" id="qq-ws-url" placeholder="ws://127.0.0.1:3001" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="qq-field">
+                  <label class="qq-field-label" for="qq-token">访问令牌</label>
+                  <input class="api-input" type="password" id="qq-token" placeholder="未设置" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="qq-field">
+                  <label class="qq-field-label" for="qq-wait">最长等待时间（秒）</label>
+                  <input class="api-input" type="number" id="qq-wait" min="30" max="1800" step="1" inputmode="numeric">
+                </div>
+                <div class="qq-actions">
+                  <button class="qq-primary" type="button" id="qq-save-btn">保存并重连</button>
+                  <button class="qq-secondary" type="button" id="qq-refresh-btn">刷新状态</button>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <!-- 切换账号确认：不把唯一入口藏进高级设置。确认后旧号退出，新号扫码；自动发送先暂停。 -->
+          <div class="qq-modal" id="qq-switch-dialog" role="dialog" aria-modal="true" aria-labelledby="qq-switch-title" aria-describedby="qq-switch-desc" hidden>
+            <div class="qq-modal-scrim" id="qq-switch-scrim"></div>
+            <div class="qq-modal-card">
+              <h3 class="qq-modal-title" id="qq-switch-title">切换机器人 QQ？</h3>
+              <p class="qq-modal-desc" id="qq-switch-desc">当前机器人 <strong id="qq-switch-current">这个账号</strong> 会退出登录，自动发送也会先暂停。</p>
+              <p class="qq-modal-desc">接下来用另一个 QQ 扫码登录。已保存的接收人会保留，请在新账号里确认接收人，再打开自动发送开关。</p>
+              <div class="qq-modal-actions">
+                <button class="qq-secondary" id="qq-switch-cancel" type="button">取消</button>
+                <button class="qq-primary" id="qq-switch-confirm" type="button">退出并切换</button>
+              </div>
+            </div>
+          </div>
+        </div>        </div>
+        </div>
       </div>
     </div>
   </div>
 
-  <!-- 相处规则弹窗（2026-12）：入口 = 头部「⋯」菜单的「相处规则」。
-       列表与增删来自本机接收端 /agreement*（规则文件 data/profile/agreement.md）。
-       新增只能走 AI 整理（与旧 /相处 同一套提示词，防重复/冲突/说不清）；
-       已整理好的条目可以逐条编辑或删除。 -->
+  <!-- 相处规则（2026-12）：入口 = 头部「⋯」菜单的「相处规则」。
+       一张自适应面板：主内容是一列规则卡 + 底部可折叠的预览披露区（默认收起）。
+       规则读写走本机 /agreement*；新增由 AI 整理；预览只试答、不写任何对话。 -->
   <div id="agreement-overlay">
-    <div class="api-panel ag-panel" role="dialog" aria-modal="true" aria-labelledby="ag-title">
-      <div class="api-head">
-        <span class="api-title" id="ag-title">相处规则</span>
-        <button type="button" class="api-close" id="ag-close-btn" title="关闭">✕</button>
-      </div>
-      <div class="ag-body">
-        <p class="ag-hint">新增规则先交给 AI 整理，避免重复、矛盾或说不清；整理后可逐条编辑、删除。建议一次把要改的规则写完（可一次写多条）：每改一次都会调用模型，还会让下一轮对话的缓存失效一次。改完下一轮生效，不会重写之前的回答。</p>
-        <div class="ag-receipt" id="ag-receipt" role="status" hidden></div>
-        <div class="ag-list" id="ag-list" role="list"></div>
-        <p class="ag-empty" id="ag-empty" hidden>还没有相处规则。在下面说一条开始。</p>
-      </div>
-      <div class="ag-compose">
-        <textarea id="ag-input" rows="2" aria-label="输入你的要求" placeholder="例：以后别老用比喻；我说错的时候直接说，别先夸我（可一次写多条）"></textarea>
-        <div class="ag-compose-row">
-          <span class="ag-count" id="ag-count"></span>
-          <button type="button" class="ag-submit" id="ag-submit-btn">AI 整理并添加</button>
+    <div class="ag-sheet" role="dialog" aria-modal="true" aria-labelledby="ag-title">
+      <header class="ag-head">
+        <div class="ag-head-text">
+          <h2 class="ag-title" id="ag-title">相处规则</h2>
+          <p class="ag-subtitle">你希望 AI 怎样和你相处。</p>
         </div>
+        <button type="button" class="ag-done" id="ag-close-btn" title="完成" aria-label="完成并关闭">完成</button>
+      </header>
+
+      <div class="ag-content">
+        <section class="ag-rules" aria-label="规则列表">
+          <div class="ag-section-head">
+            <span class="ag-section-title">我的规则</span>
+            <span class="ag-count" id="ag-count"></span>
+          </div>
+          <div class="ag-receipt" id="ag-receipt" role="status" hidden></div>
+          <div class="ag-list" id="ag-list" role="list"></div>
+          <p class="ag-empty" id="ag-empty" hidden>还没有相处规则。在下面说一条开始。</p>
+        </section>
+
+        <!-- 效果预览（macOS 式披露区）：默认收起，只有一行状态。规则一改就自动展开并按正式流程试答；
+             也可点这一行手动展开/收起。再次打开时若有上次结果，只显示「上次结果」，点开直接看、不重新调模型。 -->
+        <section class="ag-preview" id="ag-preview" aria-label="效果预览">
+          <button type="button" class="ag-pv-toggle" id="ag-preview-toggle" aria-expanded="false" aria-controls="ag-preview-panel">
+            <span class="ag-section-title">效果预览</span>
+            <span class="ag-pv-meta">
+              <span class="ag-pv-state" id="ag-preview-state" role="status" aria-live="polite">未试答</span>
+              <svg class="ag-pv-chevron" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+            </span>
+          </button>
+          <div class="ag-pv-body" id="ag-preview-panel" hidden>
+            <div class="ag-pv-dialog">
+              <p class="ag-pv-q" id="ag-preview-question">我明知道该开始做事了，还是刷了一晚上手机。你觉得我这是懒吗？</p>
+              <div class="ag-pv-a is-empty" id="ag-preview-reply" aria-live="polite">按正式流程试答后，这里会显示回答。</div>
+            </div>
+            <div class="ag-pv-foot-row">
+              <p class="ag-pv-foot">按正式对话流程试答；每次都问同一句，改动后自动重答。不会写进任何对话。</p>
+              <button type="button" class="ag-pv-retry" id="ag-preview-retry" hidden>重试</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <footer class="ag-compose">
+        <div class="ag-compose-box">
+          <textarea id="ag-input" rows="1" aria-label="输入你的要求" placeholder="比如：别老用比喻，我说错时直接说"></textarea>
+          <button type="button" class="ag-submit" id="ag-submit-btn">添加</button>
+        </div>
+        <p class="ag-helper">AI 会帮你合并重复、指出矛盾；一次可以写多条。</p>
         <div class="ag-err" id="ag-err" role="alert"></div>
+      </footer>
+    </div>
+
+    <!-- 退出提醒：只在本次真的改过规则时出现；纯查看直接关闭。 -->
+    <div class="ag-remind" id="ag-exit-remind" role="alertdialog" aria-modal="true" aria-labelledby="ag-remind-title" aria-describedby="ag-remind-desc" hidden>
+      <div class="ag-remind-card">
+        <h2 class="ag-remind-title" id="ag-remind-title">建议一次改完</h2>
+        <div class="ag-remind-body" id="ag-remind-desc">
+          <p>每改一次都会重新试答、多花一次模型调用；分几次改，也难比较是哪条规则起了作用。</p>
+          <p>新规则从下一轮生效，但长对话里旧语气还会影响 AI；想让它好好生效，建议开一个新对话。</p>
+        </div>
+        <div class="ag-remind-actions">
+          <button type="button" class="ag-remind-back" id="ag-remind-back">继续修改</button>
+          <button type="button" class="ag-remind-ok" id="ag-remind-ok">知道了，关闭</button>
+        </div>
       </div>
     </div>
   </div>
@@ -4768,9 +5310,9 @@ color-scheme: light;
   <script src="reply-comments.js"></script>
   <!-- 视频地址识别（2026-12）：B 站普通视频页与稍后再看等连播页共用同一份规则，
        内容脚本也加载它（见 manifest 的 content_scripts）。必须在 sidebar.js 之前。 -->
+  <script src="vendor/qrcode-generator.js"></script>
   <script src="video-url.js"></script>
   <script src="voice-focus.js"></script>
-  <script src="voice-quote-trigger.js"></script>
   <script src="local-speech.js"></script>
   <script src="speech-stretch.js"></script>
   <script src="sidebar.js"></script>

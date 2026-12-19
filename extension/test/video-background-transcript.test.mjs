@@ -17,7 +17,7 @@ test('停留 B 站首页也能按指定编号取字幕，且不会改用当前�
       let body
       if (url.includes('/fav/resource/list')) body = url.includes('media_id=999')
         ? { code: -101, message: '账号未登录' }
-        : { code: 0, data: { info: { title: '收藏夹' }, has_more: false, medias: [{ type: 2, bvid: 'BVtarget', title: '视频', cover: 'http://example.test/cover.jpg', duration: 90, upper: { name: '作者' } }] } }
+        : { code: 0, data: { info: { title: '收藏夹' }, has_more: false, medias: [{ type: 2, bvid: 'BVtarget', title: '视频', cover: 'http://example.test/cover.jpg', duration: 90, fav_time: 1797400000, upper: { name: '作者' } }] } }
       else if (url.includes('/web-interface/view')) body = { code: 0, data: { title: '指定视频', pages: [{ cid: 42, page: 1 }] } }
       else if (url.includes('/web-interface/nav')) body = { code: 0, data: {} }
       else if (url.includes('/player/wbi/v2')) body = { code: 0, data: { bvid: 'BVtarget', cid: 42,
@@ -40,6 +40,7 @@ test('停留 B 站首页也能按指定编号取字幕，且不会改用当前�
   assert.equal(folder.items[0].cover, 'https://example.test/cover.jpg')
   assert.equal(folder.items[0].owner, '作者')
   assert.equal(folder.items[0].duration, 90)
+  assert.equal(folder.items[0].addedAt, 1797400000000)
   // 登录失效/风控时把 B 站原始错误码带回去，后台据此停掉自动检查（不再当普通失败反复重试）。
   const denied = await new Promise(resolve => listener({ action: 'coreadFavoritePage', folderId: '999', page: 1 }, {}, resolve))
   assert.equal(denied.ok, false)

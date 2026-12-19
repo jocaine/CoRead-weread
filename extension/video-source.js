@@ -707,7 +707,8 @@
               throw error
             }
             sendResponse({ ok: true, title: String(j.data.info && j.data.info.title || ''),
-              more: !!j.data.has_more, items: (j.data.medias || []).filter(x => x.type === 2 && /^BV[0-9A-Za-z]+$/.test(x.bvid)).map(x => ({ bvid: x.bvid, title: x.title,
+              more: j.data.has_more, items: (j.data.medias || []).filter(x => x.type === 2 && /^BV[0-9A-Za-z]+$/.test(x.bvid)).map(x => ({ bvid: x.bvid, title: x.title,
+                ...(Number.isSafeInteger(x.fav_time) && x.fav_time > 0 ? { addedAt: x.fav_time * 1000 } : {}),
                 cover: String(x.cover || '').replace(/^http:\/\//i, 'https://'), duration: Number(x.duration) || 0, owner: String(x.upper && x.upper.name || '') })) })
           }).catch(function (e) { sendResponse({ ok: false, error: String(e.message || e), code: e && e.code }) })
         return true

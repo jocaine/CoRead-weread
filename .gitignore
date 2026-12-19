@@ -17,6 +17,9 @@ logs/
 
 # API 密钥（绝对不能上传）
 agent/.env
+# 发布签名私钥（后台安装包清单签名用；默认生成在仓库外，这里再兜一道）
+*.pem
+*.key
 # 插件侧栏「⋯ → 模型 API 配置」写入的配置（含 API Key 明文，本机真源）
 agent/api-config.json
 

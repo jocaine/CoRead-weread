@@ -49,6 +49,7 @@
  */
 
 import fs from 'fs'
+import { createHash } from 'node:crypto'
 import { writeFileAtomic } from './atomic-write.js'
 import { extractJsonObject } from './topicize.js'   // 判定输出解析（去围栏 + 配平截取，同其它判定模块）
 
@@ -97,6 +98,37 @@ export function isLegacyProse(text) {
     .filter((line) => !/^\s*(?:#|>|$)/.test(line))
     .join('').trim()
   return Boolean(rest)
+}
+
+/**
+ * 系统提示词末尾的【相处规则】那一段（带前导空行）；没有规则返回空串。
+ * agent 的 currentSystem 与 receiver 的「效果预览」共用这一个渲染，
+ * 保证预览里模型看到的是和真实对话一模一样的一段文字。
+ * @param {string} raw agreement.md 原文
+ * @returns {string}
+ */
+export function agreementSystemTail(raw) {
+  const rules = parseRules(raw)
+  // 只把条目本身放进 system；文件的标题、维护说明不是给答题模型看的。
+  const body = rules.length ? rules.map((r, i) => (i + 1) + '. ' + r).join('\n') : (isLegacyProse(raw) ? String(raw || '').trim() : '')
+  if (!body) return ''
+  return '\n\n【相处规则】（用户对你（AI）的长期要求，回答按它来）\n' + body
+}
+
+/**
+ * 「相处规则」面板右侧效果预览的固定提问。
+ * 每次规则变动都用同一句，前后回答才有可比性——不要随规则或时间改它。
+ */
+export const AGREEMENT_PREVIEW_QUESTION = '我明知道该开始做事了，还是刷了一晚上手机。你觉得我这是懒吗？'
+
+/**
+ * 当前规则「模型实际看到的那一段」的指纹：用来判断上次保存的试答结果是不是这份规则生成的。
+ * 用 agreementSystemTail（模型看到的规则段）做 sha256，而不是文件原文——格式/维护说明变化不算换规则。
+ * @param {string} raw agreement.md 原文
+ * @returns {string}
+ */
+export function agreementFingerprint(raw) {
+  return createHash('sha256').update(agreementSystemTail(raw) || '').digest('hex')
 }
 
 /**

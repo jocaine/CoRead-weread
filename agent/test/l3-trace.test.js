@@ -11,6 +11,13 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
+
+test('事实核查记录只显示待查事实，不伪装成回答骨架', () => {
+  const md = renderTraceEvent({ type: 'verification-plan', raw: '验：2019年开放时间', verify: ['2019年开放时间'] })
+  assert.match(md, /待联网核查的事实/)
+  assert.match(md, /2019年开放时间/)
+  assert.doesNotMatch(md, /R1 草稿|骨架|第1步/)
+})
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -133,7 +140,7 @@ test('gate / fallback / note / section：都要在记录里留痕（不然看不
 
 test('aggregate 事件：R4 的输入全文进记录（终稿是拿什么攒出来的，一眼可对）', () => {
   const md = renderTraceEvent({ type: 'aggregate', message: '【草稿】\n…\n【课题报告】\n…' })
-  assert.match(md, /③ R4 的输入/)
+  assert.match(md, /③ 最终回答输入/)
   assert.match(md, /【课题报告】/)
 })
 
@@ -182,7 +189,7 @@ test('search 事件：联网查了几处、可用几条要写出来（"没查"�
 
 test('aggregate 事件：带 kid 的是每层回归汇总，不带 kid 的老事件才是 R4 的输入', () => {
   assert.match(renderTraceEvent({ type: 'aggregate', kid: 'K-1', message: '中转记录' }), /回归汇总 · K-1/)
-  assert.match(renderTraceEvent({ type: 'aggregate', message: '草稿+报告' }), /R4 的输入/)
+  assert.match(renderTraceEvent({ type: 'aggregate', message: '草稿+报告' }), /最终回答输入/)
 })
 
 test('live 事件：本轮有效来路要写出来（下一轮继承的依据）', () => {

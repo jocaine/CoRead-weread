@@ -313,10 +313,14 @@ export class ChatStore {
     const questionId = Number(reply.reply_to)
     const user = this.db.prepare("SELECT id FROM messages WHERE id = ? AND role = 'user' AND status = 'failed'").get(questionId)
     if (!user) return null
+    // 重试是这轮的新起点：提问的 timestamp 一并刷新。它是“这一轮”的身份证——
+    // 侧栏/视频列表用它算已经等了多久，逐段进度的归属和“停止”信号也按它认轮次；
+    // 沿用旧值的话，重试后的运行态一上来就显示“已等 3600 秒”。
+    const startedAt = Date.now()
     this.db.exec('BEGIN')
     try {
       this.db.prepare("DELETE FROM messages WHERE role = 'assistant' AND status = 'failed' AND reply_to = ?").run(questionId)
-      this.db.prepare("UPDATE messages SET status = 'pending', error = NULL WHERE id = ?").run(questionId)
+      this.db.prepare("UPDATE messages SET status = 'pending', error = NULL, ts = ? WHERE id = ?").run(startedAt, questionId)
       this.db.exec('COMMIT')
     } catch (e) {
       this.db.exec('ROLLBACK')
@@ -518,10 +522,21 @@ export class ChatStore {
   }
 
   // ── 删除 ────────────────────────────────────────────────────────────────
-  /** 删一场对话的全部消息与事件（事务内，不再整文件重写）。 */
-  deleteConversation(conv) {
+  /**
+   * 删一场对话的全部消息与事件（事务内，不再整文件重写）。
+   *
+   * `throughId`（只删 id <= 这个数的消息，2026-12）：给"先收口归档、再删除"用——归档指令
+   * 排队期间用户又对同一视频发起新代读，新消息的 id 更大，不能被这次旧归档连带删掉。
+   * 事件没有指向消息的外键（只有 ts），按整场删：归档脚本不产事件，留着只会是旧对话的命中。
+   */
+  deleteConversation(conv, { throughId } = {}) {
     const key = String(conv || '')
     if (!key) return { messages: 0, events: 0 }
+    const through = Number(throughId)
+    if (Number.isSafeInteger(through) && through > 0) {
+      const m = this.db.prepare('DELETE FROM messages WHERE conv = ? AND id <= ?').run(key, through)
+      return { messages: Number(m.changes || 0), events: 0 }
+    }
     const m = this.db.prepare('DELETE FROM messages WHERE conv = ?').run(key)
     const e = this.db.prepare('DELETE FROM events WHERE conv = ?').run(key)
     return { messages: Number(m.changes || 0), events: Number(e.changes || 0) }

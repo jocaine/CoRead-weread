@@ -140,23 +140,6 @@ export function createConversation(agentDir, { title = '', now = Date.now(), ran
   return { key, conversation, registry }
 }
 
-/** 把历史遗留的默认对话补进注册表（首次使用多对话时调用；已存在则原样返回） */
-export function ensureLegacyConversation(agentDir, { now = Date.now() } = {}) {
-  const registry = readRegistry(agentDir)
-  const existing = findConversation(registry, LEGACY_FREE_KEY)
-  if (existing) return { conversation: existing, registry }
-  const conversation = {
-    key: LEGACY_FREE_KEY,
-    title: '默认对话',
-    createdAt: now,
-    updatedAt: now,
-    status: 'active',
-  }
-  registry.conversations.push(conversation)
-  writeRegistry(agentDir, registry)
-  return { conversation, registry }
-}
-
 /** 重命名对话（title 空串 = 回到"新对话"）。返回更新后的条目或 null。 */
 export function renameConversation(agentDir, key, title, { now = Date.now() } = {}) {
   const registry = readRegistry(agentDir)

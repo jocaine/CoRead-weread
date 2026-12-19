@@ -15,7 +15,8 @@ rem
 rem  WHY IT COPIES ITSELF TO %TEMP% FIRST
 rem    The update deletes and re-creates the folder this script lives in. cmd.exe
 rem    re-reads a .cmd file from disk while it runs, so replacing it mid-run can
-rem    make cmd execute garbage. So: copy self + the real script to %TEMP%, start
+rem    make cmd execute garbage. So: copy self + the real script + the release
+rem    public key (used to verify the package signature) to %TEMP%, start
 rem    the copy in a new window, and exit immediately. Everything after that runs
 rem    from %TEMP%, where nothing touches it.
 rem
@@ -35,6 +36,8 @@ mkdir "%WORKDIR%" 2>nul
 copy /y "%~f0" "%WORKDIR%\Update-CoRead.cmd" >nul 2>&1
 if errorlevel 1 goto :copyfail
 copy /y "%~dp0internal\update.ps1" "%WORKDIR%\update.ps1" >nul 2>&1
+if errorlevel 1 goto :copyfail
+copy /y "%~dp0internal\release-public-key.xml" "%WORKDIR%\release-public-key.xml" >nul 2>&1
 if errorlevel 1 goto :copyfail
 
 rem %~1 = the zip the user dropped on us (may be empty)

@@ -15,7 +15,8 @@ function xhsId(raw) {
 }
 
 /** 起一个假页面：MAIN world 桥返回给定的 page 数据，返回内容脚本的消息处理器。 */
-function run(page) {
+function run(pageOrPages) {
+  const pages = Array.isArray(pageOrPages) ? pageOrPages.slice() : [pageOrPages]
   const messageListeners = []
   const respondListeners = []
   let vmGlobal = null
@@ -33,6 +34,7 @@ function run(page) {
     },
     postMessage: data => {
       if (data.__coreadXhs !== 'coread-xhs-request') return
+      const page = pages.length > 1 ? pages.shift() : pages[0]
       const reply = { __coreadXhs: 'coread-xhs-response', reqId: data.reqId, data: page }
       for (const fn of [...messageListeners]) fn({ source: vmGlobal, data: reply })
     },
@@ -143,4 +145,34 @@ test('当前内容脚本同时认 V2 消息名，旧标签页补注入后能读�
   }), 'coreadXhsNoteV2')
   assert.equal(result.ok, true)
   assert.equal(result.text, '这是真正的正文。')
+})
+
+test('从信息流点开时先读到只有封面的占位笔记：等一拍，拿到补齐的 16 张图和描述再返回', async () => {
+  const partial = {
+    ok: true, site: 'xiaohongshu', noteId: NOTE_ID, kind: 'note',
+    title: '强制轮流给老人养老，是最大的不孝', text: '',
+    images: ['https://sns-webpic-qc.xhscdn.com/cover.webp'],
+  }
+  const fullImages = Array.from({ length: 16 }, (_, i) => 'https://sns-webpic-qc.xhscdn.com/' + i + '.jpg')
+  const full = {
+    ok: true, site: 'xiaohongshu', noteId: NOTE_ID, kind: 'note',
+    title: '强制轮流给老人养老，是最大的不孝', text: '强制轮流养老让老人频繁搬家，破坏熟悉感和生活锚。',
+    images: fullImages,
+  }
+  const result = await read(run([partial, partial, full]))
+  assert.equal(result.ok, true)
+  assert.equal(result.images.length, 16, '占位笔记只有 1 张封面，等详情补齐后应拿到全部 16 张')
+  assert.deepEqual(result.images, fullImages)
+  assert.match(result.text, /频繁搬家/)
+  assert.equal(result.needsImageText, true)
+})
+
+test('一直是只有封面且无描述的笔记：超时后照旧交出这一张图，不假装成失败', async () => {
+  const result = await read(run({
+    ok: true, site: 'xiaohongshu', noteId: NOTE_ID, kind: 'note', title: '只有一张图的笔记', text: '',
+    images: ['https://sns-webpic-qc.xhscdn.com/only.webp'],
+  }))
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.images, ['https://sns-webpic-qc.xhscdn.com/only.webp'])
+  assert.equal(result.needsImageText, true)
 })

@@ -284,8 +284,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === 'openReadingResultPage') {
     const id = Number(msg.messageId) || 0
     if (!Number.isSafeInteger(id) || id <= 0) { sendResponse({ ok: false, error: '代读结果编号无效。' }); return false }
+    // 列表页已知这本书 / 这支视频的标题：随 URL 带到结果页，标签栏不用等接口返回就能写对。
+    const title = typeof msg.title === 'string' ? msg.title.trim().slice(0, 300) : ''
+    let url = chrome.runtime.getURL('guided-reading.html') + '?id=' + id
+    if (title) url += '&title=' + encodeURIComponent(title)
     chrome.tabs.create({
-      url: chrome.runtime.getURL('guided-reading.html') + '?id=' + id,
+      url,
     }).then(
       (tab) => sendResponse({ ok: true, tabId: tab && tab.id }),
       (e) => sendResponse({ ok: false, error: String((e && e.message) || e) }),

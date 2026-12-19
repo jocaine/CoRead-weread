@@ -27,10 +27,11 @@ test('阅读器页边进度、结果卡默认收起、嵌入交还、删除取�
   let book = 'rd_abc', jumped, marksChanged = 0, previewed = 'unset', allowDelete = false
   const additions = [], addAnchors = []
   const view = createOnwardProgress({
-    container: body, getBookId: () => book, getPage: page => ({ wrap: wraps[page - 1] }),
+    container: body, getBookId: () => book, getPage: page => ({ wrap: wraps[page - 1],
+      layer: { querySelectorAll: () => [{ getBoundingClientRect: () => ({ bottom: -12 }) }, { getBoundingClientRect: () => ({ bottom: 28 }) }] } }),
     resolveAnchor: a => ({ getClientRects: () => [
-      { top: a.start, bottom: a.start + 10, left: a.left ?? 20, width: a.width ?? 100, height: 10 },
-      { top: a.start + 20, bottom: a.start + 30, left: a.left ?? 20, width: a.width ?? 80, height: 10 },
+      { top: a.start, bottom: a.start + 10, left: a.left ?? 20, right: (a.left ?? 20) + (a.width ?? 100), width: a.width ?? 100, height: 10 },
+      { top: a.start + 20, bottom: a.start + 30, left: a.left ?? 20, right: (a.left ?? 20) + (a.width ?? 80), width: a.width ?? 80, height: 10 },
     ], toString: () => '我国的房价和居民债务' }),
     onJump: anchor => { jumped = anchor },
     onMarksChanged: () => { marksChanged++; view.render() },
@@ -135,9 +136,10 @@ test('阅读器页边进度、结果卡默认收起、嵌入交还、删除取�
     try {
       const fakeRange = () => ({ selectNodeContents() {}, setEnd(node, offset) { this.offset = offset }, toString() { return 'x'.repeat(this.offset || 0) } })
       handoff.contains = () => true
+      handoff.isConnected = true
       handoff.ownerDocument = { createRange: fakeRange }
       globalThis.window = { getSelection: () => ({ isCollapsed: false, rangeCount: 1,
-        getRangeAt: () => ({ startContainer: handoff, endContainer: handoff, startOffset: 2, endOffset: 4 }) }) }
+        getRangeAt: () => ({ startContainer: handoff, endContainer: handoff, startOffset: 2, endOffset: 4, cloneRange() { return this } }) }) }
       globalThis.document.listeners.selectionchange?.forEach(fn => fn())
       const floatAdd = byClass(body, 'rd-onward-selection-add')
       assert.ok(floatAdd, '选中结果卡里的文字后出现浮动「添加到对话」')
@@ -190,12 +192,65 @@ test('阅读器页边进度、结果卡默认收起、嵌入交还、删除取�
     assert.equal(byClass(chip, 'rd-onward-summary').textContent, '更早的一条交代。')
     assert.equal(view.marksResultId(), null, '静默打开的卡不接管页边标记')
     assert.equal(byClass(wraps[0], 'rd-ai-rail'), null, '历史卡不会自己再画一条轨道')
+    const savedHandoff = byClass(wraps[1], 'rd-ai-handoff')
+    assert.ok(savedHandoff, '滚动切到历史结果后，「从这里接着读」的分隔线仍要保留')
+    assert.equal(savedHandoff.children[0].textContent, '从这里接着读 · 我国的房价和居民债务')
+    assert.equal(byClass(wraps[1], 'rd-ai-rail'), null, '只补分隔线，不重复画历史轨道')
     assert.equal(marksChanged, 1, '没有关闭按钮，打开历史卡后页边标记保持由阅读器统一画')
     book = 'rd_other'
     view.render()
     assert.equal(chip.hidden, true)
     assert.equal(wraps[0].children.length, 0)
     assert.equal(wraps[1].children.length, 0)
+  } finally {
+    view.reset()
+    globalThis.document = oldDocument
+  }
+})
+
+test('接读文字标签在行距紧时改放页边空白，既不盖正文也不消失', () => {
+  class Element {
+    children = []; style = {}; dataset = {}; className = ''; hidden = false; textContent = ''
+    classList = { toggle() {}, add() {}, remove() {} }
+    append(...nodes) { for (const node of nodes) { node.remove(); node.parent = this; this.children.push(node) } }
+    appendChild(node) { this.append(node) }
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter(n => n !== this) }
+    setAttribute() {}
+    get parentElement() { return this.parent }
+    get firstChild() { return this.children[0] }
+    getBoundingClientRect() { return { top: 0, left: 0, width: this.width || 600, height: 800 } }
+  }
+  const oldDocument = globalThis.document
+  globalThis.document = { createElement: () => new Element(), addEventListener() {} }
+  const wraps = [new Element(), new Element()]
+  wraps[1].width = 330
+  const layer = bottom => ({ querySelectorAll: () => [{ getBoundingClientRect: () => ({ bottom, width: 300, height: 20 }) }] })
+  const layers = [layer(80), layer(92)]
+  const byClass = (root, cls) => {
+    for (const el of root.children || []) {
+      if (String(el.className).split(' ').includes(cls)) return el
+      const found = byClass(el, cls)
+      if (found) return found
+    }
+    return null
+  }
+  const view = createOnwardProgress({
+    container: new Element(), getBookId: () => 'book',
+    getPage: page => ({ wrap: wraps[page - 1], layer: layers[page - 1] }),
+    resolveAnchor: anchor => ({ getClientRects: () => [{ top: anchor.start, bottom: anchor.start + 20, left: 20, right: 320, width: 300, height: 20 }], toString: () => '主流的新古典经济学' }),
+  })
+  try {
+    const at = page => ({ page, start: 100, end: 120, left: 20, width: 300 })
+    view.update({ bookId: 'book', updatedAt: 1, resultId: 5, phase: 'done', current: [], passed: [at(1)], resume: [at(1), at(2)], summary: '交代。' })
+    const roomy = byClass(wraps[0], 'rd-ai-handoff')
+    const tight = byClass(wraps[1], 'rd-ai-handoff')
+    assert.ok(roomy && tight, '两处接读位置都保留分隔线')
+    assert.equal(roomy.children[0].hidden, false, '上下空白 20px 足够放下 18px 高的标签')
+    assert.match(roomy.children[0].textContent, /^从这里接着读 · /, '空白足够时保留完整标签和摘录')
+    assert.equal(tight.children[0].hidden, false, '行间只剩 8px 时标签仍然保留，不能直接消失')
+    assert.equal(tight.children[0].textContent, '从这里接着读 · 主流的新古典经济学', '页边模式仍保留完整句子和摘录，不能删字')
+    assert.equal(tight.children[0].style.writingMode, 'vertical-rl', '页边横向也放不下时竖排在页边空白')
+    assert.ok(parseFloat(tight.children[0].style.left) >= parseFloat(tight.style.width), '短标签移到正文栏右侧的页边空白，不盖正文')
   } finally {
     view.reset()
     globalThis.document = oldDocument

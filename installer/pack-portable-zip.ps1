@@ -76,9 +76,13 @@ Write-Host '✅ 仓库内 .ps1 均带 UTF-8 BOM'
 # 2026-10-07 起排除 $StageDir（构建产物）：Start-CoRead.vbs 现在落在包根，
 # 于是它会出现在 installer\build\portable\ 下，扫仓库时被顺带扫到 —— 而那个副本的
 # ASCII 性由第 5b 步（直接扫 $StageDir）保证，比这里更严，不会漏。
+# 2026-12 起再排除 data\、logs\、test\：这三格不进包（打包白名单逐个点名，data\ 只补空目录壳），
+# 里面是运行期数据 / 临时文件 —— 比如 NapCat 运行数据 data\qq\napcat 自带的 .bat 带中文注释，
+# 拿进包文件的编码规矩去卡它，会让打包被与发行无关的运行期文件拦下。
+# 真正会进包的那几份仍由本闸门（tray/stop/update/Start 等都在 installer\ 与仓库根）和后面扫 $StageDir 双重把关。
 $nonAscii = @()
 foreach ($bf in Get-ChildItem $repo -Recurse -File -Include '*.bat', '*.cmd', '*.vbs' -EA SilentlyContinue |
-                   Where-Object { $_.FullName -notmatch '\\installer\\build\\|\\node_modules\\|\\\.git\\' }) {
+                   Where-Object { $_.FullName -notmatch '\\installer\\build\\|\\node_modules\\|\\\.git\\|\\data\\|\\logs\\|\\test\\' }) {
   $bytes = [System.IO.File]::ReadAllBytes($bf.FullName)
   $bad = 0
   foreach ($b in $bytes) { if ($b -gt 127) { $bad++ } }
@@ -373,7 +377,7 @@ foreach ($f in $userScripts) {
 # receiver 的程序文件放 internal\receiver（与 agent 同级：lib/paths.js 靠这个同级关系定位包根）
 $recvOut = Join-Path $internal 'receiver'
 New-Item -ItemType Directory -Path $recvOut -Force | Out-Null
-foreach ($f in @('index.js', 'package.json', 'graph-data.js', 'guide-book.js')) {
+foreach ($f in @('index.js', 'package.json', 'graph-data.js', 'guide-book.js', 'qq-bridge.js', 'qq-napcat.js', 'qq-host.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js')) {
   $p = Join-Path $repo "receiver\$f"
   if (Test-Path $p) { Copy-Item $p $recvOut }
 }
@@ -381,7 +385,9 @@ foreach ($f in @('index.js', 'package.json', 'graph-data.js', 'guide-book.js')) 
 # receiver\index.js 开头 import './guide-book.js'，那个文件没进包时，Node 直接
 # ERR_MODULE_NOT_FOUND —— 用户看到的是"双击没反应"，而打包脚本一路绿灯（$need 里没它）。
 # 所以这里不靠人记：receiver\ 下**每个** .js 都必须在上面这份名单里。
-$recvList = @('index.js', 'graph-data.js', 'guide-book.js')
+$recvList = @('index.js', 'graph-data.js', 'guide-book.js', 'qq-bridge.js', 'qq-napcat.js', 'qq-host.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js')
+# 第三方纯 JS 运行库（Markdown 解析）随 receiver 一起进包；不靠系统有 node_modules。
+if (Test-Path (Join-Path $repo 'receiver\vendor')) { Copy-Item (Join-Path $repo 'receiver\vendor') $recvOut -Recurse -Force }
 $recvStray = @(Get-ChildItem (Join-Path $repo 'receiver') -Filter *.js -File -EA SilentlyContinue |
   Where-Object { $recvList -notcontains $_.Name })
 if ($recvStray.Count) {
@@ -456,7 +462,7 @@ Write-Host "`n--- 启动器与说明 ---"
 #     ③ 它并非必需：instructions-zh.txt 一直并列给了 Windows 原生做法
 #        「右键 Start-CoRead.vbs →「属性」→ 勾「解除锁定」」，只清用户实际要运行的那一个
 #        文件就够启动。留着它等于在排查路径上摆一个没人用、还指错路的脚本。
-foreach ($f in @('tray.ps1', 'stop.bat', 'update.ps1')) {
+foreach ($f in @('tray.ps1', 'stop.bat', 'update.ps1', 'self-update.ps1', 'coread-protocol.vbs', 'release-public-key.xml')) {
   $p = Join-Path $PSScriptRoot "launcher\$f"
   if (-not (Test-Path $p)) { Fail "缺少 launcher\$f" }
   Copy-Item $p $internal
@@ -697,6 +703,12 @@ $need = @(
   # 而那个办法会攒下旧版本残留（这正是 2026-11 加更新脚本要治的病）。
   'Update-CoRead.cmd',
   'internal\update.ps1',
+  # 托盘「检查更新」的独立进程脚本：缺了菜单项只会弹一句"无法自动更新"。
+  'internal\self-update.ps1',
+  # coread:// 链接协议的处理脚本（连接页的「启动 CoRead」「打开程序文件夹」用它）。
+  'internal\coread-protocol.vbs',
+  # 更新包的验签公钥：缺了 update.ps1 会拒绝更新（它必须随更新器一起被拷到临时目录）。
+  'internal\release-public-key.xml',
   'internal\instructions-zh.txt',
   'internal\agent\index.js',
   'internal\agent\AGENT.md',
@@ -729,6 +741,14 @@ $need = @(
   # 内置教程的投放模块：receiver\index.js 在启动时就 import 它，缺了 = 本机服务起不来
   #（2026-10-21 真漏过一次：包能打出来，一启动就 ERR_MODULE_NOT_FOUND）。
   'internal\receiver\guide-book.js',
+  # QQ 接入（NapCat 直连）：receiver\index.js 启动时 import 它；缺了 receiver 起不来。
+  'internal\receiver\qq-bridge.js',
+  'internal\receiver\qq-napcat.js',
+  'internal\receiver\qq-host.js',
+  'internal\receiver\reading-export.js',
+  'internal\receiver\reading-snapshot-viewer.js',
+  'internal\receiver\qq-autoshare.js',
+  'internal\receiver\vendor\marked.umd.cjs',
   # 数据目录（程序运行时往这里写；空壳随包分发，2026-10 重构后数据在包根 data\）
   # 注意：**只有空目录才会在 zip 里有条目**。有内容的目录不会单独出现，
   # 要校验就直接写里面的文件名（写成 'data\config\' 会假报 MISS —— 实测踩过）。

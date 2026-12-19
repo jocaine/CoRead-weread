@@ -108,7 +108,14 @@ export function renderOnwardHandoff(element, content, value) {
     }
     tip.hidden = false
     if (tip.showPopover) tip.showPopover()
-    if (!placeSourcePopover(tip, [anchor])) hide()
+    // 卡片上的动作按钮不能被原文浮窗压住：浮窗选位时把「添加到对话」「删除」让开，
+    // 否则鼠标从标黄句移向按钮时会落进浮窗里，按钮点不到（2026-12-17 用户实报）。
+    const card = element.closest?.('.rd-onward-status, section') || element.parentElement
+    const avoid = [...(card?.querySelectorAll?.('.rd-onward-add, .rd-onward-delete') || [])]
+      .filter(button => !button.hidden)
+      .map(button => button.getBoundingClientRect())
+      .filter(rect => rect.width > 0 && rect.height > 0)
+    if (!placeSourcePopover(tip, [anchor], { avoid, placement: 'left' })) hide()
   }
   element.replaceChildren()
   for (const part of handoff.parts) {

@@ -89,7 +89,9 @@ export function buildTraceTree(events = [], meta = {}) {
 
   for (const e of events) {
     if (!e || typeof e !== 'object') continue
-    if (e.type === 'draft') {
+    if (e.type === 'draft' || e.type === 'verification-plan') {
+      draft.mode = e.type
+      draft.verify = Array.isArray(e.verify) ? e.verify : []
       draft.raw = e.raw || ''
       draft.assignment = e.assignment || ''
       draft.chars = e.chars || 0
@@ -220,6 +222,11 @@ function linesOf(n) {
     return out
   }
   if (n.kind === 'draft') {
+    if (n.mode === 'verification-plan') {
+      push(`① 待联网核查 · ${(n.verify || []).length} 项`, 12, C.draft.sub, true)
+      push('仅事实清单，不预写回答', 11, C.draft.sub)
+      return out
+    }
     const sp = n.spine && typeof n.spine === 'object' ? n.spine : {}
     const steps = Array.isArray(sp.steps) ? sp.steps.filter(Boolean) : []
     const hasSpine = Boolean(String(sp.thesis || '').trim() && steps.length)
@@ -367,14 +374,16 @@ export function buildDisplayRoot(tree) {
   if (t.draft && (t.draft.chars || (t.draft.directions || []).length || hasSpine)) {
     // 有骨架：把「总 → 第N步 → 收」画成子节点，脑图上一眼能看出这一轮的主线；
     // 没有骨架（旧记录）：退回原来的方向列表。
-    const spineChildren = hasSpine
+    const spineChildren = t.draft.mode === 'verification-plan'
+      ? (t.draft.verify || []).map(v => ({ kind: 'direction', text: v }))
+      : hasSpine
       ? [
         ...steps.map((s, i) => ({ kind: 'direction', text: `第${i + 1}步：${s}` })),
         ...(String(sp.closing || '').trim() ? [{ kind: 'direction', text: `收：${String(sp.closing).trim()}` }] : []),
       ]
       : (t.draft.directions || []).map((d) => ({ kind: 'direction', text: d }))
     children.push({
-      kind: 'draft', chars: t.draft.chars || 0, directions: t.draft.directions || [],
+      kind: 'draft', mode: t.draft.mode, verify: t.draft.verify, chars: t.draft.chars || 0, directions: t.draft.directions || [],
       spine: hasSpine ? { thesis: sp.thesis, steps, closing: sp.closing || '' } : null,
       children: spineChildren,
     })
@@ -431,7 +440,7 @@ function renderFullText(t) {
   if (t.retrievalQuery) parts.push(block('改写后的查询', pre(t.retrievalQuery)))
 
   if (t.draft?.assignment) parts.push(block('本轮作答范围', pre(t.draft.assignment)))
-  if (t.draft && t.draft.raw) parts.push(block(`① R1 草稿（${nf.format(String(t.draft.raw).length)} 字）`, pre(t.draft.raw)))
+  if (t.draft && t.draft.raw) parts.push(block(`${t.draft.mode === 'verification-plan' ? '① 待联网核查的事实' : '① R1 草稿'}（${nf.format(String(t.draft.raw).length)} 字）`, pre(t.draft.raw)))
 
   const walk = (n) => {
     const tag = (n.depth ?? 0) === 0 ? '命中' : `来路 ${n.depth} 跳${n.askedBy ? ` · ${n.askedBy} 点题` : ''}`

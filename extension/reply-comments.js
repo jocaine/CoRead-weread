@@ -1,7 +1,23 @@
+// 旧代读的 [原文] 只是来源标记。显示时去掉；校验仍使用原 quote/offset，不能用显示文字改数据。
+const displayQuoteText = value => String(value || '').replace(/[ \t]*\[原文\](?:[ \t]*\n)?/g, '')
+
 // 角标固定在选区最后一个字的右上方，不避让、不改变正文宽度。
 function chooseReplyCommentBadge({ anchor, height, bounds }) {
   if (anchor.top < bounds.top || anchor.bottom > bounds.bottom) return null
   return { left: anchor.right + 2, top: anchor.top - height + 8 }
+}
+
+// 选区浮层跟着被选的文字走。文字还在消息区的可见范围内才显示；滚出去时返回 null，
+// 调用方只暂时收起面板、保留待添加的选区，滚回来还能原位出现。
+function chooseReplyCommentPopover({ anchor, size, viewport, bounds }) {
+  if (!anchor || !size || !bounds || anchor.width <= 0 || anchor.height <= 0) return null
+  const left = Math.max(0, bounds.left), right = Math.min(viewport.width, bounds.right)
+  const top = Math.max(0, bounds.top), bottom = Math.min(viewport.height, bounds.bottom)
+  if (anchor.right <= left || anchor.left >= right || anchor.bottom <= top || anchor.top >= bottom) return null
+  return {
+    left: Math.max(8, Math.min(anchor.left, viewport.width - size.width - 8)),
+    top: Math.max(8, Math.min(anchor.top - size.height - 8, viewport.height - size.height - 8)),
+  }
 }
 
 // 角标表示本条回复中的第几处划线，不累加其他回复的历史注释。
@@ -25,7 +41,7 @@ function replyCommentNumbers(entries) {
   const storage = globalThis.chrome?.storage?.local
   const storageKey = 'replyCommentDraftsV1'
   let scopeFor = key => key || '', configured = false, writeQueue = Promise.resolve()
-  let context = () => '', active = '', selection = null, frame = 0, editing = null, editorGraceUntil = 0
+  let context = () => '', active = '', selection = null, frame = 0, editing = null, editingBefore = '', pinnedActions = null
   const msgs = document.getElementById('msgs'), wrap = document.getElementById('input-wrap')
   const panel = document.createElement('div')
   panel.id = 'reply-comment-popover'; panel.hidden = true
@@ -66,6 +82,15 @@ function replyCommentNumbers(entries) {
     id: data.id, quote: data.text, comment: data.comment || '', source: { ...data.source },
     key, range: null, sentMessageId,
   })
+  // 代读结果与自主代读交代的注释画在各自的结果页/结果卡上，侧栏里没有对应的 AI 气泡可以挂角标。
+  // 发送成功后把这些注释另外存一份，结果页据此继续显示已发送的角标与高亮。
+  const sentReadingPrefix = 'replyCommentSent:'
+  function rememberSentReading(entries) {
+    const records = entries.filter(e => ['guided-reading-text-v1', 'onward-handoff-v1'].includes(e?.source?.format))
+    if (!records.length || !storage?.set) return
+    storage.set(Object.fromEntries(records.map(e => [sentReadingPrefix + e.id, { ...asData(e), sent: true }])))
+      .catch(error => console.warn('[CoRead] 已发送注释存档失败', error))
+  }
   const markers = () => {
     const merged = new Map([...sent.values()].filter(e => e.key === context()).map(e => [e.id, e]))
     current().forEach(e => merged.set(e.id, e))
@@ -156,9 +181,27 @@ function replyCommentNumbers(entries) {
 
   function closeEditor() {
     if (commentMic?.dataset.state === 'recording') localSpeech.cancel()
-    editorPanel.hidden = true; editing = null
+    editorPanel.hidden = true; editing = null; editingBefore = ''
     if (globalThis.CSS?.highlights) CSS.highlights.delete('reply-comment-focus')
     badges.querySelectorAll('.is-active').forEach(b => b.classList.remove('is-active'))
+  }
+  /**
+   * 评论输入即时写回这条注释。以前只在点「保存」/按回车时才写：
+   * 输入后直接点角标、点主输入框或点发送，都会用旧的空值覆盖或丢掉刚打的内容，
+   * 再次打开角标只剩空框（2026-12-17 用户实报）。点「取消」或按 Esc 恢复打开时的原值；
+   * 点到别处关闭编辑框则保留已输入的内容（不再静默丢弃）。
+   */
+  function syncEditorComment() {
+    if (!editing || commentInput.readOnly) return false
+    editing.comment = commentInput.value.trim()
+    return true
+  }
+  function cancelEditor() {
+    if (editing && !commentInput.readOnly) {
+      editing.comment = editingBefore
+      persistDrafts()
+    }
+    closeEditor()
   }
   function place(popup, rect) {
     popup.hidden = false
@@ -169,19 +212,17 @@ function replyCommentNumbers(entries) {
   function openEditor(entry, anchor) {
     const rect = anchor.getBoundingClientRect()
     close(); closeEditor(); list.hidden = true
-    // 刚添加注释时，草稿托盘出现会改变输入区高度，浏览器可能补一次滚动；
-    // 这次滚动不是用户要离开编辑器，不能在它打开的下一个瞬间把编辑器关掉。
-    editorGraceUntil = performance.now() + 500
     if (entry.range && globalThis.CSS?.highlights && globalThis.Highlight) CSS.highlights.set('reply-comment-focus', new Highlight(entry.range))
     const index = markers().findIndex(e => e.id === entry.id)
     if (index >= 0) badges.children[index]?.classList.add('is-active')
-    editing = entry; commentInput.value = entry.comment
+    editing = entry; editingBefore = entry.comment || ''; commentInput.value = entry.comment || ''
     commentInput.readOnly = !!entry.sentMessageId
     editorPanel.querySelector('.rc-save').hidden = !!entry.sentMessageId
     editorPanel.querySelector('.rc-delete').hidden = !!entry.sentMessageId
     commentMic.hidden = !!entry.sentMessageId
     editorPanel.querySelector('.rc-cancel').textContent = entry.sentMessageId ? '关闭' : '取消'
-    place(editorPanel, rect)
+    // 有原文选区的注释跟着原文走；找不到原文时才退回按触发按钮定位。
+    if (!positionEditor()) place(editorPanel, rect)
     commentInput.focus()
   }
   function removeEntry(entry) {
@@ -191,13 +232,16 @@ function replyCommentNumbers(entries) {
   editorPanel.addEventListener('submit', event => {
     event.preventDefault()
     if (!editing || !current().includes(editing)) return
-    editing.comment = commentInput.value.trim()
+    syncEditorComment()
     closeEditor(); persistDrafts(); paint()
     // 保存完把焦点还给对话输入框：接着按回车就能直接发送，全程不用碰鼠标。
     const mainInput = document.getElementById('input')
     if (mainInput && mainInput.getClientRects().length) mainInput.focus()
   })
-  editorPanel.querySelector('.rc-cancel').addEventListener('click', closeEditor)
+  commentInput.addEventListener('input', () => {
+    if (syncEditorComment()) persistDrafts()
+  })
+  editorPanel.querySelector('.rc-cancel').addEventListener('click', cancelEditor)
   editorPanel.querySelector('.rc-delete').addEventListener('click', () => { if (editing) removeEntry(editing) })
   commentMic.addEventListener('click', () => {
     if (!editing || commentInput.readOnly) return
@@ -205,13 +249,64 @@ function replyCommentNumbers(entries) {
   })
   commentInput.addEventListener('keydown', event => {
     event.stopPropagation()
-    if (event.key === 'Escape') { event.preventDefault(); closeEditor() }
+    if (event.key === 'Escape') { event.preventDefault(); cancelEditor() }
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault(); editorPanel.requestSubmit()
     }
   })
 
-  function close() { panel.hidden = true; selection = null }
+  /**
+   * 选区浮层开着时，把这条回复的朗读按钮钉住保持可见（浮层收起后解除）。
+   * 朗读按钮现在绝对定位、不参与排版高度；这里只保留可见性，不再靠高度切换。
+   */
+  function pinActions(message) {
+    if (pinnedActions && pinnedActions !== message) pinnedActions.classList.remove('reply-comments-open')
+    pinnedActions = message || null
+    pinnedActions?.classList.add('reply-comments-open')
+  }
+  function close() {
+    panel.hidden = true; selection = null
+    pinnedActions?.classList.remove('reply-comments-open'); pinnedActions = null
+  }
+  /**
+   * 让「添加到对话」浮层贴着当前选区。滚轮只移动视图，不再把待添加的选区关掉：
+   * 选区仍在可见消息区内就跟着文字重新落位；滚出可视区只暂时隐藏，滚回来重新出现。
+   */
+  function positionSelectionPopover() {
+    if (!selection) return false
+    if (!selection.range?.startContainer?.isConnected) { close(); return false }
+    // 隐藏时量不到宽高，先显示再按当前选区算位置；同步完成，不会在旧位置闪一下。
+    panel.hidden = false
+    const box = chooseReplyCommentPopover({
+      anchor: selection.range.getBoundingClientRect(),
+      size: { width: panel.offsetWidth, height: panel.offsetHeight },
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      bounds: msgs.getBoundingClientRect(),
+    })
+    if (!box) { panel.hidden = true; return false }
+    panel.style.left = box.left + 'px'; panel.style.top = box.top + 'px'
+    return true
+  }
+  /**
+   * 评论编辑框也跟着所注释的原文走。滚出消息区只暂时藏起，编辑状态和已输入内容都保留；
+   * 滚回来再按同一段的选区位置出现。始终贴在选区上方，不在顶边翻面。
+   */
+  function positionEditor() {
+    if (!editing) return false
+    const range = editing.range
+    if (!range?.startContainer?.isConnected) return false
+    // 隐藏时量不到宽高，先显示再按当前选区算位置。
+    editorPanel.hidden = false
+    const box = chooseReplyCommentPopover({
+      anchor: range.getBoundingClientRect(),
+      size: { width: editorPanel.offsetWidth, height: editorPanel.offsetHeight },
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      bounds: msgs.getBoundingClientRect(),
+    })
+    if (!box) { editorPanel.hidden = true; return false }
+    editorPanel.style.left = box.left + 'px'; editorPanel.style.top = box.top + 'px'
+    return true
+  }
   function endRect(range) {
     if (!range?.startContainer.isConnected) return null
     const root = range.commonAncestorContainer
@@ -277,7 +372,7 @@ function replyCommentNumbers(entries) {
       const number = document.createElement('span'); number.className = 'rc-list-number'; number.textContent = (i + 1) + '。'
       const content = document.createElement('div'); content.className = 'rc-list-content'
       const label = document.createElement('div'); label.className = 'rc-list-label'; label.textContent = '所选文本：'
-      const quote = document.createElement('div'); quote.className = 'rc-list-quote'; quote.textContent = entry.quote
+      const quote = document.createElement('div'); quote.className = 'rc-list-quote'; quote.textContent = displayQuoteText(entry.quote)
       content.append(label, quote)
       if (entry.comment) {
         const note = document.createElement('div'); note.className = 'rc-list-note'; note.textContent = entry.comment
@@ -307,6 +402,7 @@ function replyCommentNumbers(entries) {
       const entry = markers().find(e => e.id === editing.id)
       if (entry?.range && globalThis.CSS?.highlights && globalThis.Highlight) CSS.highlights.set('reply-comment-focus', new Highlight(entry.range))
       Array.from(badges.children).find(b => b.dataset.annotationId === editing.id)?.classList.add('is-active')
+      positionEditor()
     }
     queuePosition()
   }
@@ -332,9 +428,8 @@ function replyCommentNumbers(entries) {
       return
     }
     active = context(); selection = { id: crypto.randomUUID(), quote: source.text.slice(source.startOffset, source.endOffset), range, comment: '', source, key: context() }; panel.hidden = false
-    const rect = range.getBoundingClientRect()
-    panel.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - panel.offsetWidth - 8)) + 'px'
-    panel.style.top = Math.max(8, Math.min(rect.top - panel.offsetHeight - 8, window.innerHeight - panel.offsetHeight - 8)) + 'px'
+    pinActions(bubble.closest('.msg-assistant'))
+    positionSelectionPopover()
     // 选字不转移焦点，也不立即进入评论编辑。
   })
   panel.addEventListener('mousedown', event => event.preventDefault())
@@ -358,8 +453,10 @@ function replyCommentNumbers(entries) {
   })
   document.addEventListener('scroll', event => {
     if (event.target !== msgs && event.target !== document) return
-    close(); list.hidden = true
-    if (performance.now() > editorGraceUntil) closeEditor()
+    // 滚动只让浮层重新追逐各自锚定的原文，不取消选区，也不关掉正在写的评论编辑框。
+    list.hidden = true
+    if (selection) positionSelectionPopover()
+    if (editing) positionEditor()
     queuePosition()
   }, true)
   window.addEventListener('resize', () => { close(); closeEditor(); list.hidden = true; queuePosition() })
@@ -386,7 +483,7 @@ function replyCommentNumbers(entries) {
       annotations.forEach((data, i) => {
         const item = document.createElement('div'); item.className = 'rc-sent-annotation'
         const quote = document.createElement('button'); quote.type = 'button'
-        quote.textContent = (i + 1) + '. ' + (data.text || data.quote)
+        quote.textContent = (i + 1) + '. ' + displayQuoteText(data.text || data.quote)
         quote.title = '查看原回复中的选中文字'
         quote.addEventListener('click', () => {
           const entry = sent.get(data.id) || current().find(e => e.id === data.id)
@@ -407,6 +504,7 @@ function replyCommentNumbers(entries) {
         const key = scopeFor(message.bookKey || message.bookId || '_common')
         const entries = message.replyAnnotations.filter(data => !cancelled.has(data.id)).map(data => fromData(data, key, message.id || 'sent'))
         entries.forEach(entry => sent.set(entry.id, entry))
+        rememberSentReading(entries)
         const pendingDrafts = drafts.get(key) || []
         if (pendingDrafts.some(e => entries.some(s => s.id === e.id))) {
           drafts.set(key, pendingDrafts.filter(e => !entries.some(s => s.id === e.id)))
@@ -449,6 +547,7 @@ function replyCommentNumbers(entries) {
       if (snapshot.stopped) return
       closeEditor(); list.hidden = true
       snapshot.entries.forEach(e => { if (!sent.has(e.id)) sent.set(e.id, { ...e, sentMessageId: 'sent' }) })
+      rememberSentReading(snapshot.entries)
       drafts.set(snapshot.key, (drafts.get(snapshot.key) || []).filter(e => !snapshot.entries.some(s => s.id === e.id)))
       persistDrafts(); rebind(); paint()
     },

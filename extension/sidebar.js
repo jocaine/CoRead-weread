@@ -29,26 +29,28 @@ const _readingEmbedContext = (() => {
   return { base, bookTitle: params.get('readingTitle') || '代读对话' }
 })()
 reportExtensionToHost()   // 必须在这行之后：函数体里用到 RECEIVER
-// 自由模式（2026-09 定调；2026-11 扩为多对话）：侧栏里的独立上下文，引用解析照常
-// 命中正式会意图，对话内容默认不留痕（不进长期记忆、不进正式图）。
-// 多对话（2026-11 用户定调）：每个自由对话 = 一个独立 bookKey（__coread_free_<8hex>__；
-// 默认对话沿用历史哨兵 FREE_KEY），历史/消息区/讨论栈/命中全按"按书隔离"这条既有链路
-// 天然互不串味；归档时由用户勾选是否保存记忆、是否走正常收口程序进正式拓扑图。
-const FREE_KEY = '__coread_free_mode__'   // 默认自由对话（历史哨兵书，向后兼容）
+const FREE_KEY = '__coread_free_mode__'   // 旧版默认对话
 const FREE_KEY_RE = /^__coread_free_/
-let _freeMode = false  // 是否处于自由模式（进入后消息区/引用/图视图按自由对话隔离）
-let _freeKey = FREE_KEY  // 当前自由对话的 key（多对话：每场对话一个 key）
-let _freeConvs = []      // 活动自由对话清单（GET /free-conversations 的 active）
-let _freeArchived = []   // 已归档自由对话（墓碑记录：产物去向说明）
+let _freeMode = false
+let _freeKey = ''
+let _freeConvs = []
+let _freeArchived = []
+const incognitoConversations = new Map()
+let incognitoRequest = null
 
-// 当前自由对话持久化：面板重开/切换 tab 后回到上次那场对话（与 manualBook 同款思路）。
-// 读回发生在 loadState()（异步），这里只提供读写两个入口 + 内存值。
-function saveFreeState() {
-  if (_readingEmbedContext) return
-  try { chrome.storage.local.set({ freeConvKey: _freeKey || FREE_KEY }) } catch {}
+function isIncognitoFreeKey(key) {
+  return String(key || '').startsWith('__coread_free_incognito_')
 }
-function restoreFreeKey() {
-  return isFreeConvKey(_freeKey) ? _freeKey : FREE_KEY
+
+window.addEventListener('pagehide', () => {
+  incognitoRequest?.abort()
+  incognitoRequest = null
+  incognitoConversations.clear()
+})
+
+function saveFreeState() {
+  if (_readingEmbedContext || isIncognitoFreeKey(_freeKey)) return
+  try { chrome.storage.local.set({ freeConvKey: _freeKey }) } catch {}
 }
 let _savedReadingAnn = null  // 进入自由模式前暂存的读书模式选中引用（退出自由模式时恢复）
 let _savedExitCtx = null  // 进入自由模式前 _currentBook 的快照（退出时恢复实时上下文用）
@@ -72,6 +74,7 @@ function isVideoConvKey(key) {
 
 // 侧栏调试上报（与 content.js 的 postDebug 同写 receiver/inbox/debug.jsonl，source=sidebar）
 function postSidebarDebug(data) {
+  if (_freeMode && isIncognitoFreeKey(_freeKey)) return
   try {
     fetch(`${RECEIVER}/debug`, {
       method: 'POST',
@@ -331,8 +334,14 @@ function mdColAlign(sepCell) {
   return ''
 }
 
+// 带读页的 [原文] 是定位句子的内部标记，不是回复内容。旧回复或模型转述里残留时，显示前去掉，
+// 不把可见字符藏起来冒充已经清除；不改原数据库里的文字。
+function displayReplyText(value) {
+  return String(value == null ? '' : value).replace(/[ \t]*\[原文\](?:[ \t]*\n)?/g, '')
+}
+
 function mdToHtml(src, sources) {
-  const lines = String(src == null ? '' : src).replace(/\r\n?/g, '\n').split('\n')
+  const lines = displayReplyText(src).replace(/\r\n?/g, '\n').split('\n')
   const out = []
   // 材料编号 → 折叠块 HTML（2026-10-27）：一次渲染共用一张表，正文里的 [3] 换成第 3 条的块。
   // 表里没有的编号保持原样文字（模型编了不存在的号，或者旧消息没带材料）——不猜、不藏。
@@ -750,6 +759,35 @@ function stopReplySpeech() {
   finishReplySpeech(state)
 }
 
+/**
+ * 朗读按钮固定贴在气泡右下角外侧，位置不跳动。只有它真的和右侧提问跳转条叠在一起时，
+ * 才给跳转条加一个临时让位类；指针离开气泡（或焦点离开朗读按钮）立即恢复。
+ */
+let replyJumpAvoidFrame = 0
+function syncReplyJumpAvoidance() {
+  const jump = document.getElementById('jump-fab')
+  if (!jump) return
+  const bubble = document.querySelector('.msg-assistant .bubble:hover')
+    || document.querySelector('.msg-assistant:focus-within .bubble')
+  const actions = bubble?.querySelector(':scope > .reply-actions')
+  let overlap = false
+  if (actions) {
+    const a = actions.getBoundingClientRect(), j = jump.getBoundingClientRect()
+    overlap = a.width > 0 && a.height > 0 && j.width > 0 && j.height > 0
+      && a.left < j.right && a.right > j.left && a.top < j.bottom && a.bottom > j.top
+  }
+  jump.classList.toggle('is-yielding-reply', overlap)
+}
+function scheduleReplyJumpAvoidance() {
+  if (replyJumpAvoidFrame) return
+  replyJumpAvoidFrame = requestAnimationFrame(() => {
+    replyJumpAvoidFrame = 0
+    syncReplyJumpAvoidance()
+  })
+}
+document.getElementById('msgs')?.addEventListener('scroll', scheduleReplyJumpAvoidance, { passive: true })
+window.addEventListener('resize', scheduleReplyJumpAvoidance)
+
 function ensureReplySpeakButton(el) {
   if (!el || el.querySelector('.retry-answer')) return
   const bubble = el.querySelector('.bubble')
@@ -764,6 +802,10 @@ function ensureReplySpeakButton(el) {
   button.addEventListener('click', () => toggleReplySpeech(button))
   actions.appendChild(button)
   bubble.appendChild(actions)
+  bubble.addEventListener('pointerenter', scheduleReplyJumpAvoidance)
+  bubble.addEventListener('pointerleave', scheduleReplyJumpAvoidance)
+  actions.addEventListener('focusin', scheduleReplyJumpAvoidance)
+  actions.addEventListener('focusout', scheduleReplyJumpAvoidance)
 }
 
 function replySpeechPcmToSamples(bytes) {
@@ -966,8 +1008,6 @@ let _sseOpen = false        // SSE 连接：回复能不能实时推过来（决
 let _pingTimer = null
 
 function refreshDot() {
-  const setup = document.getElementById('desktop-setup')
-  if (setup) setup.hidden = _backendAlive
   const dot = document.getElementById('dot')
   if (!dot) return
   dot.style.background = (_backendAlive && _sseOpen) ? '#07c160' : '#ddd'
@@ -984,10 +1024,11 @@ function setBackendAlive(alive) {
   // 故障，而它们都表现成一个灰点（2026-10-20 用户报"接收端在跑、灯是灰的"，
   // 就是靠这行日志分清的）。
   if (was !== alive) postSidebarDebug({ stage: 'conn-state', alive, sse: _sseOpen })
-  refreshDot()   // 灯是唯一的常驻提示；发送被拦时的解释走弹窗（见 showSendFailedNotice）
-  // 本机服务刚起来（启动顺序常是"先开侧栏、后开 CoRead"）：无书界面正停在
-  // 「读不到已读书籍」的话顺手重拉一次书单，省得用户自己去找那个「重试」
-  if (alive && !was && _nbShown && _booksFailed) refreshNoBookBooks()
+  refreshDot()
+  // 连接提示和内容共用中间区域；连接变化时立即切换，不等书单请求来决定连接状态。
+  if (was !== alive) renderNoBookView()
+  // 先开侧栏、后启动 CoRead 时，连接恢复后自动取回内容。
+  if (alive && !was && _nbShown) refreshNoBookBooks()
   // 本机服务刚起来：补一次"图里有几个点"的基线（见 initGraphCoachBaseline）。
   // 少了它，先开侧栏后启动 CoRead 的用户永远等不到第一个知识点的引导。
   if (alive && !was) {
@@ -1189,7 +1230,7 @@ async function loadState() {
     const data = await chrome.storage.local.get(['refs', 'refNumCounter', 'selectedRef', 'pendingSelectRef', 'fontSize', 'manualBook', 'freeConvKey'])
     // 恢复自由模式上次所在的对话（2026-11 多对话）：清单拉到后 loadFreeConversations
     // 会校正失效的 key（对话已被归档/删除 → 落到最近活跃的一场）
-    if (isFreeConvKey(data.freeConvKey)) _freeKey = data.freeConvKey
+    if (isFreeConvKey(data.freeConvKey) && data.freeConvKey !== FREE_KEY && !isIncognitoFreeKey(data.freeConvKey)) _freeKey = data.freeConvKey
     // 恢复用户设定的消息字号（AI-002）
     if (data.fontSize) { _fontSize = data.fontSize; applyFontSize() }
     if (data.refs?.length) {
@@ -2137,7 +2178,7 @@ function setFontSize(n) {
 function effectiveBook() {
   if (_readingEmbedContext) return _readingEmbedContext
   if (_conversationExited) return null
-  if (_freeMode) return { base: _freeKey || FREE_KEY, bookTitle: freeConvTitle(_freeKey) }
+  if (_freeMode) return _freeKey ? { base: _freeKey, bookTitle: freeConvTitle(_freeKey) } : null
   if (_manualBook) return _manualBook
   return _currentBook
 }
@@ -2434,7 +2475,7 @@ async function refreshCurrentBook() {
       if (_conversationExited) return
       if (!/^[A-Za-z0-9_]{12,}$/.test(document.conversation || '')) return
       if (isFreeConvKey(document.conversation)) {
-        if (!_freeMode) await toggleFreeMode({ autoCreate: false })
+        if (!_freeMode) await toggleFreeMode()
         await switchFreeConversation(document.conversation)
       } else {
         if (_freeMode) await toggleFreeMode({ refreshReading: false })
@@ -2446,7 +2487,7 @@ async function refreshCurrentBook() {
   } catch {}
   // 自由模式期间保持自由上下文：不被面板重开/活动 tab 变化刷新覆盖（退出时手动恢复）
   if (_freeMode) {
-    applyBookContext({ bookId: _freeKey || FREE_KEY, bookTitle: freeConvTitle(_freeKey) })
+    applyBookContext({ bookId: _freeKey, bookTitle: freeConvTitle(_freeKey) })
     return
   }
   let r = null
@@ -2811,7 +2852,7 @@ async function applyWereadBroadcast(msg, sender) {
 // 界面不可见）也要能从「⋯ 菜单 / 手动选书横幅」翻别本书的记录。
 let _bookPickerList = []   // GET /books 的结果（无书界面书单 + 弹窗共用一份）
 let _booksLoaded = false   // 成功拉到过（有缓存就不再重复打请求）
-let _booksFailed = false   // 上次拉取失败（本机服务没起来）→ 界面显示「重试」
+let _booksFailed = false   // 上次读取书籍失败；连接状态另由 _backendAlive 判断
 let _booksLoading = false  // 正在拉取（首屏没缓存时显示「加载中…」）
 let _nbShown = false       // 无书界面上一轮是否可见：只在「隐藏 → 显示」那一刻拉一次
 let _nbRenderKey = null    // 上次渲染的书单指纹：没变就不重建 DOM（见 renderNoBookList）
@@ -2820,36 +2861,28 @@ const NB_SEARCH_MIN = 6    // 书多于这个数才显示搜索框（书少时�
 // ── 无书默认界面 ──────────────────────────────────────────────────────────────
 // 显示/隐藏 + 同步禁用聊天输入（无书时发消息没有归属书，历史回放无从展示，
 // 直接禁用输入让行为规范）
-/**
- * 底部那一格二选一：`#footer`（输入区）还是 `#nb-reader-bar`（PDF 入口）（2026-11）。
- *
- * 为什么不是"两个都留着"：那一格只有 36px 高，无书时的输入框还是**禁用**状态、
- * 只写着一句"未检测到书籍：请打开微信读书中的书"——它占着唯一的位置，
- * 却回答不了"我手上就是一份 PDF"这个问题，所以让它让位。
- *
- * ⚠️ 但**本机服务没起来时不让位**（`_booksFailed`）：那时书单区显示的是
- * "读不到已读书籍 + 重试"，PDF 入口这时候点下去只会拿到"打不开"——
- * 该看见的是故障本身，不是一枚点了会报错的按钮。
- * 书籍页签的无书状态才显示 PDF 入口，且需要本机服务可用。代读页使用自己的底部入口。
- *
- * ⚠️ 调用点有两处，别只留一处：本函数由 renderNoBookView 调（它每次切上下文都跑），
- * 而 `_booksFailed` 是**拉书单之后**才知道的——`refreshNoBookBooks` 拿到结果还要再调一次，
- * 否则本机服务挂掉时底部会一直停着那枚没用的 PDF 按钮。
- */
+// 未连接的无书页面由中间的连接说明接管；连上后再显示输入区或阅读器入口。
 function renderBottomSlot(noBook) {
   const readerBar = document.getElementById('nb-reader-bar')
   const footer = document.getElementById('footer')
+  const disconnected = !!noBook && !_backendAlive
   const showReadingShortcut = !!noBook && _nbTab === 'video'
-  const showReaderBar = !!noBook && !showReadingShortcut && !_booksFailed
+  const showReaderBar = !!noBook && !disconnected && !showReadingShortcut && !_booksFailed
   if (readerBar) readerBar.hidden = !showReaderBar
-  if (footer) footer.hidden = showReaderBar || showReadingShortcut
+  if (footer) footer.hidden = disconnected || showReaderBar || showReadingShortcut
 }
 
 function renderNoBookView() {
   const view = document.getElementById('no-book-view')
   const msgs = document.getElementById('msgs')
   const noBook = !_freeMode && !effectiveBookBase()
-  if (view) view.hidden = !noBook
+  const noFreeConversation = _freeMode && !_freeKey
+  if (view) {
+    view.hidden = !noBook
+    view.classList.toggle('is-disconnected', !_backendAlive)
+  }
+  const connection = document.getElementById('nb-connection')
+  if (connection) connection.hidden = _backendAlive
   if (msgs) msgs.style.display = noBook ? 'none' : ''
   // 开场卡归消息区：无书（读书模式下没检测到书）时整格由「无书默认界面」接管，
   // 卡也跟着收起——否则它会在书单下面留着半张，看着像"上一本书的残影"。
@@ -2865,30 +2898,18 @@ function renderNoBookView() {
   const sendBtn = document.getElementById('send-btn')
   const attachBtn = document.getElementById('attach-btn')
   if (input) {
-    input.disabled = noBook
-    /**
-     * 无书时输入框整条会被 PDF 入口条取代（见下面 renderBottomSlot），
-     * 所以这句占位文案**只有在本机服务没起来时**才真的看得见（那时输入框留着）。
-     * 还是照旧写上：万一将来又把输入框留下来了，它至少说的是实话。
-     */
+    input.disabled = noBook || noFreeConversation
     input.placeholder = noBook
-      ? '未检测到书籍：请打开微信读书中的书'   // 输入框只有 ~18 个字宽，再长会被截断
-      : '输入你的问题…'
+      ? '未检测到书籍：请打开微信读书中的书'
+      : noFreeConversation ? '先新建或打开一场对话' : '输入你的问题…'
   }
-  if (sendBtn) sendBtn.disabled = noBook
-  if (attachBtn) attachBtn.disabled = noBook
-  /**
-   * 底部那一格（输入框 / PDF 入口）**每次都要重算**，不能只在 noBook 变的时候算。
-   *
-   * 踩到过：原先写成 `if (noBook && !_nbShown) renderBottomSlot(...)`，于是本机服务挂着的时候
-   * ——启动时先画一次（那时 `_booksFailed` 还是假）→ 拉书单失败置真 → 重画时 `_nbShown`
-   * 已经是真、整段被跳过 → 底部永远停着那枚点了只会报错的 PDF 按钮。
-   * 这个函数很便宜（两次 getElementById + 两个 hidden 赋值），值得每次算。
-   */
+  if (sendBtn) sendBtn.disabled = noBook || noFreeConversation
+  if (attachBtn) attachBtn.disabled = noBook || noFreeConversation
+  // 页签和连接状态都影响底部入口，每次同步。
   renderBottomSlot(noBook)
   // 内联书单：进无书界面那一刻刷新一次（本函数被 applyBookContext 频繁调用——
   // 切 tab / 切上下文都会走——所以只在「隐藏 → 显示」时打请求，其余时候用缓存渲染）
-  if (noBook && !_nbShown) refreshNoBookBooks()
+  if (noBook && !_nbShown && _backendAlive) refreshNoBookBooks()
   _nbShown = noBook
   renderNoBookList()
   /**
@@ -3144,7 +3165,9 @@ function ensureNbTabs() {
 }
 
 let _videoHistory = null      // GET /video-conversations 的结果（null = 还没拉过）
+const _videoSending = new Map() // 刚点下的代读，在主程序列表接手之前先显示在侧栏
 let _videoHistoryLoading = false
+let _videoHistoryRefreshQueued = false
 let _videoHistoryFailed = false   // 上一次拉取失败（服务没起来/断线）：空态要说明"在重试"，不能装成"没有"
 let _videoHistoryRetryTimer = 0
 let _videoPollTimer = 0       // 有视频在代读时的轮询句柄（进度要一直看得到）
@@ -3156,11 +3179,12 @@ let _videoPollTimer = 0       // 有视频在代读时的轮询句柄（进度�
  * 关掉再开侧栏都还在；有 pending 时每 4 秒拉一次直到结束。
  */
 function videoPendingInfo(key) {
-  return (_videoHistory || []).find((v) => v.key === key) || null
+  const local = _videoSending.get(key)
+  return (local?.pending && local) || (_videoHistory || []).find((v) => v.key === key) || null
 }
 function scheduleVideoPoll() {
   clearTimeout(_videoPollTimer)
-  if (!(_videoHistory || []).some((v) => v.pending)) return
+  if (!(_videoHistory || []).some((v) => v.pending) && ![..._videoSending.values()].some(v => v.pending)) return
   _videoPollTimer = setTimeout(() => { refreshVideoHistory() }, 4000)
 }
 
@@ -3367,15 +3391,24 @@ function scheduleVideoHistoryRetry() {
  * 空列表时退回原来那张居中空态。
  */
 async function refreshVideoHistory() {
-  if (_videoHistoryLoading) return
+  if (_videoHistoryLoading) {
+    _videoHistoryRefreshQueued = true
+    return
+  }
   _videoHistoryLoading = true
   try {
     await loadVideoMetaCache()
     await syncVideoState()
+    // 只有提交确认之后发出的列表请求，才可以接手侧栏里的新任务。
+    const submitted = [..._videoSending.values()].filter(v => v.pending)
     const resp = await fetch(`${RECEIVER}/video-conversations`)
     const data = await resp.json()
     if (!resp.ok) throw Error(`HTTP ${resp.status}`)
     _videoHistory = Array.isArray(data?.videos) ? data.videos : []
+    const keys = new Set(_videoHistory.map(v => v.key))
+    for (const row of submitted) {
+      if (keys.has(row.key) && _videoSending.get(row.key) === row) _videoSending.delete(row.key)
+    }
     _videoHistoryFailed = false
     await ensureVideoCovers(_videoHistory)
     await syncVideoState()
@@ -3388,6 +3421,10 @@ async function refreshVideoHistory() {
     paintVideoCard()
     scheduleVideoPoll()
     scheduleVideoHistoryRetry()
+    if (_videoHistoryRefreshQueued) {
+      _videoHistoryRefreshQueued = false
+      void refreshVideoHistory()
+    }
   }
 }
 
@@ -3434,6 +3471,36 @@ function videoResultIsUnread(id) {
   try { return localStorage.getItem('coread-video-viewed:' + id) !== '1' } catch { return false }
 }
 
+let _videoReplyObserver
+function observeVideoReply(el) {
+  if (!el.dataset.book?.startsWith('video_') || !videoResultIsUnread(el.dataset.messageId)) return
+  _videoReplyObserver ??= new IntersectionObserver(entries => {
+    if (document.visibilityState !== 'visible') return
+    let changed = false
+    for (const { target, intersectionRect } of entries) {
+      if (intersectionRect.height <= 0 || !target.isConnected || !msgInCurrentContext(target)) continue
+      _videoReplyObserver.unobserve(target)
+      const id = target.dataset.messageId
+      if (!videoResultIsUnread(id)) continue
+      try {
+        localStorage.setItem('coread-video-viewed:' + id, '1')
+        changed = true
+      } catch {}
+    }
+    if (changed) void syncVideoState()
+  }, { root: document.getElementById('msgs') })
+  _videoReplyObserver.observe(el)
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !_videoReplyObserver) return
+  // 侧栏隐藏时出现的回复，回来后重新判断是否进入可见区域。
+  for (const el of nodesInContext()) {
+    _videoReplyObserver.unobserve(el)
+    observeVideoReply(el)
+  }
+})
+
 window.addEventListener('storage', event => {
   if (event.key?.startsWith('coread-video-viewed:')) {
     syncVideoState()
@@ -3441,7 +3508,17 @@ window.addEventListener('storage', event => {
   }
 })
 
-function paintVideoHistory() {
+function videoListRows(history, localRows, queue) {
+  const pending = history.filter(v => v.pending)
+  const pendingKeys = new Set(pending.map(v => v.key))
+  const sending = [...localRows].reverse().filter(v => !pendingKeys.has(v.key))
+  const sendingKeys = new Set(sending.map(v => v.key))
+  const waiting = queue.filter(v => !sendingKeys.has(v.key))
+  const shown = new Set([...pending, ...sending, ...waiting].map(v => v.key))
+  return [...sending, ...pending, ...waiting, ...history.filter(v => !shown.has(v.key))]
+}
+
+function paintVideoHistory({ revealNewReading = false } = {}) {
   const listEl = document.getElementById('nb-video-list')
   const msgEl = document.getElementById('nb-empty')
   const searchEl = document.getElementById('nb-video-search')
@@ -3452,7 +3529,9 @@ function paintVideoHistory() {
     if (searchEl) searchEl.hidden = true
     return
   }
-  const all = _videoHistory || []
+  const history = _videoHistory || []
+  const queue = window.coreadFavoriteQueue?.(history) || []
+  const all = videoListRows(history, _videoSending.values(), queue)
   // 页签行右端的计数：书籍页签显示本数，视频页签显示支数（同一个元素，2026-12 用户要求）。
   // 搜索时也显示总数（和书籍页签一致：计数说的是"有多少"，不是"筛出了多少"）。
   const countEl = document.getElementById('nb-books-count')
@@ -3465,7 +3544,7 @@ function paintVideoHistory() {
   const showSearch = all.length > 0
   if (searchEl) searchEl.hidden = !showSearch
   const q = (showSearch && searchEl ? searchEl.value : '').trim().toLowerCase()
-  const items = q ? all.filter((v) => String(v.title || '').toLowerCase().includes(q)) : all
+  const items = q ? all.filter(v => v.preparing || v.pending || String(v.title || '').toLowerCase().includes(q)) : all
   if (!all.length) {
     listEl.hidden = true
     listEl.innerHTML = ''
@@ -3511,7 +3590,7 @@ function paintVideoHistory() {
     // 当前正在看的这支视频，content script 刚取回过封面，比缓存还新
     const liveKey = videoMetaKeyOfSource(_videoSource)
     const live = metaKey && liveKey === metaKey && _videoSource && !_videoSource.error ? _videoSource : null
-    const cover = cached.cover || (live && live.cover) || ''
+    const cover = cached.cover || v.cover || (live && live.cover) || ''
     const duration = Number(cached.duration || (live && live.duration) || 0)
     const owner = String(cached.owner || (live && live.owner) || '')
     const row = document.createElement('div')
@@ -3519,21 +3598,30 @@ function paintVideoHistory() {
     // 失败态：这场代读一次成功的结果都没有（服务端 failed 字段，见 receiver 的 /video-conversations）。
     // 判定收在这里，画行、鼠标提示、点击三处共用同一个结论，不各算一遍。
     const failed = !!v.failed && !v.pending && !v.latestId
-    const unread = !v.pending && videoResultIsUnread(v.latestId)
-    row.classList.toggle('nv-unread', unread)
+    const unreadResult = !v.pending && videoResultIsUnread(v.latestId)
+    const unreadReply = videoResultIsUnread(v.latestReplyId)
+    row.classList.toggle('nv-unread', unreadResult || unreadReply)
     row.dataset.id = v.pending ? '' : String(v.latestId || '')
     row.dataset.key = String(v.key || '')
+    // 点开结果页时把标题带过去：新标签页一出现就能显示是哪支视频，而不是笼统的“代读”
+    row.dataset.title = String(v.title || '')
     row.dataset.pending = v.pending ? '1' : ''
     row.dataset.failed = failed ? '1' : ''
+    // 服务端确认这条失败还能重试（提问停在 failed、失败回复带 reply_to）才给按钮；
+    // 老数据/异常中断没法重试的行仍然只给「回原页面」的提示。
+    const canRetry = failed && Number(v.failedReplyId) > 0
+    if (canRetry) row.dataset.replyId = String(v.failedReplyId)
     if (failed) row.dataset.error = String(v.lastError || '')
     // 失败态必须有自己的措辞：这时候既没有上次结果、也不是在跑，说"还没有结果"会让人
     // 以为再等等就有（2026-12 用户实报"这一项点不开"，就是这么被误读的）。
-    row.title = v.pending
-      ? '这次还在代读，完成后可在列表查看'
+    row.title = v.preparing || v.pending ? '' : unreadReply
+      ? '这条视频有新的 AI 回复，打开后可在侧栏对话查看'
+      : v.favoritePhase
+      ? [v.favoritePhase, v.error].filter(Boolean).join(' · ')
       : failed
         ? '这次代读失败了' + (String(v.lastError || '').trim() ? '：' + String(v.lastError).trim().slice(0, 80) : '')
           + '（打开原页面可重新发起代读）'
-        : (unread ? '代读结果尚未浏览' : v.latestId ? '打开最近一次代读结果' : '这份代读还没有结果')
+        : (unreadResult ? '代读结果尚未浏览' : v.latestId ? '打开最近一次代读结果' : '这份代读还没有结果')
     // 缩略图（4:3）：有封面用封面；没有（或加载失败）**直接写"暂无封面"**——
     // 用户明确否掉了"看起来像正在加载"的两版（色块+首字、渐变+播放键）。
     const thumb = document.createElement('span')
@@ -3584,7 +3672,13 @@ function paintVideoHistory() {
     meta.className = 'nv-meta'
     const metaText = document.createElement('span')
     metaText.className = 'nv-meta-text'
-    if (v.pending) {
+    if (v.preparing) {
+      meta.classList.add('pending')
+      metaText.textContent = v.preparing
+    } else if (v.favoritePhase) {
+      if (v.fetching) meta.classList.add('pending')
+      metaText.textContent = v.favoritePhase
+    } else if (v.pending) {
       // 正在代读：用运行态替换日期。有逐段进度就显示"5/19 · 段标题"（2026-12-09），
       // 还没开始分段/旧主程序没有进度通道时退回已跑时长 —— 用户要能一直看见"它在工作"。
       meta.classList.add('pending')
@@ -3622,11 +3716,23 @@ function paintVideoHistory() {
     del.title = `删除这${words.measure}${words.noun}的代读记录`
     del.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>'
     del.addEventListener('click', (e) => { e.stopPropagation(); deleteVideoConversation(v) })
-    meta.append(metaText, siteEl, del)
+    meta.append(metaText)
+    if (canRetry) {
+      const retryBtn = document.createElement('button')
+      retryBtn.type = 'button'
+      retryBtn.className = 'nv-retry'
+      retryBtn.textContent = '重试'
+      retryBtn.title = '用已保存的正文重新代读，不用回原页面'
+      retryBtn.addEventListener('click', (e) => { e.stopPropagation(); retryVideoReading(v, retryBtn) })
+      meta.append(retryBtn)
+    }
+    meta.append(siteEl)
+    if (!v.favoritePhase && !_videoSending.has(v.key)) meta.append(del)
     main.append(title, meta)
     row.append(thumbWrap, main)
     listEl.appendChild(row)
   }
+  if (revealNewReading) listEl.scrollTop = 0
 }
 
 /**
@@ -3735,7 +3841,6 @@ let _videoSource = null   // 取回的字幕结果，或 { error, code, transien
 let _videoLoading = false
 let _videoTabId = null
 let _videoRevision = 0
-const _videoSending = new Set()
 let _videoAt = 0          // 上一次真正去取字幕的时间：瞬态失败要能自动重来，又不能一秒内反复打接口
 let _videoInjectedFor = '' // 已经补注入过内容脚本的页面（tabId|url）：同一页面只补一次
 const VIDEO_MSG_TRIES = 8 // 等内容脚本就绪：8 次、间隔 700ms（加上前面两次探问，最坏约 5.6 秒）
@@ -3818,14 +3923,12 @@ function paintVideoCard() {
   // 用户实报"点完不知道有没有在工作"，所以运行态要一直挂在入口上。
   const key = videoConversationKey(src)
   const running = !!(key && videoPendingInfo(key)?.pending)
-  const sending = _videoSending.has(key)
+  const preparing = _videoSending.get(key)?.preparing
   act.hidden = false
-  act.textContent = sending
-    ? (src.ocrBusy ? '正在识别图片文字…' : videoNeedsAsr(src) ? '正在准备原文…' : '正在提交…')
-    : running ? '正在代读…'
+  act.textContent = preparing || (running ? '正在代读…'
       : src.kind === 'article' ? '代读这篇图文'
-        : src.kind === 'note' ? (src.site === 'douyin' ? '代读这篇图文' : '代读整条笔记') : '代读整个视频'
-  act.disabled = sending || running
+        : src.kind === 'note' ? (src.site === 'douyin' ? '代读这篇图文' : '代读整条笔记') : '代读整个视频')
+  act.disabled = !!preparing || running
 }
 
 /**
@@ -4113,6 +4216,9 @@ function videoConversationKey(src) {
  */
 async function startVideoReading() {
   const src = _videoSource
+  // 记住这次点击对应的源标签页：识别/转写可能要几十秒，用户中途切到别的标签页不代表这次点击作废。
+  // 后面补读页面数据要按这个标签页问，不能按"当前活动标签页"问（2026-12-19 实报：切走后就不读了）。
+  const sourceTabId = src?.tabId || _videoTabId
   // 上次没取到字幕（卡片正显示原因 + 「重试」）：这一下就是重取，别把它当成提交。
   // 例外：图文笔记 desc 为空但有图片地址 → 还能做图片文字识别，别在入口就退回；
   // 抖音视频和 B 站字幕走不通的视频 → 点这一下先在本机做语音转写。
@@ -4128,7 +4234,9 @@ async function startVideoReading() {
   if (!key) { showToast('认不出这是什么内容，请刷新页面后重试。', true); return }
   if (_videoSending.has(key) || videoPendingInfo(key)?.pending) return
   if (!_backendAlive) { showToast('CoRead 本机服务未运行，请双击 Start-CoRead.vbs 启动后重试。', true); pingOnce(); return }
-  _videoSending.add(key)
+  const row = { key, title: videoLabel(src), cover: src.cover, preparing: '正在准备内容…' }
+  _videoSending.set(key, row)
+  paintVideoHistory({ revealNewReading: true })
   paintVideoCard()
   try {
     const isNote = src.kind === 'note'
@@ -4139,8 +4247,13 @@ async function startVideoReading() {
       throw Error('请先从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用代读。')
     }
     if (needsAsr) {
-      const result = await localSpeech.videoText(src.tabId, src.url, key)
-      if (!result || _videoSource !== src) return
+      row.preparing = '正在转写视频声音…'
+      paintVideoHistory()
+      paintVideoCard()
+      const result = await localSpeech.videoText(src.tabId || sourceTabId, src.url, key)
+      // 这里只认转写结果还在不在，不认侧栏当前展示的是不是这条源：切走标签页时
+      // refreshVideoEntry 会把 _videoSource 清成 null / 换成新对象，但这次转写仍然有效。
+      if (!result) return
       src.text = result.text
       src.segments = result.segments
       if (result.title) src.title = result.title
@@ -4150,17 +4263,49 @@ async function startVideoReading() {
       if (src.asrFallback) src.hint = '字幕来自语音转写，可能有错字'
       await rememberVideoSourceMeta(src)
     }
+    // 小红书笔记：从信息流点开时，页面状态会先落一份"只有封面、没有描述"的占位数据，
+    // 详情稍后才补齐。侧栏在那一刻读到的半截数据会被一直记住，等到用户点"代读整条笔记"时
+    // 就只识别了第一张图（2026-12-19 实报：16 张图的笔记只读出第一张的 254 字）。
+    // 所以提交前按当前页面重新读一次；读不到新数据就沿用原来的，不拦用户。
+    if (isNote && src.site === 'xiaohongshu' && src.url && sourceTabId) {
+      // 按发起代读时的源标签页取，不用"当前活动标签页"：切到别的标签页后，原笔记标签页仍在后台，
+      // 内容脚本还能回答；若原标签页已经导航到别处，就不再补读，沿用点击时拿到的数据。
+      const sourceTab = await chrome.tabs.get(sourceTabId).catch(() => null)
+      if (sourceTab?.id && String(sourceTab.url || '') === src.url) {
+        const fresh = await chrome.tabs.sendMessage(sourceTab.id, { action: 'coreadXhsNoteV2' }).catch(() => null)
+        if (fresh?.ok && fresh.kind === 'note' && fresh.noteId === src.noteId) {
+          // 只在这次真读到图片时覆盖：读不到新图片就沿用旧的，别把已有地址清空。
+          if (Array.isArray(fresh.images) && fresh.images.length) {
+            src.images = fresh.images
+            src.needsImageText = true
+          }
+          if (typeof fresh.text === 'string') src.text = fresh.text
+          if (fresh.title) src.title = fresh.title
+          if (fresh.cover) src.cover = fresh.cover
+          if (fresh.owner) src.owner = fresh.owner
+          src.chars = String(src.text || '').length
+        }
+      }
+    }
     // 正文画在图片里的图文笔记：页面只给了图片地址，先让后台把图片文字识别出来再提交。
-    // 描述很短（needsImageText）或为空都要识别；识别可能十几秒到几十秒，按钮上会显示进度。
+    // 描述很短（needsImageText）或为空都要识别；识别可能十几秒到几十秒。
     if (isNote && src.needsImageText && Array.isArray(src.images) && src.images.length) {
-      src.ocrBusy = true
+      Object.assign(row, { title: videoLabel(src), cover: src.cover, preparing: '正在识别图片文字…' })
+      paintVideoHistory()
       paintVideoCard()
-      showToast('正文在图片里，正在识别图片文字…')
       const reply = await chrome.runtime.sendMessage({ action: 'noteOcr', urls: src.images })
-      src.ocrBusy = false
-      paintVideoCard()
-      if (_videoSource !== src) return
+      // 识别期间用户切到别的标签页时，refreshVideoEntry 会替换/清空 _videoSource；
+      // 这只影响侧栏当前展示哪张卡片，不影响这次已经拿到识别结果的提交。不要在这里 return。
       if (!reply?.ok) throw Error(reply?.error || '图片文字识别失败')
+      const failed = Array.isArray(reply.images) ? reply.images.filter(image => !image.ok) : []
+      // 有图没识别成功时不能用"剩下的那几张"冒充整条笔记：16 张里只读出 1 张，代读就会
+      // 把第一张图当成全文（2026-12-19 用户实报）。在写回 src.text 之前停下来，把原因
+      // 说清楚让用户重试；此时 src 还保持提交前的样子，重试不会把半截结果再拼一遍。
+      if (failed.length) {
+        throw Error('有 ' + failed.length + ' 张图片没识别成功（'
+          + failed.map(image => '第 ' + image.index + ' 张：' + image.error).join('；')
+          + '）。为避免把半篇内容当成全文，这次没有提交代读，请稍后重试')
+      }
       const desc = String(src.text || '').trim()
       const merged = [desc, String(reply.text || '').trim()].filter(Boolean).join('\n\n')
       if (!merged) throw Error('图片里没有识别出文字（可能不是文字图）')
@@ -4168,16 +4313,14 @@ async function startVideoReading() {
       src.chars = merged.length
       src.ocrImages = reply.images
       src.textSource = 'image-ocr'
-      const truncated = Number(reply.found) > Number(reply.total)
-      const recognized = Number(reply.recognized) || 0
-      const failed = Array.isArray(reply.images) ? reply.images.filter(image => !image.ok) : []
-      const failureHint = failed.length
-        ? '；' + failed.length + ' 张没处理成功（' + failed.map(image => '第 ' + image.index + ' 张：' + image.error).join('；') + '）'
-        : ''
-      showToast('共 ' + reply.found + ' 张图片，识出文字 ' + recognized + ' 张'
-        + failureHint + (truncated ? '；只处理前 ' + reply.total + ' 张' : '') + '（可能有错字）')
+      if (Number(reply.found) > Number(reply.total)) {
+        showToast('这篇笔记有 ' + reply.found + ' 张图片，本次只识别前 ' + reply.total + ' 张。')
+      }
     }
     const title = videoLabel(src)
+    Object.assign(row, { title, cover: src.cover, preparing: '正在提交代读…' })
+    paintVideoHistory()
+    paintVideoCard()
     const resp = await fetch(`${RECEIVER}/chat`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -4202,18 +4345,47 @@ async function startVideoReading() {
     })
     const receipt = await resp.json().catch(() => null)
     if (!resp.ok) throw Error(receipt?.error || `请求失败（HTTP ${resp.status}）`)
-    showToast('已开始代读，完成后可在代读列表查看')
-    // 立刻把列表刷成"正在代读…"（服务端 pending 是唯一事实来源，这里只是别等下一轮轮询）
-    const old = videoPendingInfo(key)
-    if (old) Object.assign(old, { latestId: 0, pending: true, pendingSince: receipt?.timestamp || Date.now(), progress: null })
-    paintVideoHistory()
+    Object.assign(row, { preparing: '', pending: true, pendingSince: receipt?.timestamp || Date.now() })
     refreshVideoHistory()
   } catch (e) {
     showToast(String((e && e.message) || '代读未能提交，请重试。'), true)
   } finally {
-    _videoSending.delete(key)
-    if (src) src.ocrBusy = false
+    if (!row.pending) _videoSending.delete(key)
+    paintVideoHistory()
     paintVideoCard()
+  }
+}
+/**
+ * 失败行上的「重试」：不需要回视频页。代读发起时整段字幕已经随提问落库
+ * （receiver 的 /chat 存进 payload.guidedReading.text），这里只请接收端把原提问
+ * 重新排队（/chat-retry），主程序会用库里那份正文再跑一遍。
+ * 成功后这一行当场切成运行态，之后以 /video-conversations 的 pending 为准。
+ */
+async function retryVideoReading(item, button) {
+  const key = String(item?.key || '')
+  const replyId = Number(item?.failedReplyId) || 0
+  if (!key || !replyId) { showToast(videoRetryHint(key), true); return }
+  if (item.pending || _videoSending.has(key)) return
+  if (!_backendAlive) { showToast('CoRead 本机服务未运行，请双击 Start-CoRead.vbs 启动后重试。', true); pingOnce(); return }
+  if (button) { button.disabled = true; button.textContent = '正在重试…' }
+  try {
+    const response = await fetch(RECEIVER + '/chat-retry', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ replyId }),
+    })
+    const result = await response.json().catch(() => null)
+    if (!response.ok || !result?.ok) throw Error(result?.error || `重试未提交（HTTP ${response.status}）`)
+    Object.assign(item, {
+      pending: true,
+      pendingSince: Number(result.timestamp) || Date.now(),
+      failed: false,
+      lastError: '',
+    })
+    paintVideoHistory()
+    paintVideoCard()
+    void refreshVideoHistory()
+  } catch (e) {
+    if (button) { button.disabled = false; button.textContent = '重试' }
+    showToast(String((e && e.message) || '重试未提交，请稍后再试。'), true)
   }
 }
 document.getElementById('nb-video-act')?.addEventListener('click', () => startVideoReading())
@@ -4239,16 +4411,16 @@ document.getElementById('nb-video-list')?.addEventListener('click', (event) => {
       // 后半句该讲的是下一步（重试入口在哪），不是复述程序内部流程。
       const why = String(row.dataset.error || '').trim().split(/[。；]/)[0]
       showToast((why ? '这次代读失败了：' + why + '。' : '这次代读失败了，没有结果可打开。')
-        + videoRetryHint(row.dataset.key), true)
+        + (row.dataset.replyId ? '点这一行上的「重试」可以重新代读。' : videoRetryHint(row.dataset.key)), true)
     }
     return
   }
-  void openVideoReadingResult(id)
+  void openVideoReadingResult(id, row?.dataset?.title || '')
 })
 
-async function openVideoReadingResult(id) {
+async function openVideoReadingResult(id, title = '') {
   try {
-    const result = await chrome.runtime.sendMessage({ action: 'openReadingResultPage', messageId: id })
+    const result = await chrome.runtime.sendMessage({ action: 'openReadingResultPage', messageId: id, title })
     if (result?.ok) {
       _conversationExited = false
       await refreshCurrentBook()
@@ -4258,6 +4430,7 @@ async function openVideoReadingResult(id) {
   showToast('打不开代读结果页，请重载扩展后重试。', true)
   return false
 }
+
 
 
 function renderNoBookList() {
@@ -4306,7 +4479,7 @@ function renderNoBookList() {
 
   if (!total && _booksLoading) return showMsg('正在读取已读书籍…')
   if (!total && _booksFailed) {
-    return showMsg('读不到已读书籍', '请确认 CoRead 已启动，再点下面的「重试」',
+    return showMsg('暂时无法读取书籍', '请稍后重试',
       { err: true, retry: true })
   }
   if (!list.length) {
@@ -4756,6 +4929,7 @@ function rememberReplyIdentity(el, messageId) {
   if (!el || !Number(messageId)) return
   _seenReplyIds.add(Number(messageId))
   el.dataset.messageId = String(messageId)
+  observeVideoReply(el)
   window.CoreadReplyComments?.bindReply?.(el, messageId)
 }
 
@@ -4863,6 +5037,7 @@ function dropIntroIfReal(el) {
 //（函数声明提升、顶层链又跑得早），换成 const 会撞上暂时性死区、把整个侧栏脚本打断。
 var _msgsLog = []
 function msgsRecord(what, el, extra) {
+  if (isIncognitoFreeKey(el?.dataset?.book)) return
   try {
     _msgsLog.push({
       t: Date.now() % 100000,
@@ -4938,7 +5113,7 @@ function dropIntro() {
 //   输入框（想说什么直接打）和下方引用卡/书里的划线（起点）。
 //   所以 introPlan 只返回 title（主句），不再有 acts。
 const INTRO_TITLE = '和这本书聊起来'
-const PROD_RULES = '它知道你读到哪，只聊你已经读到的地方；自由对话不会被自动写进会意图'
+const PROD_RULES = '它知道你读到哪，只聊你已经读到的地方'
 
 /**
  * 开场箴言（2026-11 用户定调）。
@@ -4967,11 +5142,13 @@ const MOTTO = {
 
 function introPlan(base) {
   if (_freeMode) {
+    if (!base) return { title: '新建或打开一场自由对话' }
+    if (isIncognitoFreeKey(base)) return { title: '这是一场无痕对话', rules: '关闭侧栏后内容消失' }
     return {
       // 固定一句，**不写"第几场"**（2026-11 用户定调）：场次是个跟用户当下的意图
       // 无关的计数器——他刚新建了一场，关心的是"这场能干什么"，不是编号。
       title: '这是一场自由对话',
-      rules: '每场对话各自独立，归档时可以决定留下什么；自由对话不会被自动写进会意图',
+      rules: '普通对话会保留原文，闲置后自动整理进知识库',
     }
   }
   // 视频代读的对话（2026-12 用户实报：在视频结果页旁边，侧栏写着"这本书还没有对话"）。
@@ -5018,9 +5195,9 @@ function renderIntro() {
   // 留痕（2026-11 排查用）："该出现却没出现"时，唯一能区分"没轮到画 / 判据不满足 /
   // 画了又被清掉"的证据就是这一条。判定结果变了才上报一次 —— 每次上下文变化都刷屏的话，
   // 这份日志就没法读了；而"变了才报"恰好把用户看得见的每一次状态切换都记下来。
-  introTracePost({ base, real, loaded: _histLoaded, free: _freeMode, before: el.hidden, contentLen: el.innerHTML.length })
+  if (!isIncognitoFreeKey(base)) introTracePost({ base, real, loaded: _histLoaded, free: _freeMode, before: el.hidden, contentLen: el.innerHTML.length })
   // 无有效上下文（书架/首页，读书模式）→ 由「无书默认界面」接管，这里不画
-  if (!base || real || !_histLoaded) { dropIntro(); return }
+  if ((!base && !_freeMode) || real || (!_histLoaded && !_freeMode)) { dropIntro(); return }
   const plan = introPlan(base)
   if (!plan || !plan.title) { dropIntro(); return }   // 兜底：连一句话都给不出就别占地方
   // ── 结构：**永远三行**（2026-11 用户定调）────────────────────────────────
@@ -5062,7 +5239,8 @@ function syncIntro() {
  */
 function addBubble(role, content, extra, note, bookId, sources, messageId) {
   // assistant 消息去重
-  if (role === 'assistant') {
+  const incognito = isIncognitoFreeKey(bookId)
+  if (role === 'assistant' && !incognito) {
     const fp = (content || '').slice(0, 200)
     if (messageId ? _seenReplyIds.has(Number(messageId)) : _seenFingerprints.has(fp)) return null
     _seenFingerprints.add(fp)
@@ -5091,7 +5269,7 @@ function addBubble(role, content, extra, note, bookId, sources, messageId) {
       content, selectedText: note, bookTitle: popupRef.bookTitle, chapter: popupRef.chapter,
     }))
   } else {
-    if (_pendingRefs.length || _streamEl) {
+    if (!incognito && (_pendingRefs.length || _streamEl)) {
       if (_streamEl) {
         // 流式已显示但最终记录走了兜底路径（-1 标记丢失等）：就地升级/补齐，
         // 避免在已显示的气泡旁再渲染一个重复气泡
@@ -5114,7 +5292,7 @@ function addBubble(role, content, extra, note, bookId, sources, messageId) {
     el.innerHTML = mdBubble(content, sources)
   }
 
-  if (role === 'assistant') {
+  if (role === 'assistant' && !incognito) {
     rememberReplyIdentity(el, messageId)
     ensureReplySpeakButton(el)
   }
@@ -5383,13 +5561,35 @@ function connect() {
       const d = JSON.parse(e.data)
       if (d._seq) _lastEventId = Math.max(_lastEventId, d._seq)  // 记录进度，供续传
       if (d.type === 'connected') { setSseOpen(true); return }
-      if (d.type === 'readings-changed' && String(d.bookKey || '').startsWith('video_') && d.deletedIds?.length) {
-        const old = videoPendingInfo(d.bookKey)
-        if (old && d.deletedIds.includes(Number(old.latestId))) {
-          Object.assign(old, { latestId: 0, pending: true, pendingSince: Date.now(), progress: null })
-          paintVideoHistory()
+      if (d.type === 'readings-changed' && String(d.bookKey || '').startsWith('video_')) {
+        const key = String(d.bookKey)
+        // 视频列表的一项 = 一场对话：在结果页里删掉结果，等于删掉这一项（删除即收口归档）。
+        // 这里先把本地列表同步摘掉、不等后台收口完；归档完成后主程序会再推 refresh，列表以服务端为准。
+        if (d.deletedConversation) {
+          _videoSending.delete(key)
+          if (_videoHistory) {
+            _videoHistory = _videoHistory.filter((x) => x.key !== key)
+            paintVideoHistory()
+          }
+          return
         }
-        if (_nbTab === 'video') void refreshVideoHistory()
+        if (d.refresh) {
+          // 后台收口归档做完了（agent 已删库）：按服务端事实重拉——归档期间用户又对同一视频
+          // 发起新代读时，这一项此刻以「正在代读…」重新出现。
+          void refreshVideoHistory()
+          return
+        }
+        if (d.deletedIds?.length) {
+          // 重新生成 / 重新发起：旧结果被替换，这一项当场变成不可点的「正在代读…」。
+          const old = videoPendingInfo(key)
+          if (old && d.deletedIds.includes(Number(old.latestId))) {
+            Object.assign(old, { latestId: 0, pending: true, pendingSince: Date.now(), progress: null })
+            paintVideoHistory()
+          }
+          // 以服务端 pending 为准重拉一次：切到别的页签时列表也要已经换成运行态，
+          // 并且在它跑完之前保持轮询，跑完这一项才会重新可点。
+          void refreshVideoHistory()
+        }
         return
       }
       // 会意图刷新：关着也预排，打开时直接使用完整布局。
@@ -5411,16 +5611,8 @@ function connect() {
         finishStoppedTurn({ content: _awaitContent, bookKey: d.bookKey || _awaitBook, timestamp: d.timestamp })
         return
       }
-      // 2026-11 多对话：对话清单变化（新建/改名/归档/删除）→ 重拉清单刷新对话条与列表；
-      // 归档完成后当前对话若已被清掉，自动落到最近活跃的一场
       if (d.type === 'free-conversations-updated') {
-        const before = _freeKey
-        loadFreeConversations().then(async () => {
-          if (_freeMode && before && !_freeConvs.some((c) => c.key === before)) {
-            const next = _freeConvs.length ? _freeConvs[0].key : (await createFreeConversation({ silent: true }))
-            if (next) switchFreeConversation(next)
-          }
-        })
+        void loadFreeConversations()
         return
       }
       // agent 处理步骤（2026-10）：思考气泡按步骤换文案（resolve / answer）。
@@ -5476,6 +5668,9 @@ function connect() {
         return
       }
 
+      if (d.role === 'assistant' && d.id && !d.failed && !d.guidedReading && String(d.bookKey || '').startsWith('video_')) {
+        void refreshVideoHistory()
+      }
       if (d.role === 'assistant' && d.guidedReading && d.id) {
         lazySpeakPending = false   // 代读结果有自己的展示页，不走对话气泡朗读
         if (d.guidedReading.scope === '整个视频') {
@@ -5656,7 +5851,7 @@ function connect() {
 // 栈收口清空后没有可画的 → 图视图清除 hit 态高亮（栈结束即命中结束）。
 async function refreshStackHits({ revert = false } = {}) {
   const ctxBook = effectiveBookBase()
-  if (!ctxBook) return
+  if (!ctxBook || isIncognitoFreeKey(ctxBook)) return
   // 图视图不可用时：读书模式不拉；自由模式仍拉——窗体锁定条目（栈命中并入）不依赖图
   if (!graphView && !_freeMode) return
   let hits = null
@@ -5755,6 +5950,7 @@ async function requestStop() {
   // 只认事实：没有在飞的一轮（此刻按钮是「发送」）就忽略。
   // 回答已经开始打字时 _awaitingStop 仍是 true（见 isAnswerInFlight），所以这一条也放过。
   if (!isAnswerInFlight()) return
+  if (incognitoRequest && isIncognitoFreeKey(_awaitBook)) { incognitoRequest.abort(); return }
   const content = _awaitContent
   const ts = _awaitTs
   const book = _awaitBook
@@ -6048,7 +6244,7 @@ async function startReadingFromDialog(mode) {
       renderManualBanner()
     } else {
       // 独立文章走已有的独立对话机制，不伪造书籍、不串入当前书的历史。
-      if (!_freeMode) await toggleFreeMode({ autoCreate: false })
+      if (!_freeMode) await toggleFreeMode()
       const key = _readingDialogConversation || await createFreeConversation({ silent: true })
       if (!key) throw Error('无法新建文章对话，请检查 CoRead 本机服务后重试。')
       _readingDialogConversation = key
@@ -6160,11 +6356,9 @@ async function submit(options) {
   const attach = _pendingAttachment
   // 允许只有附件、没有正文；也允许只有命令块（「/相处」单独回车 = 只列清单）
   if (!content && !attach && !replyComments?.entries.length) return
-  // /归档（2026-11）：自由模式下的斜杠命令，直接弹出归档确认窗（要勾选产物去向，
-  // 不能像普通消息那样直接发出）。不发消息、不入队，输入框照常保留原文本。
-  if (_freeMode && content === '/归档') {
-    document.getElementById('cmd-menu').hidden = true
-    openFreeArchive(_freeKey)
+  if (_freeMode && !_freeKey) return
+  if (_freeMode && content === '/归档' && !isIncognitoFreeKey(_freeKey)) {
+    showToast('普通自由对话会保留原文，并在闲置后自动整理。')
     return
   }
   // 本机程序没在运行 → 不发，弹窗告知（2026-10）。
@@ -6172,6 +6366,10 @@ async function submit(options) {
   if (!_backendAlive) {
     showSendFailedNotice('CoRead 本机服务未运行，消息未发送。\n双击 Start-CoRead.vbs 启动后重试。')
     pingOnce()   // 立刻复探一次，把灯刷成真实状态
+    return
+  }
+  if (_freeMode && isIncognitoFreeKey(_freeKey)) {
+    if (content || attach) await submitIncognito({ content, attach, input })
     return
   }
   if (replyComments?.entries.length && !_replyAnnotationsSupported) {
@@ -6188,14 +6386,7 @@ async function submit(options) {
       return
     }
   }
-  input.value = ''
-  _inputPrevValue = ''
-  _pendingCmd = ''
-  renderCmdChip()
-  _quoteParityFlipped = false  // 新消息重新判定输入法引号奇偶（下次第一下就错会立刻再纠正）
-  input.style.height = 'auto'
-  _pendingAttachment = null
-  renderAttachChip()
+  resetConversationInput()
   // AI-001：消息归属有效上下文——有选中引用归引用书；否则归正在阅读的书 /
   // 手动选中的书（2026-10），自由消息也带上"在哪本书里聊起来的"标记，切书后不显示
   const msgBook = selectedAnn ? selectedAnn.bookId : effectiveBookBase()
@@ -6301,8 +6492,10 @@ async function submit(options) {
     // 原文放回输入框：用户启动 CoRead 后可以直接重发，不用重打一遍。
     try {
       const inp = document.getElementById('input')
-      if (inp && !inp.value) { inp.value = plainContent; inp.style.height = 'auto' }
-      if (fixedReading && attach && !_pendingAttachment) { _pendingAttachment = attach; renderAttachChip() }
+      if (effectiveBookBase() === msgBook) {
+        if (inp && !inp.value) { inp.value = plainContent; inp.style.height = 'auto' }
+        if (fixedReading && attach && !_pendingAttachment) { _pendingAttachment = attach; renderAttachChip() }
+      }
     } catch {}
     const reason = e instanceof TypeError ? 'CoRead 本机服务未响应。' : e.message
     showSendFailedNotice(`${reason}\n原文已保留在输入框，可再次发送。`)
@@ -6518,7 +6711,7 @@ document.getElementById('input').addEventListener('keydown', e => {
 // 但不是无脑抢回车：输入框、按钮、选项等有自己回车语义的元素交还给它；
 // 评论框、确认框、阅读弹层、工具箱等开着时一律不发，避免误发送。
 const ENTER_OWNER_SELECTOR = 'input, textarea, select, button, a[href], summary, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="menuitem"], [role="option"], [role="tab"], [role="checkbox"], [role="switch"], [role="radio"], [role="textbox"], [role="combobox"], [role="slider"], [role="link"]'
-const SIDEBAR_OVERLAY_IDS = ['confirm-overlay', 'prompt-overlay', 'free-conv-overlay', 'free-archive-overlay',
+const SIDEBAR_OVERLAY_IDS = ['confirm-overlay', 'prompt-overlay', 'free-conv-overlay',
   'reading-overlay', 'book-picker', 'toolbox', 'api-config', 'agreement-overlay', 'ref-drawer', 'reply-comment-editor',
   'reply-comment-list', 'reply-comment-popover', 'graph-overlay']
 
@@ -6593,15 +6786,14 @@ document.getElementById('input').addEventListener('paste', function () {
 })
 
 // ── 斜杠命令菜单（2026-09）：输入 / 弹出可用操作，点击即执行 ──
-// 2026-11 多对话：/归档 只在自由模式出现（归档当前对话并选择产物去向），
-// /收口 只在读书模式出现（自由对话要不要收口由归档时决定，收口用的是同一套程序）。
+// /收口只在读书模式出现，无痕对话只发送普通消息。
 const cmdMenu = document.getElementById('cmd-menu')
 function syncCmdMenuItems() {
   if (!cmdMenu) return
   for (const item of cmdMenu.querySelectorAll('.cmd-item')) {
     const when = item.dataset.when || 'reading'
     // 'both' = 两种模式都显示（相处规则与读书/自由模式无关，2026-10）
-    item.hidden = when === 'both' ? false : (when === 'free') !== !!_freeMode
+    item.hidden = (_freeMode && isIncognitoFreeKey(_freeKey)) || (when !== 'both' && (when === 'free') !== !!_freeMode)
   }
 }
 /**
@@ -7805,7 +7997,7 @@ async function loadHistory(opts) {
  */
 function maybeLoadBookHistory() {
   const base = effectiveBookBase()
-  if (!base || !_histLoaded) return
+  if (!base || !_histLoaded || isIncognitoFreeKey(base)) return
   if (_bookHistLoaded.has(base) || _bookHistLoading === base) return
   _bookHistLoading = base
   loadHistory({ book: base })
@@ -8155,14 +8347,8 @@ if (jumpListEl) {
   }, { passive: true })
 }
 
-// ── 自由模式 · 多对话（2026-11 用户定调：像网页端一样的新建对话 + 会话隔离 + 归档）──
-// 隔离机制不新造层：每个自由对话 = 一个独立 bookKey（__coread_free_<8hex>__，默认对话
-// 沿用历史哨兵 FREE_KEY）。消息归属（bookId/bookKey）、消息区过滤（dataset.book）、
-// 会意讨论栈（topic_stack[bookKey]）、LLM 会话历史（histories[bookKey]）、引用命中
-// 隔离全部复用"按书隔离"这一条既有链路——切对话 = 切 key。
-// 归档（对话条右侧 ⤓）：归档弹窗勾选「保存记忆 / 收口为节点加入拓扑图」→ POST
-// /free-archive → agent 执行记忆合并与正式图固化，然后清栈清消息（归档即删除），
-// 注册表留一条墓碑记录（产物去向）显示在对话列表的「已归档」区。
+// 普通自由对话沿用按书隔离的消息、历史和引用。自动整理会保留消息原文。
+// 无痕问答只在当前侧栏内保存，关闭侧栏时清空。
 //
 // 引用窗体（2026-09）：本次讨论的引用节点清单——语义命中（graph-hit）自动并入 +
 // 手动从拓扑图选取（双击）；条目悬浮可取消；随消息提交（body.refs），agent 收口
@@ -8268,7 +8454,7 @@ function renderFreeRefs() {
   //（显示时直接给到最新一条，见函数尾部）——藏着的元素量不出高度，那时算出来的
   // 滚动位置是没有意义的。
   const wasHidden = box.hidden
-  box.hidden = !_freeMode
+  box.hidden = !_freeMode || !_freeKey || isIncognitoFreeKey(_freeKey)
   const list = document.getElementById('fr-list')
   const empty = document.getElementById('fr-empty')
   if (!list || !empty) return
@@ -8351,104 +8537,132 @@ function openPickMode() {
   graphView.setPickMode(true)
 }
 
-// 当前自由对话的显示标题（注册表里没登记时按序号兜底："对话 N"）
-function freeConvTitle(key) {
-  const k = key || _freeKey
-  const c = _freeConvs.find((x) => x.key === k)
-  if (c && c.title) return c.title
-  const i = _freeConvs.findIndex((x) => x.key === k)
-  return i >= 0 ? '对话 ' + (i + 1) : '新对话'
+function freeConvTitle(key = _freeKey) {
+  if (!key) return '选择对话'
+  if (isIncognitoFreeKey(key)) return '无痕对话'
+  return _freeConvs.find((c) => c.key === key)?.title || '新对话'
 }
-function freeConvMeta(key) {
-  return _freeConvs.find((x) => x.key === (key || _freeKey)) || null
-}
-// 拉对话清单（活动 + 已归档），并刷新对话条/列表。
-// 会校正当前 key：不在活动清单里（被删/被归档/老数据对不上）就落到最近活跃的一场，
-// 并整链刷新上下文——否则面板重开后头部标题/消息区会停在已失效的那场对话上。
-// autoCreate 只在**最外层**调用时为真：真的空清单时补建第一场对话。递归自己时必须关掉
-// ——若接收端建了对话却读不回（注册表写不进去之类的异常），否则会无限套娃。
-async function loadFreeConversations({ autoCreate = true } = {}) {
-  let keyChanged = false
+
+async function loadFreeConversations() {
+  const keyAtRequest = _freeKey
   try {
-    const r = await fetch(`${RECEIVER}/free-conversations`)
+    const r = await fetch(RECEIVER + '/free-conversations')
+    if (!r.ok) return _freeConvs
     const d = await r.json()
-    _freeConvs = Array.isArray(d.active) ? d.active : []
-    _freeArchived = Array.isArray(d.archived) ? d.archived : []
-    if (!_freeConvs.length && autoCreate) {
-      // 一条都没有：建第一场对话（默认对话由 receiver 侧补登记，这里只是兜底）。
-      // 递归自己时必须关掉 autoCreate（见函数头注释）。
-      const c = await createFreeConversation({ silent: true, reload: false })
-      if (c) return loadFreeConversations({ autoCreate: false })
-    }
-    if (_freeConvs.length && !_freeConvs.some((c) => c.key === _freeKey)) {
-      // 当前 key 不在活动清单里（被删/被归档/老数据对不上）：恢复到最近有说话的对话
-      //（storage 里记的那场若还在用，上面的分支不会进来）
-      const next = d.lastActive && _freeConvs.some((c) => c.key === d.lastActive)
-        ? d.lastActive
-        : (_freeConvs[0] && _freeConvs[0].key)
-      if (next && next !== _freeKey) {
-        _freeKey = next
-        saveFreeState()
-        keyChanged = true
+    _freeConvs = (d.active || []).filter((c) => c.key !== FREE_KEY)
+    _freeArchived = (d.archived || []).filter((c) => c.key !== FREE_KEY)
+    if (_freeKey && _freeKey === keyAtRequest && !isIncognitoFreeKey(_freeKey) && !_freeConvs.some((c) => c.key === _freeKey)) {
+      const next = _freeConvs.find((c) => c.key === d.lastActive)?.key || _freeConvs[0]?.key || ''
+      if (_freeMode) {
+        resetConversationInput()
+        await switchFreeConversation(next)
       }
+      else { _freeKey = next; saveFreeState() }
     }
-  } catch {
-    // 接收端未启动：清单拉不到，至少保证当前 key 可用（默认对话）
-    if (!_freeConvs.length) _freeConvs = [{ key: _freeKey || FREE_KEY, title: '', messages: 0 }]
-  }
-  if (keyChanged && _freeMode) {
-    applyBookContext({ bookId: _freeKey, bookTitle: freeConvTitle(_freeKey) })
-    onEffectiveContextChange()
-    renderCurrentBook()
-    refreshStackHits()
-  }
+  } catch {}
   renderFreeConvBar()
   renderFreeConvList()
   return _freeConvs
 }
 
-// 首条指路（2026-11 用户定调）：切到自由模式 / 新建对话 / 切到一场空对话时，消息区落
-// 一条提示，把"这是一场独立对话、怎么再开一场、归档能留什么"讲清楚——光有上方对话条，
-// 用户不一定意识到自由模式是多对话的。
-//
-// 2026-11 改版：原先这里落的是一条**灰字系统气泡**（只有文案、没有动作：讲的是现象，
-// 用户读完还得自己去找"＋ 新对话"在哪），现在整条被开场卡接管——文案、引文、动作按钮
-// 都在卡里，见 renderIntro。所以这几个调用点（新建 / 切换 / 进自由模式）直接调
-// syncIntro，**别在这里再补一颗系统气泡**：两颗提示叠在一起，用户会以为系统在复读。
+function resetConversationInput() {
+  const input = document.getElementById('input')
+  if (input) input.value = ''
+  _inputPrevValue = ''
+  _pendingCmd = ''
+  renderCmdChip()
+  _quoteParityFlipped = false  // 新消息重新判定输入法引号奇偶（下次第一下就错会立刻再纠正）
+  if (input) input.style.height = 'auto'
+  _pendingAttachment = null
+  renderAttachChip()
+  const menu = document.getElementById('cmd-menu')
+  if (menu) menu.hidden = true
+}
 
-// 新建一场自由对话并切过去。reload=false 时不重拉清单（由调用方负责）——
-// loadFreeConversations 的补建分支要走这条，避免两条异步链互相递归。
-async function createFreeConversation({ silent = false, reload = true } = {}) {
+async function createFreeConversation({ silent = false, incognito = false } = {}) {
   try {
-    const r = await fetch(`${RECEIVER}/free-conversations`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'create' }),
-    })
-    const d = await r.json()
-    if (!d || !d.key) throw new Error('no key')
-    if (reload) await loadFreeConversations()
-    switchFreeConversation(d.key, { toast: silent ? '' : '已新建对话' })
-    return d.key
+    let key
+    if (incognito) {
+      key = '__coread_free_incognito_' + crypto.randomUUID()
+      incognitoConversations.set(key, [])
+    } else {
+      const r = await fetch(RECEIVER + '/free-conversations', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'create' }),
+      })
+      const d = await r.json()
+      if (!r.ok || !d.key) throw new Error('create failed')
+      key = d.key
+      if (d.conversation && !_freeConvs.some((c) => c.key === key)) _freeConvs.unshift(d.conversation)
+    }
+    if (!silent) resetConversationInput()
+    await switchFreeConversation(key)
+    return key
   } catch {
-    if (!silent) showToast('新建对话失败：CoRead 本机服务未启动', true)
+    if (!silent) showToast('新建对话失败，请检查 CoRead 本机服务。', true)
     return null
   }
 }
 
+async function submitIncognito({ content, attach, input }) {
+  if (incognitoRequest) return
+  const key = _freeKey
+  const messages = incognitoConversations.get(key)
+  if (!messages) return
+  const request = new AbortController()
+  incognitoRequest = request
+  const display = attach ? '📎 ' + attach.fileName + (content ? '\n\n' + content : '') : content
+  const user = { role: 'user', content: attach ? '[附件] ' + attach.fileName + '\n' + attach.text + '\n\n' + content : content, display }
+  resetConversationInput()
+  const bubble = addBubble('user', display, null, null, key)
+  showThinking(key)
+  startWaiting(bubble, key, content)
+  try {
+    const context = [...messages.slice(-40), user].map(({ role, content }) => ({ role, content }))
+    const response = await fetch(RECEIVER + '/free-incognito', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: context }), signal: request.signal, cache: 'no-store',
+    })
+    const result = await response.json()
+    if (request.signal.aborted) throw request.signal.reason
+    if (!response.ok || !result.reply) throw new Error(result.error || '没有收到回答，请重试。')
+    messages.push(user, { role: 'assistant', content: result.reply })
+    if (_freeMode && _freeKey === key) addBubble('assistant', result.reply, null, null, key)
+  } catch (error) {
+    bubble?.remove()
+    if (incognitoRequest === request && _freeMode && _freeKey === key) {
+      if (!input.value) input.value = content
+      if (!_pendingAttachment && attach) { _pendingAttachment = attach; renderAttachChip() }
+      if (!request.signal.aborted) showSendFailedNotice(error.message)
+      syncIntro()
+    }
+  } finally {
+    if (incognitoRequest === request) {
+      incognitoRequest = null
+      _awaitContent = ''
+      _awaitUserEl = null
+      hideThinking()
+      finishWaiting()
+    }
+  }
+}
+
+function openFreeCreateDialog() {
+  const dialog = document.getElementById('free-create-dialog')
+  document.getElementById('free-create-incognito').checked = false
+  dialog.showModal()
+}
 // 切换自由对话：换上下文（消息区/引用窗体/讨论栈/命中全按新 key 隔离）
 async function switchFreeConversation(key, { toast = '' } = {}) {
   const next = String(key || '')
-  if (!isFreeConvKey(next)) return
+  if (next && (!isFreeConvKey(next) || next === FREE_KEY)) return
   const prev = _freeKey
   if (next === prev) { renderFreeConvBar(); renderFreeConvList(); return }
+  if (isIncognitoFreeKey(prev)) leaveIncognitoView()
   _freeKey = next
   saveFreeState()
-  // 旧对话的消息从 DOM 里摘掉（其余对话的消息本来就 display:none，留着只为省一次重渲染；
-  // 摘掉后切回来靠 /history 重新渲染——_histKeys 已按对话隔离，不会互相吞消息）
-  if (prev) removeConversationBubbles(prev)
-  // 流式气泡/结束标记属于上一场对话：它可能正指向刚被摘掉的节点（切回来时下一个
-  // 分片会新建气泡；已落库的内容由 loadHistory 补齐），这里一并复位
+  // 普通对话保留已画的消息，由消息过滤器隐藏。回到旧对话时去重器还能找到这些消息。
+  _streamEl?.remove()
   _streamEl = null
   _streamDone = false
   finishWaiting()   // 上一场对话的"进行中"不该带到新对话上（按钮回「发送」）
@@ -8459,11 +8673,31 @@ async function switchFreeConversation(key, { toast = '' } = {}) {
   renderFreeConvBar()
   renderFreeConvList()
   refreshStackHits()   // 新对话的实时栈命中（"讨论命中"锁定条目）
-  loadHistory()        // 把新对话的历史消息渲染出来（幂等：已渲染的按 _histKeys 跳过）
+  if (isIncognitoFreeKey(next)) renderIncognitoMessages(next)
+  else if (next && !_histLoaded) void loadHistory()
   syncIntro()      // 切到一场还没说过话的对话 → 补回开场卡（loadHistory 里也会兜一次）
   renderNoBookView()
   scrollMsgsToBottom()
   if (toast) showToast(toast)
+}
+
+function renderIncognitoMessages(key) {
+  for (const message of incognitoConversations.get(key) || []) {
+    addBubble(message.role, message.display || message.content, null, null, key)
+  }
+}
+
+function leaveIncognitoView() {
+  incognitoRequest?.abort()
+  incognitoRequest = null
+  if (isIncognitoFreeKey(_awaitBook)) {
+    _awaitContent = ''
+    _awaitUserEl = null
+    finishWaiting()
+    hideThinking()
+  }
+  removeConversationBubbles(_freeKey)
+  resetConversationInput()
 }
 
 // 摘掉某场对话的消息气泡（切对话用）。只摘该 key 的，别的对话不动。
@@ -8475,9 +8709,7 @@ function removeConversationBubbles(key) {
   }
 }
 
-// 渲染自由对话条（切到自由模式的那一刻就出现，见 toggleFreeMode）。
-// 三样东西一眼可见：当前对话（点击开列表）、＋ 新对话（实心绿的主按钮）、⤓ 归档；
-// 另外两处提示多对话存在且可用：徽标显示对话总数、空对话时提示行点出"开新话题"。
+// 渲染对话列表入口和新建按钮，进入自由模式时立即显示。
 function renderFreeConvBar() {
   const bar = document.getElementById('free-conv-bar')
   if (!bar) return
@@ -8485,12 +8717,10 @@ function renderFreeConvBar() {
   if (!_freeMode) return
   const titleEl = document.getElementById('fc-title')
   const countEl = document.getElementById('fc-count')
-  const hintEl = document.getElementById('fc-hint')
   const cur = document.getElementById('fc-cur')
-  const total = _freeConvs.length
-  const meta = freeConvMeta(_freeKey)
+  const total = _freeConvs.length + incognitoConversations.size
   const title = freeConvTitle(_freeKey)
-  const msgs = meta ? (meta.messages || 0) : 0
+  const msgs = incognitoConversations.get(_freeKey)?.length || _freeConvs.find((c) => c.key === _freeKey)?.messages || 0
   if (titleEl) titleEl.textContent = title
   // 对话总数徽标：只有一场时也显示（"1"本身就在说"这是一场对话，可以再有第二场"）
   if (countEl) {
@@ -8498,20 +8728,10 @@ function renderFreeConvBar() {
     countEl.textContent = total ? String(total) : ''
     countEl.title = total ? `自由模式共有 ${total} 场对话（点左侧标题切换）` : ''
   }
-  if (cur) {
+  if (cur && _freeKey) {
     cur.title = `当前自由对话：${title}（${msgs ? msgs + ' 条消息' : '暂无消息'}）` +
       (total > 1 ? `\n自由模式共 ${total} 场对话，点击切换或新建` : '\n点击切换 / 新建对话')
-  }
-  if (hintEl) {
-    // 空对话（刚进入自由模式 / 刚新建）时给一句指路：说点什么，或另开一场
-    const show = msgs === 0
-    hintEl.hidden = !show
-    hintEl.textContent = show
-      ? (total > 1
-        ? '这是本场对话的独立上下文，与其他对话互不影响。直接提问即可，或点击「＋ 新对话」另开一场。'
-        : '自由模式下可创建多场互不影响的对话。直接提问即可。')
-      : ''
-  }
+  } else if (cur) cur.title = '打开自由对话列表'
 }
 
 function renderFreeConvList() {
@@ -8529,7 +8749,8 @@ function renderFreeConvList() {
     return sameDay ? `今天 ${hm}` : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`
   }
   list.innerHTML = ''
-  for (const c of _freeConvs) {
+  const conversations = [..._freeConvs, ...[...incognitoConversations].map(([key, messages]) => ({ key, title: '无痕对话', messages: messages.length, incognito: true }))]
+  for (const c of conversations) {
     const item = document.createElement('div')
     item.className = 'fcv-item' + (c.key === _freeKey ? ' cur' : '')
     const bits = [c.messages ? c.messages + ' 条消息' : '暂无消息']
@@ -8540,16 +8761,14 @@ function renderFreeConvList() {
         `<div class="fci-meta">${esc(bits.join(' · '))}</div>` +
       `</div>` +
       (c.key === _freeKey ? '<span class="fci-badge">当前</span>' : '') +
-      `<button class="fci-act" data-act="rename" title="重命名本对话">✎</button>` +
-      `<button class="fci-act" data-act="archive" title="归档本对话（可保存记忆、收口进会意图）">⤓</button>` +
-      `<button class="fci-act fci-del" data-act="delete" title="彻底删除本对话及其消息">🗑</button>`
+      (c.incognito ? '' : `<button class="fci-act" data-act="rename" title="重命名本对话">✎</button>` +
+        `<button type="button" class="fci-act fci-del" data-act="delete" title="删除对话" aria-label="删除对话">🗑</button>`)
     item.addEventListener('click', (e) => {
       const btn = e.target.closest('.fci-act')
       if (btn) {
         e.stopPropagation()
-        if (btn.dataset.act === 'archive') openFreeArchive(c.key)
-        else if (btn.dataset.act === 'rename') renameFreeConversation(c.key, c.title)
-        else deleteFreeConversation(c.key, c.title)
+        if (btn.dataset.act === 'delete') void deleteFreeConversation(c.key, c.title)
+        else void renameFreeConversation(c.key, c.title)
         return
       }
       switchFreeConversation(c.key)
@@ -8557,8 +8776,8 @@ function renderFreeConvList() {
     })
     list.appendChild(item)
   }
-  if (empty) empty.hidden = _freeConvs.length > 0
-  // 已归档区：墓碑记录（产物去向说明），可彻底删除
+  if (empty) empty.hidden = conversations.length > 0
+  // 旧版的整理记录仍可查看。
   const wrap = document.getElementById('fcv-arch-wrap')
   const archList = document.getElementById('fcv-arch-list')
   if (!wrap || !archList) return
@@ -8572,21 +8791,30 @@ function renderFreeConvList() {
       `<div class="fca-main">` +
         `<div class="fca-title">${esc(c.title || '（无标题对话）')}</div>` +
         `<div class="fca-meta">${esc(fmtTime(c.archivedAt))}${note ? ' · ' + esc(note) : ''}</div>` +
-      `</div>` +
-      `<button class="fci-act fci-del" data-act="drop" title="从归档记录中删除这条">🗑</button>`
-    item.querySelector('[data-act="drop"]').addEventListener('click', async (e) => {
-      e.stopPropagation()
-      try {
-        await fetch(`${RECEIVER}/free-conversations`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'delete', key: c.key }),
-        })
-      } catch {}
-      await loadFreeConversations()
-    })
+      `</div>`
     archList.appendChild(item)
   }
+}
+
+async function deleteFreeConversation(key, title) {
+  const confirmed = await showConfirm('删除自由对话',
+    `删除「${title || freeConvTitle(key)}」及其聊天记录？删除后无法从侧栏找回。已整理进知识库的内容会保留。`)
+  if (!confirmed) return
+  try {
+    const response = await fetch(`${RECEIVER}/free-conversations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'delete', key }),
+    })
+    const result = await response.json()
+    if (!response.ok || !result.ok) throw new Error(result.error || '删除失败，请稍后再试。')
+  } catch (error) {
+    showToast(error instanceof TypeError ? '无法连接 CoRead 本机服务，删除失败。' : error.message, true)
+    return
+  }
+  removeConversationBubbles(key)
+  await loadFreeConversations()
+  showToast('已删除对话')
 }
 
 function openFreeConvList() {
@@ -8628,118 +8856,12 @@ async function renameFreeConversation(key, current) {
   showToast('已重命名为「' + (title || '新对话') + '」')
 }
 
-async function deleteFreeConversation(key, title) {
-  const label = title || freeConvTitle(key)
-  const ok = await showConfirm('删除自由对话', `彻底删除「${label}」及其消息？归档记录也不会保留。`)
-  if (!ok) return
-  try {
-    await fetch(`${RECEIVER}/free-conversations`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'delete', key }),
-    })
-  } catch {
-    showToast('删除失败：CoRead 本机服务未启动', true)
-    return
-  }
-  const wasCurrent = key === _freeKey
-  if (wasCurrent) removeConversationBubbles(key)
-  await loadFreeConversations()
-  if (wasCurrent) {
-    const next = _freeConvs.length ? _freeConvs[0].key : null
-    if (next) switchFreeConversation(next)
-    else await createFreeConversation()
-  }
-  showToast('已删除对话')
-}
-
-// ── 归档（2026-11：归档 = 对话结束并删除）────────────────────────────────────
-// 两个勾选项 = 这场对话的产物去向：保存记忆（profile/soul）、收口进拓扑图（正常收口程序）。
-// 2026-11 用户定调：**默认两项都勾上**（归档默认就把这场对话完整走一遍正常程序），
-// 但可以取消——取消是"这次先不留痕"，不是"以后都不留"。所以这里把用户**最后一次的
-// 选择**记在 storage 里：第一次打开默认双勾，用户取消过哪项，下次就沿用他的选择。
-const ARCHIVE_PREF_KEY = 'freeArchiveOpts'
-
-// 读上次选择；从未选过 → 两项都勾（默认全走正常程序）
-async function loadArchivePref() {
-  const dflt = { memory: true, graph: true }
-  try {
-    const d = await chrome.storage.local.get([ARCHIVE_PREF_KEY])
-    const v = d && d[ARCHIVE_PREF_KEY]
-    if (v && typeof v === 'object') {
-      return { memory: v.memory !== false, graph: v.graph !== false }
-    }
-  } catch {}
-  return dflt
-}
-function saveArchivePref(pref) {
-  try { chrome.storage.local.set({ [ARCHIVE_PREF_KEY]: { memory: !!pref.memory, graph: !!pref.graph } }) } catch {}
-}
-
-let _archiveKey = ''   // 归档弹窗当前针对的对话
-async function openFreeArchive(key) {
-  const k = key || _freeKey
-  if (!isFreeConvKey(k)) return
-  _archiveKey = k
-  const overlay = document.getElementById('free-archive-overlay')
-  const convEl = document.getElementById('fa-conv')
-  const memEl = document.getElementById('fa-memory')
-  const graphEl = document.getElementById('fa-graph')
-  const okBtn = document.getElementById('fa-ok')
-  if (!overlay) return
-  const meta = freeConvMeta(k)
-  const title = freeConvTitle(k)
-  if (convEl) convEl.textContent = title + (meta ? `（${meta.messages || 0} 条消息）` : '')
-  if (okBtn) okBtn.disabled = false
-  closeFreeConvList()
-  overlay.classList.add('on')   // 先开弹窗（不等 storage），勾选状态回读后再校正
-  const pref = await loadArchivePref()
-  if (memEl) memEl.checked = !!pref.memory
-  if (graphEl) graphEl.checked = !!pref.graph
-}
-function closeFreeArchive() {
-  document.getElementById('free-archive-overlay')?.classList.remove('on')
-  _archiveKey = ''
-}
-
-// 执行归档：POST /free-archive → agent 侧做（记忆合并 / 收口固化 / 清栈清消息），
-// 结果以 role=system 落库并经 SSE 回到侧栏（toast + 系统气泡）。
-async function submitFreeArchive() {
-  const key = _archiveKey
-  if (!isFreeConvKey(key)) return
-  const memory = !!document.getElementById('fa-memory')?.checked
-  const graph = !!document.getElementById('fa-graph')?.checked
-  saveArchivePref({ memory, graph })   // 记住这次的选择（下次打开沿用）
-  const okBtn = document.getElementById('fa-ok')
-  if (okBtn) okBtn.disabled = true
-  const wasCurrent = key === _freeKey
-  let queued = false
-  try {
-    const r = await fetch(`${RECEIVER}/free-archive`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ key, memory, graph }),
-    })
-    queued = r.ok
-  } catch {}
-  if (!queued) {
-    if (okBtn) okBtn.disabled = false
-    showToast('归档失败：CoRead 本机服务未启动', true)
-    return
-  }
-  closeFreeArchive()
-  // 归档要跑记忆合并 / 收口固化（要调模型，可能几十秒）：先给"处理中"反馈，
-  // 完成时 agent 会推 role=system 的系统气泡 + toast。
-  if (memory || graph) showToast('归档中：正在' + [memory ? '保存记忆' : '', graph ? '收口进会意图' : ''].filter(Boolean).join(' + ') + '…')
-  if (wasCurrent) showThinking(key)
-  // 从活动清单里立刻摘掉（agent 完成后会把消息清掉，这里先刷新列表）
-  setTimeout(() => loadFreeConversations(), 600)
-}
-
-function toggleFreeMode({ autoCreate = true, refreshReading = true } = {}) {
+function toggleFreeMode({ refreshReading = true } = {}) {
   _conversationExited = false
   let loading = Promise.resolve()
   _freeMode = !_freeMode
+  const consolidate = document.getElementById('mm-consolidate')
+  if (consolidate) consolidate.hidden = _freeMode
   // iPhone 风格滑动开关：滑块状态 / 轨道颜色 / 两侧文案高亮随模式切换
   const sw = document.getElementById('free-switch')
   if (sw) {
@@ -8759,7 +8881,6 @@ function toggleFreeMode({ autoCreate = true, refreshReading = true } = {}) {
     // _lastWereadContext（手动选书期间它常常不是"进入前正在读的书"）
     _savedExitCtx = _currentBook ? { ..._currentBook } : null
     // 恢复上次所在的对话（storage）；清单异步拉到后再校正（key 失效则落到最近活跃的一场）
-    _freeKey = restoreFreeKey()
     applyBookContext({ bookId: _freeKey, bookTitle: freeConvTitle(_freeKey) })
     // _freeMode 已先置位，applyBookContext 里 ctxChanged 判定失效（进出前后
     // effectiveBookBase 都是 FREE_KEY），onEffectiveContextChange 被跳过——读书模式
@@ -8768,6 +8889,7 @@ function toggleFreeMode({ autoCreate = true, refreshReading = true } = {}) {
     // 对话 key 隔离、清掉跨上下文命中高亮并取消选中（已暂存，退出时恢复）。
     onEffectiveContextChange()
     renderFreeRefs()
+    if (isIncognitoFreeKey(_freeKey)) renderIncognitoMessages(_freeKey)
     renderFreeConvBar()   // 对话条在进入自由模式的那一刻就出现（含 ＋ 新对话）
     // 开场卡立刻跟上：这一刻"场合"已经变了（读书 → 自由），不该等 loadFreeConversations
     // 那一趟网络回来才换说法。清单回来后还会再刷一次（那时候"第 N 场"才准）。
@@ -8780,14 +8902,15 @@ function toggleFreeMode({ autoCreate = true, refreshReading = true } = {}) {
     // 位置放在 renderFreeConvBar() 之后：对话条会占掉消息区高度，等它就位再滚，
     // 落的才是真正的底部。
     scrollMsgsToBottom()
-    loading = loadFreeConversations({ autoCreate }).then(() => {
+    loading = loadFreeConversations().then(() => {
       // 清单回来后再刷一次：标题/总数徽标/开场卡都要等清单才准
       //（卡上的「这是第 N 场」「接着上一场」都取自清单）
       renderFreeConvBar()
       syncIntro()
     })
-    showToast('已进入自由模式：各对话相互独立，归档时可选择保存记忆、收口进会意图')
+    showToast('已进入自由模式')
   } else {
+    if (isIncognitoFreeKey(_freeKey)) leaveIncognitoView()
     // 退出自由模式：恢复到进入前的上下文。不用 applyBookContext 恢复——它带
     // 「检测到真实阅读即退出手动选书」规则，而 _lastWereadContext 只是历史快照
     //（手动选书期间常常不是"进入前正在读的书"），用它恢复会把手动选书悄悄清掉；
@@ -9289,35 +9412,235 @@ if (freeSwitch) {
   }
 }
 
-// ── 自由对话 UI 接线（2026-11 多对话）─────────────────────────────────────
-// 对话条：点当前对话 → 对话列表（切换/归档/删除）；＋ 新建；⤓ 归档当前对话
 document.getElementById('fc-cur')?.addEventListener('click', openFreeConvList)
-document.getElementById('fc-new')?.addEventListener('click', () => createFreeConversation())
-document.getElementById('fc-archive')?.addEventListener('click', () => openFreeArchive(_freeKey))
-
-// 对话列表弹窗：关闭 / 遮罩点击关闭 / 新建
+document.getElementById('fc-new')?.addEventListener('click', openFreeCreateDialog)
 document.getElementById('fcv-close-btn')?.addEventListener('click', closeFreeConvList)
-document.getElementById('fcv-new-btn')?.addEventListener('click', async () => { closeFreeConvList(); await createFreeConversation() })
-{
-  const ov = document.getElementById('free-conv-overlay')
-  if (ov) {
-    let downOnMask = false
-    ov.addEventListener('mousedown', (e) => { downOnMask = e.target === ov })
-    ov.addEventListener('mouseup', (e) => { if (downOnMask && e.target === ov) closeFreeConvList(); downOnMask = false })
+document.getElementById('fcv-new-btn')?.addEventListener('click', () => { closeFreeConvList(); openFreeCreateDialog() })
+bindMaskClose(document.getElementById('free-conv-overlay'), closeFreeConvList)
+document.getElementById('free-create-cancel')?.addEventListener('click', () => document.getElementById('free-create-dialog').close())
+document.getElementById('free-create-dialog')?.addEventListener('cancel', (event) => {
+  if (document.getElementById('free-create-ok').disabled) event.preventDefault()
+})
+document.getElementById('free-create-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault()
+  const button = document.getElementById('free-create-ok')
+  const cancel = document.getElementById('free-create-cancel')
+  if (button.disabled) return
+  button.disabled = true
+  cancel.disabled = true
+  try {
+    const key = await createFreeConversation({ incognito: document.getElementById('free-create-incognito').checked })
+    if (key) { document.getElementById('free-create-dialog').close(); document.getElementById('input')?.focus() }
+  } finally {
+    button.disabled = false
+    cancel.disabled = false
   }
+})
+// 数据源：receiver GET /idle-conversations（自由对话 + 读书模式还在栈里的讨论）。
+const IDLE_DAY_MS = 24 * 60 * 60 * 1000
+const IDLE_REMIND_AFTER_MS = 7 * IDLE_DAY_MS
+const IDLE_AUTO_AFTER_MS = 14 * IDLE_DAY_MS
+const IDLE_REMIND_GAP_MS = 7 * IDLE_DAY_MS
+const IDLE_SNOOZE_MS = 3 * IDLE_DAY_MS
+const IDLE_PREF_KEY = 'idleConsolidateReminder'
+let _idleItems = []
+let _idleShown = []
+let _idlePref = { lastReminderAt: 0, snoozeUntil: 0 }
+let _idlePrefLoaded = false
+let _idleRefreshing = false
+
+async function loadIdlePrefOnce() {
+  if (_idlePrefLoaded) return _idlePref
+  try {
+    const d = await chrome.storage.local.get([IDLE_PREF_KEY])
+    const v = d && d[IDLE_PREF_KEY]
+    if (v && typeof v === 'object') {
+      _idlePref = {
+        lastReminderAt: Number(v.lastReminderAt) || 0,
+        snoozeUntil: Number(v.snoozeUntil) || 0,
+      }
+    }
+  } catch {}
+  _idlePrefLoaded = true
+  return _idlePref
+}
+function saveIdlePref() {
+  try { chrome.storage.local.set({ [IDLE_PREF_KEY]: { lastReminderAt: _idlePref.lastReminderAt || 0, snoozeUntil: _idlePref.snoozeUntil || 0 } }) } catch {}
+}
+function idleItemTitle(it) {
+  if (it.kind === 'free') return it.title || '未命名对话'
+  return it.title ? '《' + it.title + '》的讨论' : '阅读中的一场讨论'
+}
+function idleDaysOf(it, now = Date.now()) {
+  return Math.max(0, Math.floor((now - (Number(it.lastAt) || now)) / IDLE_DAY_MS))
 }
 
-// 归档弹窗：取消 / 遮罩关闭 / 确认归档
-document.getElementById('fa-cancel')?.addEventListener('click', closeFreeArchive)
-document.getElementById('fa-ok')?.addEventListener('click', submitFreeArchive)
+async function fetchIdleItems() {
+  try {
+    const r = await fetch(`${RECEIVER}/idle-conversations`)
+    const d = await r.json()
+    _idleItems = Array.isArray(d.items) ? d.items : []
+  } catch { _idleItems = [] }
+  return _idleItems
+}
+
+let _idleOverlayMode = 'due'
+function idleRowMeta(it, now) {
+  const age = idleDaysOf(it, now)
+  return `读书时的讨论 · 已 ${age} 天没继续${age >= 7 ? ' · 已到期' : ''}`
+}
+function renderIdleOverlayList() {
+  const list = document.getElementById('idle-list')
+  if (!list) return
+  const now = Date.now()
+  const ageOf = (it) => now - (Number(it.lastAt) || now)
+  _idleShown = _idleOverlayMode === 'manual'
+    ? _idleItems.filter((it) => it.kind === 'reading').sort((a, b) => (Number(a.lastAt) || 0) - (Number(b.lastAt) || 0))
+    : _idleItems.filter((it) => it.kind === 'reading' && ageOf(it) >= IDLE_REMIND_AFTER_MS)
+  if (!_idleShown.length && _idleOverlayMode === 'manual') {
+    list.innerHTML = '<div class="idle-row-meta">现在没有还没收口的对话。</div>'
+    return
+  }
+  list.innerHTML = _idleShown.map((it, i) => {
+    const checked = _idleOverlayMode === 'manual'
+      ? ''
+      : ' checked'
+    return `<label class="idle-row" for="idle-cb-${i}">` +
+      `<input type="checkbox" id="idle-cb-${i}" data-idx="${i}"${checked}>` +
+      `<span class="idle-row-main">` +
+        `<span class="idle-row-title">${esc(idleItemTitle(it))}</span>` +
+        `<span class="idle-row-meta">${esc(idleRowMeta(it, now))}</span>` +
+      `</span>` +
+    `</label>`
+  }).join('')
+}
+function openIdleOverlay(mode = 'due') {
+  const ov = document.getElementById('idle-overlay')
+  if (!ov) return
+  _idleOverlayMode = mode === 'manual' ? 'manual' : 'due'
+  const manual = _idleOverlayMode === 'manual'
+  const titleEl = document.getElementById('idle-title')
+  const descEl = document.getElementById('idle-desc')
+  const noteEl = document.getElementById('idle-note')
+  const okEl = document.getElementById('idle-ok')
+  // 短文案原则（2026-12 用户打回）：一段话不超过一行；标题就是重点，下面是唯一的
+  // 结果句；"会自动 / 不会动"这类兜底只留一句小字。机制细节交给每一行自己的状态。
+  if (descEl) descEl.textContent = manual
+    ? '系统只挑值得留下的内容整理成知识点，不一定每场都有。'
+    : '整理成知识点存进知识库，以后提问时能用上。'
+  if (noteEl) noteEl.textContent = manual
+    ? '不用急着选：超过 7 天会提醒你，再没人管才自动整理。'
+    : '正在聊的不会动。'
+  if (okEl) okEl.textContent = manual ? '整理所选' : '现在整理'
+  const laterEl = document.getElementById('idle-later')
+  if (laterEl) laterEl.textContent = manual ? '取消' : '先放着'
+  renderIdleOverlayList()
+  if (titleEl) titleEl.textContent = manual ? '整理读书讨论' : `有 ${_idleShown.length} 场读书讨论很久没继续了`
+  ov.classList.add('on')
+}
+function closeIdleOverlay() {
+  document.getElementById('idle-overlay')?.classList.remove('on')
+}
+
+// 自由对话自动整理时保留原文；
+// 读书模式的讨论栈走 /chat 的 /收口 指令（agent 侧同一条固化链路）。
+async function consolidateIdleItem(it) {
+  if (it.kind === 'free') {
+    const response = await fetch(`${RECEIVER}/free-consolidate`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: it.key, through: it.lastAt }),
+    })
+    return response.ok
+  }
+  const response = await fetch(`${RECEIVER}/chat`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content: '/收口', bookId: it.key, bookTitle: it.title || '' }),
+  })
+  return response.ok
+}
+
+async function confirmIdleConsolidate() {
+  const checked = [...document.querySelectorAll('#idle-list input[type=checkbox]:checked')]
+  const items = checked.map((cb) => _idleShown[Number(cb.dataset.idx)]).filter(Boolean)
+  if (!items.length) { closeIdleOverlay(); return }
+  closeIdleOverlay()
+  showToast('正在整理进知识库…')
+  for (const it of items) {
+    try { await consolidateIdleItem(it) } catch {}
+  }
+  await new Promise((r) => setTimeout(r, 900))
+  await refreshIdleReminders()
+}
+
+function snoozeIdleReminder() {
+  _idlePref.snoozeUntil = Date.now() + IDLE_SNOOZE_MS
+  saveIdlePref()
+  closeIdleOverlay()
+  showToast('以后想收口，在对话右上角的「⋯」菜单里。')
+}
+
+async function refreshIdleReminders() {
+  if (_idleRefreshing) return
+  _idleRefreshing = true
+  try {
+    await loadIdlePrefOnce()
+    await fetchIdleItems()
+    const now = Date.now()
+    const due = _idleItems.filter((it) => (now - (Number(it.lastAt) || now)) >= IDLE_REMIND_AFTER_MS)
+    // 再拖够了（14 天没动）→ 自动收口，不问。
+    const autos = due.filter((it) => (it.kind !== 'free' || it.key !== _freeKey || !_freeMode) && (now - (Number(it.lastAt) || now)) >= IDLE_AUTO_AFTER_MS)
+    if (autos.length) {
+      let queued = 0
+      for (const it of autos) { try { if (await consolidateIdleItem(it)) queued++ } catch {} }
+      if (queued) showToast(`正在自动整理 ${queued} 场很久没动的对话`)
+      await new Promise((r) => setTimeout(r, 1200))
+      await fetchIdleItems()
+    }
+    const still = _idleItems.filter((it) => {
+      const age = now - (Number(it.lastAt) || now)
+      return it.kind === 'reading' && age >= IDLE_REMIND_AFTER_MS && age < IDLE_AUTO_AFTER_MS
+    })
+    const canRemind = now >= (_idlePref.snoozeUntil || 0) && (now - (_idlePref.lastReminderAt || 0)) >= IDLE_REMIND_GAP_MS
+    if (still.length && canRemind) {
+      _idlePref.lastReminderAt = now
+      _idlePref.snoozeUntil = 0
+      saveIdlePref()
+      openIdleOverlay()
+    }
+  } catch {} finally { _idleRefreshing = false }
+}
+
+// 接线：弹窗按钮 / 横幅按钮 / 菜单项
+document.getElementById('idle-ok')?.addEventListener('click', confirmIdleConsolidate)
+// 主动打开的清单里，第二个按钮是"取消"（只关窗，不动提醒节奏）；
+// 到期提醒里它才是"先放着"（3 天后再问）。
+function dismissOrSnoozeIdleOverlay() {
+  if (_idleOverlayMode === 'manual') closeIdleOverlay()
+  else snoozeIdleReminder()
+}
+document.getElementById('idle-later')?.addEventListener('click', dismissOrSnoozeIdleOverlay)
 {
-  const ov = document.getElementById('free-archive-overlay')
+  const ov = document.getElementById('idle-overlay')
   if (ov) {
+    // 点遮罩 = 先放着（不当作"已整理"）
     let downOnMask = false
     ov.addEventListener('mousedown', (e) => { downOnMask = e.target === ov })
-    ov.addEventListener('mouseup', (e) => { if (downOnMask && e.target === ov) closeFreeArchive(); downOnMask = false })
+    ov.addEventListener('mouseup', (e) => { if (downOnMask && e.target === ov) dismissOrSnoozeIdleOverlay(); downOnMask = false })
   }
 }
+// 菜单项「收口进知识库」= 主动打开待收口清单（列出所有还没收口的对话，标出各自
+// 还剩几天到期 / 已到期，由用户勾选要收哪几场）——不是直接收当前这一场。
+document.getElementById('mm-consolidate')?.addEventListener('click', async () => {
+  document.getElementById('more-menu')?.classList.remove('on')
+  await loadIdlePrefOnce()
+  await fetchIdleItems()
+  openIdleOverlay('manual')
+})
+
+// 启动后一会儿探一次；此后每 30 分钟 + 面板重新可见时再看（弹窗已被限频，不会天天烦）
+setTimeout(() => { refreshIdleReminders() }, 5000)
+setInterval(() => { if (!document.hidden) refreshIdleReminders() }, 30 * 60 * 1000)
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshIdleReminders() })
 
 // ── 头部「⋯」更多设置菜单（字号）─────────────────────────────────────
 const moreBtn = document.getElementById('more-btn')
@@ -9888,13 +10211,31 @@ async function fetchApiConfig() {
   } catch { return null }
 }
 
+// Key 输入框只显示掩码占位，绝不把 Key 填进 value（2026-12：接口已不再返回明文 Key）。
+// 已保存时显示“清除”复选框；输入框留空 = 不改动已保存的 Key。
+function renderKeyField(inputId, clearWrapId, clearId, { saved, masked, placeholderWhenEmpty }) {
+  const input = document.getElementById(inputId)
+  const wrap = document.getElementById(clearWrapId)
+  const clear = document.getElementById(clearId)
+  if (input) {
+    input.value = ''
+    input.dataset.hasKey = saved ? '1' : '0'
+    input.placeholder = saved ? '已保存 ' + (masked || '••••') + '；留空不修改' : placeholderWhenEmpty
+  }
+  if (clear) clear.checked = false
+  if (wrap) wrap.hidden = !saved
+}
+
 function fillApiForm(cfg) {
   const base = document.getElementById('api-base')
-  const key = document.getElementById('api-key')
   const model = document.getElementById('api-model')
-  if (base) base.value = cfg.apiBase || ''
-  if (key) key.value = cfg.apiKey || ''
-  if (model) model.value = cfg.model || ''
+  if (base) base.value = (cfg && cfg.apiBase) || ''
+  if (model) model.value = (cfg && cfg.model) || ''
+  renderKeyField('api-key', 'api-key-clear-wrap', 'api-key-clear', {
+    saved: !!(cfg && cfg.hasApiKey),
+    masked: cfg && cfg.apiKeyMasked,
+    placeholderWhenEmpty: 'sk-…',
+  })
 }
 
 /** 翻译与识图页签只显示「自己填的覆盖项」；空着 = 沿用对话模型。 */
@@ -9905,14 +10246,16 @@ function fillVisionForm(cfg) {
     if (el && document.activeElement !== el) el.value = value || ''
   }
   set('vision-base', custom.apiBase)
-  set('vision-key', custom.apiKey)
   set('vision-model', custom.model)
   const base = document.getElementById('vision-base')
-  const key = document.getElementById('vision-key')
   const model = document.getElementById('vision-model')
   if (base) base.placeholder = cfg?.apiBase ? '沿用对话模型：' + cfg.apiBase : '沿用对话模型的地址'
-  if (key) key.placeholder = cfg?.apiKey ? '沿用对话模型的 Key（对话页已填写）' : '沿用对话模型的 Key'
   if (model) model.placeholder = cfg?.model ? '沿用对话模型：' + cfg.model : '沿用对话模型（需支持图片输入）'
+  renderKeyField('vision-key', 'vision-key-clear-wrap', 'vision-key-clear', {
+    saved: !!custom.hasApiKey,
+    masked: custom.apiKeyMasked,
+    placeholderWhenEmpty: cfg?.hasApiKey ? '沿用对话模型的 Key（对话页已填写）' : '沿用对话模型的 Key',
+  })
 }
 function fillTtsForm(cfg) {
   const custom = cfg?.tts?.custom || {}
@@ -9921,14 +10264,27 @@ function fillTtsForm(cfg) {
     if (el && document.activeElement !== el) el.value = value || ''
   }
   set('tts-base', custom.apiBase)
-  set('tts-key', custom.apiKey)
   set('tts-model', custom.model)
   const base = document.getElementById('tts-base')
-  const key = document.getElementById('tts-key')
   const model = document.getElementById('tts-model')
   if (base) base.placeholder = cfg?.apiBase ? '沿用对话模型：' + cfg.apiBase : '沿用对话模型的地址'
-  if (key) key.placeholder = cfg?.apiKey ? '沿用对话模型的 Key（对话页已填写）' : '沿用对话模型的 Key'
   if (model) model.placeholder = cfg?.model ? '沿用对话模型：' + cfg.model : '沿用对话模型'
+  renderKeyField('tts-key', 'tts-key-clear-wrap', 'tts-key-clear', {
+    saved: !!custom.hasApiKey,
+    masked: custom.apiKeyMasked,
+    placeholderWhenEmpty: cfg?.hasApiKey ? '沿用对话模型的 Key（对话页已填写）' : '沿用对话模型的 Key',
+  })
+}
+
+// Key 输入框与“清除”复选框互斥：勾了清除就把输入框清空；开始输入新 Key 就取消清除。
+function bindKeyField(inputId, clearId) {
+  const input = document.getElementById(inputId)
+  const clear = document.getElementById(clearId)
+  input?.addEventListener('input', () => { if (clear && clear.checked && input.value.trim()) clear.checked = false })
+  clear?.addEventListener('change', () => { if (clear.checked && input) input.value = '' })
+}
+for (const [inputId, clearId] of [['api-key', 'api-key-clear'], ['vision-key', 'vision-key-clear'], ['tts-key', 'tts-key-clear']]) {
+  bindKeyField(inputId, clearId)
 }
 
 // ── 预设地址 / 模型（2026-10-21）──────────────────────────────────────────────
@@ -9964,7 +10320,12 @@ function showApiConfigModal(cfg, firstRun, tabId) {
    *   ② 它非空 → 下面的预设预填以为用户填过，于是 DeepSeek 那两行填不进来。
    * 所以这种状态下先清空，再让预设预填。
    */
-  if (cfg) fillApiForm(cfg.source === 'none' ? { apiBase: '', apiKey: '', model: '' } : cfg)
+  if (cfg) {
+    const chatView = cfg.source === 'none' ? { ...cfg, apiBase: '', model: '', hasApiKey: false, apiKeyMasked: '' } : cfg
+    fillApiForm(chatView)
+  } else {
+    fillApiForm(null)
+  }
   fillVisionForm(cfg)
   fillTtsForm(cfg)
   applyApiPresetDefaults()   // 空着的字段补预设（已有值一律不动）
@@ -9985,15 +10346,20 @@ async function checkApiConfigOnOpen() {
 async function saveApiConfig() {
   const btn = document.getElementById('api-save-btn')
   const errEl = document.getElementById('api-err')
+  const keyInput = (document.getElementById('api-key')?.value || '').trim()
+  const clearKey = document.getElementById('api-key-clear')?.checked === true
+  const hasSavedKey = document.getElementById('api-key')?.dataset.hasKey === '1'
   const payload = {
     apiBase: (document.getElementById('api-base')?.value || '').trim(),
-    apiKey: (document.getElementById('api-key')?.value || '').trim(),
     model: (document.getElementById('api-model')?.value || '').trim(),
   }
+  // 留空 = 不改已保存的 Key；填了才发新值；勾选清除才显式要求写空。
+  if (keyInput) payload.apiKey = keyInput
+  else if (clearKey) payload.clearApiKey = true
   const fail = (msg) => { if (errEl) errEl.textContent = msg }
   fail('')
   // 前端只拦"空值"，URL 合法性等以后端校验为准（单一真源在 lib/api-config.js）
-  if (!payload.apiBase || !payload.apiKey || !payload.model) {
+  if (!payload.apiBase || !payload.model || !(keyInput || (!clearKey && hasSavedKey))) {
     fail('请填写 API 地址、API Key 和模型名')
     return
   }
@@ -10006,7 +10372,7 @@ async function saveApiConfig() {
     })
     const d = await r.json().catch(() => null)
     if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || '保存失败')
-    renderApiStatus({ configured: true, model: d.model || payload.model })
+    renderApiStatus({ configured: d.configured === true, model: d.model || payload.model })
     closeApiConfig()
     showToast('模型 API 已保存，立即生效')
   } catch (e) {
@@ -10020,11 +10386,14 @@ async function saveApiConfig() {
 async function saveVisionConfig() {
   const btn = document.getElementById('vision-save-btn')
   const errEl = document.getElementById('vision-err')
+  const keyInput = (document.getElementById('vision-key')?.value || '').trim()
+  const clearKey = document.getElementById('vision-key-clear')?.checked === true
   const payload = {
     visionBase: (document.getElementById('vision-base')?.value || '').trim(),
-    visionKey: (document.getElementById('vision-key')?.value || '').trim(),
     visionModel: (document.getElementById('vision-model')?.value || '').trim(),
   }
+  if (keyInput) payload.visionKey = keyInput
+  else if (clearKey) payload.clearVisionKey = true
   const fail = (msg) => { if (errEl) errEl.textContent = msg }
   fail('')
   // 三项都允许留空（= 沿用对话模型）；URL 合法性由后端统一校验。
@@ -10080,7 +10449,11 @@ async function saveSpeechProvider() {
 async function saveTtsConfig() {
   const err = document.getElementById('tts-err')
   if (err) err.textContent = ''
-  const payload = { ttsBase: document.getElementById('tts-base')?.value.trim() || '', ttsKey: document.getElementById('tts-key')?.value.trim() || '', ttsModel: document.getElementById('tts-model')?.value.trim() || '' }
+  const keyInput = (document.getElementById('tts-key')?.value || '').trim()
+  const clearKey = document.getElementById('tts-key-clear')?.checked === true
+  const payload = { ttsBase: document.getElementById('tts-base')?.value.trim() || '', ttsModel: document.getElementById('tts-model')?.value.trim() || '' }
+  if (keyInput) payload.ttsKey = keyInput
+  else if (clearKey) payload.clearTtsKey = true
   try {
     const r = await fetch(`${RECEIVER}/api-config/tts`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
     const d = await r.json().catch(() => null)
@@ -10412,7 +10785,7 @@ const TR_KEYS = {
 // 首次打开翻译设置时把它们迁过去（见 migrateLegacyTranslateOverrides），然后删掉旧键。
 const TR_LEGACY_OVERRIDE_KEYS = ['stApiBaseOverride', 'stApiKeyOverride', 'stModelOverride', 'stVisionModel']
 const toolbox = document.getElementById('toolbox')
-let trStatus = null   // 最近一次 getTranslateStatus 的结果，按钮处理函数要用里面的 origin
+let trStatus = null   // 最近一次 getTranslateStatus 的结果（按钮处理函数读配置状态与诊断）
 
 function sendTranslate(message) {
   return chrome.runtime.sendMessage(message).catch(function (e) {
@@ -10435,11 +10808,7 @@ async function refreshTranslateStatus() {
   const resp = await sendTranslate({ action: 'getTranslateStatus' })
   const st = resp && resp.ok ? resp.status : null
   trStatus = st
-  const warn = document.getElementById('tr-grant-warn')
-  const originEl = document.getElementById('tr-origin')
   renderEnableSwitch(!st || st.enabled !== false)
-  if (warn) warn.hidden = !(st && st.configured && st.origin && !st.granted)
-  if (originEl) originEl.textContent = (st && st.origin) || ''
   refreshRecordCount()
   return st
 }
@@ -10533,7 +10902,7 @@ async function migrateLegacyTranslateOverrides() {
   const cfg = await fetchApiConfig()
   if (!cfg) return
   const custom = cfg.vision?.custom || {}
-  if (custom.apiBase || custom.apiKey || custom.model) {
+  if (custom.apiBase || custom.hasApiKey || custom.model) {
     // 新页签已经有配置：旧键只清掉，不能反过来覆盖用户现在的选择
     try { await chrome.storage.local.remove(TR_LEGACY_OVERRIDE_KEYS) } catch {}
     return
@@ -10614,12 +10983,14 @@ function openToolbox(tab, opener = null) {
 
 function closeToolbox() {
   if (!toolbox?.classList.contains('on')) return
+  stopQqPolling()
   toolbox.classList.remove('on')
   toolboxOpener?.focus()
   toolboxOpener = null
 }
 
 function selectToolboxTab(name) {
+  stopQqPolling()
   const tabs = document.querySelectorAll('#tb-tabs .tb-tab')
   const pages = document.querySelectorAll('#toolbox .tb-page')
   for (const t of tabs) {
@@ -10637,7 +11008,6 @@ function selectToolboxTab(name) {
   }
   if (name === 'voice') {
     void loadVoiceLazyMode()
-    void loadVoiceQuoteTrigger()
     void loadTtsSpeed()
     void refreshVoiceSettings()
     const testStatus = document.getElementById('tts-test-status')
@@ -10645,7 +11015,894 @@ function selectToolboxTab(name) {
     refreshShortcutLabels()
   }
   if (name === 'shortcuts') { void loadEnterToSend(); refreshShortcutLabels() }
+  if (name === 'qq') { void refreshQqPanel({ fillForm: !qqFormLoaded }); startQqPolling() }
 }
+
+// ── 工具箱：QQ 接入（NapCat 直连）────────────────────────────────────────────
+// 开关与连接设置都走本机 receiver 的 /qq/*：保存后 receiver 立即启停/重连，
+// 不用手改 qq.json，也不用重启 CoRead。令牌输入框始终不回显，留空表示保持原令牌。
+let qqStatus = null
+let qqBusy = false
+let qqFormLoaded = false
+let qqPollTimer = null
+let qqActionError = ''
+let qqSearchBusy = false
+let qqSearchResults = null
+let qqSearchMessage = ''
+let qqSearchTone = ''
+let qqSavedSig = ''
+let qqSearchSig = ''
+let qqLogin = null
+let qqShareOpen = false
+let qqSwitching = false
+let qqQrKickAt = 0
+let qqQrKicking = false
+let qqDialogReturnFocus = null
+let qqRefreshInFlight = false
+
+function stopQqPolling() {
+  if (qqPollTimer) { clearInterval(qqPollTimer); qqPollTimer = null }
+}
+
+function startQqPolling() {
+  stopQqPolling()
+  const page = document.querySelector('#toolbox .tb-page[data-page="qq"]')
+  if (!toolbox?.classList.contains('on') || !page || page.hidden) return
+  qqPollTimer = setInterval(function () { void refreshQqPanel() }, 2000)
+}
+
+function setQqErr(msg) {
+  const el = document.getElementById('qq-err')
+  if (!el) return
+  const text = String(msg || '')
+  el.hidden = !text
+  el.textContent = text
+}
+
+function fillQqForm(st) {
+  const ws = document.getElementById('qq-ws-url')
+  const token = document.getElementById('qq-token')
+  const wait = document.getElementById('qq-wait')
+  if (ws) ws.value = String(st.wsUrl || 'ws://127.0.0.1:3001')
+  if (token) {
+    token.value = ''
+    token.placeholder = st.hasAccessToken ? '已设置（留空保持不变）' : '未设置'
+  }
+  if (wait) wait.value = String(st.waitSeconds || 300)
+}
+
+function qqRecipientList(st) {
+  return st && Array.isArray(st.autoShareRecipients) ? st.autoShareRecipients : []
+}
+function qqRecipientName(item) {
+  return String((item && (item.remark || item.nickname || item.qq)) || '')
+}
+function qqRecipientMeta(item) {
+  const qq = String((item && item.qq) || '')
+  const nickname = String((item && item.nickname) || '').trim()
+  const remark = String((item && item.remark) || '').trim()
+  if (!nickname && !remark) return '昵称待核对'
+  return remark && nickname && remark !== nickname ? qq + ' · ' + nickname : qq
+}
+function qqRecipientActive(st) {
+  return st && st.autoShareEnabled && st.autoShareQq ? String(st.autoShareQq) : ''
+}
+function qqRecipientLocked(st) {
+  return qqBusy || !!(st && (st._offline || st.loadError))
+}
+function qqAvatarText(name) {
+  return Array.from(String(name || '').trim())[0] || '?'
+}
+/** 接收账号行全部用 DOM 文本节点拼出来：QQ 昵称、备注都属于外部输入，不能当 HTML 塞进侧栏。 */
+function buildQqPersonRow(item, opts) {
+  const o = opts || {}
+  const row = document.createElement('div')
+  row.className = 'qq-person'
+  const name = qqRecipientName(item)
+  const avatar = document.createElement('span')
+  avatar.className = 'qq-person-avatar'
+  avatar.setAttribute('aria-hidden', 'true')
+  avatar.textContent = qqAvatarText(name)
+  const main = document.createElement('div')
+  main.className = 'qq-person-main'
+  const nameLine = document.createElement('div')
+  nameLine.className = 'qq-person-name'
+  const nameText = document.createElement('span')
+  nameText.className = 'qq-person-name-text'
+  nameText.textContent = name
+  nameText.title = name
+  nameLine.append(nameText)
+  let statusTag = null
+  if (o.tag) {
+    statusTag = document.createElement('span')
+    statusTag.className = 'qq-person-tag'
+    if (o.tagTone) statusTag.dataset.tone = o.tagTone
+    statusTag.textContent = o.tag
+    if (!o.tagWithMeta) nameLine.append(statusTag)
+  }
+  const meta = document.createElement('div')
+  meta.className = 'qq-person-meta'
+  const metaText = document.createElement('span')
+  metaText.className = 'qq-person-meta-text'
+  metaText.textContent = qqRecipientMeta(item)
+  meta.append(metaText)
+  if (statusTag && o.tagWithMeta) meta.append(statusTag)
+  main.append(nameLine, meta)
+  row.append(avatar, main)
+  if (o.onSelect || o.onRemove) {
+    const actions = document.createElement('div')
+    actions.className = 'qq-person-actions'
+    if (o.onSelect) {
+      const selectBtn = document.createElement('button')
+      selectBtn.type = 'button'
+      selectBtn.className = 'qq-mini'
+      selectBtn.textContent = o.selectLabel || '设为接收'
+      selectBtn.disabled = !!o.selectDisabled
+      selectBtn.addEventListener('click', o.onSelect)
+      actions.append(selectBtn)
+    }
+    if (o.onRemove) {
+      const removeBtn = document.createElement('button')
+      removeBtn.type = 'button'
+      removeBtn.className = 'qq-mini'
+      removeBtn.dataset.tone = 'quiet'
+      removeBtn.textContent = '移除'
+      removeBtn.setAttribute('aria-label', '移除 ' + name)
+      removeBtn.disabled = !!o.removeDisabled
+      removeBtn.addEventListener('click', o.onRemove)
+      actions.append(removeBtn)
+    }
+    row.append(actions)
+  }
+  return row
+}
+function renderQqSaved(st) {
+  const wrap = document.getElementById('qq-saved')
+  const list = document.getElementById('qq-share-list')
+  if (!wrap || !list) return
+  const saved = qqRecipientList(st)
+  const bound = st && st.autoShareQq ? String(st.autoShareQq) : ''
+  const autoOn = !!(st && st.autoShareEnabled)
+  const locked = qqRecipientLocked(st)
+  wrap.hidden = saved.length === 0
+  const sig = JSON.stringify(saved) + '|' + bound + '|' + autoOn + '|' + locked
+  if (sig === qqSavedSig) return
+  qqSavedSig = sig
+  const count = document.getElementById('qq-saved-count')
+  if (count) count.textContent = saved.length ? saved.length + ' 位' : ''
+  list.replaceChildren()
+  for (const item of saved) {
+    const isBound = String(item.qq) === bound
+    list.append(buildQqPersonRow(item, {
+      tag: isBound ? (autoOn ? '正在自动发送' : '已选为接收人') : '',
+      tagWithMeta: true,
+      onSelect: isBound ? null : function () { void qqRecipientAction('use', item) },
+      selectLabel: '改用这位',
+      selectDisabled: locked,
+      onRemove: function () { void qqRecipientAction('remove', item) },
+      removeDisabled: locked,
+    }))
+  }
+}
+function renderQqSearch(st) {
+  const box = document.getElementById('qq-search-results')
+  if (!box) return
+  const results = Array.isArray(qqSearchResults) ? qqSearchResults : null
+  if (!results || qqSearchBusy || (st && st._offline)) {
+    box.hidden = true
+    if (qqSearchSig !== '') { box.replaceChildren(); qqSearchSig = '' }
+    return
+  }
+  const saved = qqRecipientList(st)
+  const active = qqRecipientActive(st)
+  const locked = qqRecipientLocked(st)
+  const sig = JSON.stringify(results) + '|' + saved.map(function (x) { return x.qq }).join(',') + '|' + active + '|' + locked
+  if (sig === qqSearchSig) return
+  qqSearchSig = sig
+  box.hidden = false
+  box.replaceChildren()
+  const head = document.createElement('div')
+  head.className = 'qq-subhead'
+  const title = document.createElement('span')
+  title.textContent = '搜索结果'
+  const count = document.createElement('span')
+  count.textContent = results.length ? results.length + ' 位' : ''
+  head.append(title, count)
+  box.append(head)
+  if (!results.length) {
+    const empty = document.createElement('p')
+    empty.className = 'qq-empty'
+    empty.textContent = '没有找到匹配的好友。'
+    box.append(empty)
+    return
+  }
+  const list = document.createElement('div')
+  list.className = 'qq-recipient-list'
+  for (const item of results) {
+    const isSaved = saved.some(function (x) { return String(x.qq) === String(item.qq) })
+    const isActive = String(item.qq) === active
+    list.append(buildQqPersonRow(item, {
+      tag: isSaved && !isActive ? '已保存' : '',
+      tagTone: isSaved && !isActive ? 'quiet' : '',
+      onSelect: function () { void qqRecipientAction('save', item) },
+      selectLabel: isActive ? '接收中' : (isSaved ? '设为接收' : '保存并接收'),
+      selectDisabled: locked || isActive,
+    }))
+  }
+  box.append(list)
+}
+/** 只决定“现在该看到哪一层”：关着只见总开关；登录并连上以后才露出接收代读的摘要。 */
+function renderQqLayout() {
+  const st = qqStatus || {}
+  const login = qqLogin || {}
+  const enabled = st.enabled === true
+  const loggedIn = login.available === true && login.isLogin === true
+  const content = document.getElementById('qq-enabled-content')
+  if (content) content.hidden = !enabled
+  // 登录成功就先露出入口，不再等聊天服务握手完。否则退避重试时用户会觉得这个功能消失了。
+  const showShare = enabled && loggedIn
+  const shareReady = showShare && st.connected === true
+  const shareCard = document.getElementById('qq-share-card')
+  if (shareCard) shareCard.hidden = !showShare
+
+  const recipients = qqRecipientList(st)
+  const boundQq = String(st.autoShareQq || '')
+  const boundItem = boundQq ? recipients.find(function (x) { return String(x.qq) === boundQq }) : null
+  const boundName = boundItem ? qqRecipientName(boundItem) : boundQq
+  const fmt = st.autoShareFormat === 'html' ? '网页版' : 'PDF'
+  let summary = '先选择接收人，再开启自动发送。'
+  if (showShare && !shareReady) summary = '正在连接 QQ 聊天服务…'
+  else if (boundQq) summary = st.autoShareEnabled ? '下一份新完成的代读会自动发送。' : '自动发送已关闭，接收人仍保留。' 
+
+  const shareSummary = document.getElementById('qq-share-summary')
+  if (shareSummary) shareSummary.textContent = summary
+  // 自动发送的开关始终放在卡片第一行；不再用“暂停/核对”暗示一个没有控件的状态。
+  const autoToggle = document.getElementById('qq-autosend-toggle')
+  const autoOn = shareReady && st.autoShareEnabled === true
+  if (autoToggle) {
+    autoToggle.classList.toggle('on', autoOn)
+    autoToggle.setAttribute('aria-checked', autoOn ? 'true' : 'false')
+    autoToggle.disabled = !shareReady || qqBusy || (!boundQq && !autoOn)
+  }
+  document.getElementById('qq-autosend-on')?.classList.toggle('act', autoOn)
+  document.getElementById('qq-autosend-off')?.classList.toggle('act', !autoOn)
+
+  const toggle = document.getElementById('qq-share-toggle')
+  if (toggle) {
+    toggle.setAttribute('aria-expanded', shareReady && qqShareOpen ? 'true' : 'false')
+    toggle.disabled = !shareReady || qqBusy
+  }
+  const moreText = document.getElementById('qq-share-more-text')
+  if (moreText) {
+    let more = '选择接收人和发送格式'
+    if (showShare && !shareReady) more = '连接成功后即可设置'
+    else if (boundQq) more = boundName + ' · ' + fmt
+    else if (recipients.length) more = '已保存 ' + recipients.length + ' 个账号，还没有选定接收人'
+    moreText.textContent = more
+  }
+  const toggleLabel = document.getElementById('qq-share-toggle-label')
+  if (toggleLabel) toggleLabel.textContent = !shareReady ? '稍候' : (qqShareOpen ? '收起' : (boundQq ? '更改' : '设置'))
+  const panel = document.getElementById('qq-share-panel')
+  if (panel) panel.hidden = !(shareReady && qqShareOpen)
+  const formatBlock = document.getElementById('qq-format-block')
+  if (formatBlock) formatBlock.hidden = !boundQq
+
+  const switchBtn = document.getElementById('qq-switch-account')
+  if (switchBtn) {
+    switchBtn.hidden = !(enabled && loggedIn)
+    switchBtn.disabled = qqBusy || qqSwitching
+    switchBtn.textContent = qqSwitching ? '正在切换…' : '切换账号'
+  }
+}
+
+function renderQqStatus(st) {
+  const s = st || {}
+  const enabled = s.enabled === true
+  const sw = document.getElementById('qq-enable')
+  if (sw) {
+    sw.classList.toggle('on', enabled)
+    sw.setAttribute('aria-checked', enabled ? 'true' : 'false')
+    sw.disabled = qqBusy || !!s.loadError || !!s._offline
+  }
+  document.getElementById('qq-enable-on')?.classList.toggle('act', enabled)
+  document.getElementById('qq-enable-off')?.classList.toggle('act', !enabled)
+
+  let state = s.loadError ? 'error' : (s.state || (enabled ? 'connecting' : 'stopped'))
+  if (!enabled && !s.loadError) state = 'stopped'
+  const labels = { stopped: '未开启', connecting: '正在连接…', connected: '已连接', error: '暂不可用' }
+  const dot = document.getElementById('qq-dot')
+  if (dot) dot.dataset.state = state
+  const stateEl = document.getElementById('qq-state')
+  if (stateEl) stateEl.textContent = s._offline ? '未连接 CoRead' : (s.loadError ? '需要检查设置' : (labels[state] || state))
+  const startSummary = document.getElementById('qq-start-summary')
+  if (startSummary) {
+    let summary = ''
+    let tone = ''
+    if (!enabled) summary = '开启后，在手机 QQ 里继续和 CoRead 对话。'
+    else if (s._offline) { summary = '暂时连不上 CoRead，请确认本机服务正在运行。'; tone = 'warn' }
+    else if (s.loadError || state === 'error') { summary = '连接需要检查，展开下方高级连接设置看看。'; tone = 'warn' }
+    else if (state === 'connected') summary = '已连接' + (s.selfId ? ' · 机器人 ' + s.selfId : '')
+    else if (qqSwitching) summary = '正在切换到新的机器人 QQ…'
+    else if (qqLogin && qqLogin.otherQqOpen) summary = '电脑上的 QQ 占用了登录。'
+    else if (qqLogin && qqLogin.available === true && qqLogin.isLogin === true) summary = '机器人 QQ 已登录，正在连接聊天服务…'
+    else summary = '正在准备 QQ，连上后就能继续。'
+    startSummary.textContent = summary
+    if (tone) startSummary.dataset.tone = tone
+    else delete startSummary.dataset.tone
+  }
+
+  const selfEl = document.getElementById('qq-self')
+  if (selfEl) selfEl.textContent = s.selfId ? String(s.selfId) : '—'
+  const convEl = document.getElementById('qq-conv')
+  if (convEl) convEl.textContent = s.conversationKey ? '已就绪' : '待创建'
+
+  const recipients = qqRecipientList(s)
+  const boundQq = String(s.autoShareQq || '')
+  const shareFormat = s.autoShareFormat === 'html' ? 'html' : 'pdf'
+  const shareFormatLabel = shareFormat === 'html' ? '网页版 HTML' : 'PDF'
+  const boundItem = boundQq ? recipients.find(function (x) { return String(x.qq) === boundQq }) : null
+  const boundName = boundItem ? qqRecipientName(boundItem) : boundQq
+  const who = boundName && boundName !== boundQq ? boundName + '（' + boundQq + '）' : boundQq
+  const shareInput = document.getElementById('qq-share-qq')
+  if (shareInput) shareInput.disabled = !!s.loadError || !!s._offline || qqSearchBusy
+  const shareHint = document.getElementById('qq-share-hint')
+  if (shareHint) {
+    let hint = ''
+    let tone = ''
+    if (qqSearchBusy) hint = '正在查找机器人好友…'
+    else if (s._offline) hint = '暂时连不上 CoRead，稍后会自动重试。'
+    else if (s.loadError) hint = '需要先检查高级连接设置。'
+    else if (!enabled) hint = '开启随身共读后，才能查找机器人 QQ 的好友。'
+    else if (!s.connected) hint = '机器人 QQ 登录并连上后，就能在这里查找它的好友。'
+    else if (qqSearchMessage) { hint = qqSearchMessage; tone = qqSearchTone }
+    shareHint.textContent = hint
+    shareHint.hidden = !hint
+    if (tone) shareHint.dataset.tone = tone
+    else delete shareHint.dataset.tone
+  }
+  const shareBtn = document.getElementById('qq-share-save')
+  if (shareBtn) shareBtn.disabled = qqBusy || qqSearchBusy || !!s.loadError || !!s._offline || !enabled || !s.connected
+  document.querySelectorAll('[data-qq-format]').forEach(function (btn) {
+    const on = btn.dataset.qqFormat === shareFormat
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false')
+    btn.disabled = qqBusy || !!s.loadError || !!s._offline
+  })
+  const formatNote = document.getElementById('qq-format-note')
+  if (formatNote) {
+    formatNote.textContent = shareFormat === 'html'
+      ? '网页版可看原文、换外观，离线也能用。'
+      : '手机 QQ 里通常可以直接打开。'
+  }
+
+  // 内部错误原文只进日志，不丢到设置页；这里只给能看懂、能行动的说明。
+  let notice = qqActionError
+  if (!notice) {
+    if (s._offline) notice = '暂时连不上 CoRead，请确认 CoRead 正在运行。'
+    else if (s.loadError) notice = '接入设置读取失败。请展开「高级连接设置」重新保存，或查看本机日志。'
+    else if (state === 'error') notice = '聊天服务暂时没能启动。展开「高级连接设置」检查后重试。'
+  }
+  setQqErr(notice)
+  renderQqSaved(s)
+  renderQqSearch(s)
+  renderQqLayout()
+}
+
+async function fetchQqStatus() {
+  const r = await fetch(RECEIVER + '/qq/status', { cache: 'no-store' })
+  const d = await r.json().catch(function () { return null })
+  if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || ('HTTP ' + r.status))
+  return d
+}
+
+let qqQrRendered = ''
+function renderQqLogin(d) {
+  const s = d || {}
+  const labelEl = document.getElementById('qq-login-state')
+  const titleEl = document.getElementById('qq-account-title')
+  const descEl = document.getElementById('qq-login-desc')
+  const qrEl = document.getElementById('qq-qr')
+  const shellEl = document.getElementById('qq-qr-shell')
+  const tipEl = document.getElementById('qq-qr-tip')
+  const actionsEl = document.getElementById('qq-qr-actions')
+  if (!labelEl || !qrEl) return
+  const enabledNow = !!(qqStatus && qqStatus.enabled === true)
+  const phases = {
+    generating_qrcode: '正在准备二维码', waiting_qrcode: '等待扫码',
+    qrcode_scanned: '等待手机确认', initializing: '正在登录', ready: '已登录',
+    offline: '已离线', reconnecting: '正在重连',
+  }
+  let label = ''
+  let title = ''
+  let tone = ''
+  if (s.otherQqOpen && !s.isLogin) {
+    label = '需退出'
+    tone = 'warn'
+    title = '先退出电脑上的 QQ'
+  } else if (!s.available) {
+    label = enabledNow ? '正在启动' : '未开启'
+    title = enabledNow ? (qqSwitching ? '正在切换机器人 QQ…' : '正在启动 QQ…') : '扫码登录机器人 QQ'
+  } else if (s.isLogin) {
+    label = '已登录'
+    tone = 'ok'
+    title = String(s.uin || (qqStatus && qqStatus.selfId) || '已登录')
+  } else {
+    label = phases[s.phase] || (s.error ? '登录未完成' : '等待扫码')
+    if (s.isOffline || s.error) tone = 'warn'
+    title = qqSwitching ? '扫码登录新机器人 QQ' : '扫码登录机器人 QQ'
+  }
+  labelEl.textContent = label
+  labelEl.title = ''
+  labelEl.dataset.tone = tone
+  labelEl.hidden = !!(s.available && s.isLogin)
+  if (titleEl) titleEl.textContent = title
+
+  const waitingAccept = s.qrAccepted === true || s.phase === 'qrcode_scanned' || s.phase === 'initializing'
+  const showQr = s.available && !s.isLogin && !s.isOffline && !s.otherQqOpen && !waitingAccept && typeof s.qrcode === 'string' && s.qrcode.length > 0
+  if (showQr) {
+    if (qqQrRendered !== s.qrcode) {
+      try {
+        const qr = qrcode(0, 'M')
+        qr.addData(s.qrcode)
+        qr.make()
+        qrEl.innerHTML = qr.createSvgTag(4, 8, '登录二维码', '登录二维码')
+        qqQrRendered = s.qrcode
+      } catch (e) {
+        qrEl.innerHTML = ''
+        qqQrRendered = ''
+        labelEl.textContent = '二维码显示失败'
+        labelEl.hidden = false
+      }
+    }
+    qrEl.hidden = false
+  } else {
+    qrEl.hidden = true
+  }
+  const canRefresh = !!( !s.isLogin && (s.otherQqOpen || (s.available && !s.isOffline && !waitingAccept)) )
+  const refreshBtn = document.getElementById('qq-qr-refresh')
+  if (refreshBtn) refreshBtn.textContent = s.otherQqOpen ? '重新检查' : '刷新二维码'
+  if (shellEl) shellEl.hidden = !showQr && !canRefresh
+  if (tipEl) {
+    tipEl.hidden = !showQr
+    tipEl.textContent = qqSwitching ? '打开手机 QQ 扫一扫，用要作为机器人的另一个 QQ 登录。' : '打开手机 QQ 扫一扫，登录这个机器人专用账号。'
+  }
+  if (actionsEl) actionsEl.hidden = !canRefresh
+
+  if (descEl) {
+    if (s.otherQqOpen && !s.isLogin) descEl.dataset.tone = 'conflict'
+    else delete descEl.dataset.tone
+    if (!enabledNow && !s.isLogin) descEl.textContent = '开启后，用机器人专用 QQ 扫码登录。'
+    else if (s.otherQqOpen && !s.isLogin) descEl.textContent = '电脑上的 QQ 和随身共读共用本机登录入口，即使登录的是其他账号，也会冲突。'
+    else if (!s.available) descEl.textContent = qqSwitching
+      ? '正在切换到新的机器人 QQ，稍等片刻会自动出现二维码。'
+      : '正在启动本机的 QQ 组件，稍等片刻会自动出现二维码。'
+    else if (s.isLogin) descEl.textContent = s.autoLoginSaved
+      ? '已在这台电脑上登录，已记住账号；下次打开会自动尝试登录，凭据失效时再扫码。'
+      : '已在这台电脑上登录，可以在手机 QQ 里继续和 CoRead 聊天。'
+    else if (s.isOffline) descEl.textContent = '机器人 QQ 暂时离线，正在等待它恢复；也可以点「刷新二维码」重新登录。'
+    else if (waitingAccept) descEl.textContent = '请在手机上确认登录。'
+    else if (showQr) descEl.textContent = qqSwitching
+      ? '用要作为机器人的另一个 QQ，打开手机 QQ 扫一扫。'
+      : '登录后，在手机 QQ 里继续和 CoRead 对话。'
+    else if (s.error) descEl.textContent = '登录没有完成，可以点「刷新二维码」重试；仍失败时再检查高级连接设置。'
+    else descEl.textContent = '正在准备登录二维码，稍等片刻。'
+  }
+  const ruleEl = document.getElementById('qq-account-rule')
+  let rule = ''
+  if (enabledNow && !s.isLogin) {
+    if (s.otherQqOpen) rule = '退出电脑 QQ 后会自动继续，手机 QQ 不受影响。'
+    else rule = '电脑上的 QQ 要先退出，登录其他账号也会冲突。'
+  }
+  if (ruleEl) {
+    ruleEl.textContent = rule
+    ruleEl.hidden = !rule
+  }
+  if (descEl) descEl.dataset.hasNote = rule ? 'true' : 'false'
+}
+
+async function requestQqLogin() {
+  const r = await fetch(RECEIVER + '/qq/login', { cache: 'no-store' })
+  const d = await r.json().catch(function () { return null })
+  if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || ('HTTP ' + r.status))
+  return d
+}
+
+async function refreshQqLogin() {
+  let d
+  try {
+    d = await requestQqLogin()
+  } catch (e) {
+    qqLogin = { available: false, isLogin: false, qrcode: '', uin: '', error: (e && e.message) || String(e) }
+    renderQqLogin(qqLogin)
+    renderQqLayout()
+    return
+  }
+  if (d.available && d.isLogin && qqSwitching) {
+    qqSwitching = false
+    qqQrRendered = ''
+    showToast('新机器人 QQ 已登录')
+  }
+  qqLogin = d
+  renderQqLogin(d)
+  if (qqStatus) renderQqStatus(qqStatus)
+  else renderQqLayout()
+  // 刚清掉旧号的“自动登录账号”后，NapCat 可能停在“未登录但没有二维码”。页面替用户点一次刷新，不让它卡在等码上。
+  const needQrKick = d.available && !d.isLogin && !d.isOffline && !d.otherQqOpen && !d.qrcode && !d.qrAccepted
+    && !['generating_qrcode', 'initializing', 'reconnecting'].includes(d.phase)
+  if (!needQrKick || qqQrKicking || Date.now() - qqQrKickAt < 4000) return
+  qqQrKickAt = Date.now()
+  qqQrKicking = true
+  try {
+    const r = await fetch(RECEIVER + '/qq/refresh-qr', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+    const j = await r.json().catch(function () { return null })
+    if (r.ok && j && j.ok) {
+      if (j.qrcode) d = { ...d, qrcode: j.qrcode, phase: 'waiting_qrcode', qrAccepted: false, error: '' }
+      else if (j.restarting) d = { ...d, qrcode: '', phase: 'reconnecting' }
+      qqLogin = d
+      renderQqLogin(d)
+      renderQqLayout()
+    }
+  } catch (e) {
+    // 下一轮轮询再试；这里不用报错打断正在启动的登录页。
+  } finally {
+    qqQrKicking = false
+  }
+}
+
+async function refreshQqPanel(opts) {
+  if (qqRefreshInFlight) return
+  qqRefreshInFlight = true
+  const options = opts || {}
+  try {
+    try {
+      const d = await fetchQqStatus()
+      qqStatus = d
+      renderQqStatus(d)
+      if (options.fillForm || !qqFormLoaded) { fillQqForm(d); qqFormLoaded = true }
+      await refreshQqLogin()
+    } catch (e) {
+      renderQqStatus({ enabled: false, state: 'stopped', selfId: '', conversationKey: '', _offline: true })
+      renderQqLogin({ available: false, isLogin: false, qrcode: '', error: '连不上 CoRead 本机服务' })
+      renderQqLayout()
+      setQqErr('暂时连不上 CoRead，请确认 CoRead 正在运行。')
+    }
+  } finally {
+    qqRefreshInFlight = false
+  }
+}
+
+async function postQqConfig(body) {
+  const r = await fetch(RECEIVER + '/qq/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  const d = await r.json().catch(function () { return null })
+  if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || ('HTTP ' + r.status))
+  return d
+}
+
+async function handleQqToggle() {
+  if (qqBusy) return
+  const sw = document.getElementById('qq-enable')
+  if (!sw) return
+  const turnOn = sw.getAttribute('aria-checked') !== 'true'
+  qqBusy = true
+  renderQqStatus(qqStatus || { enabled: !turnOn })
+  let failure = ''
+  try {
+    const d = await postQqConfig({ enabled: turnOn })
+    qqStatus = d
+    if (!turnOn) { qqShareOpen = false; qqSwitching = false }
+    showToast(turnOn ? '随身共读已开启' : '随身共读已关闭')
+  } catch (e) {
+    failure = '切换失败：' + ((e && e.message) || e)
+  } finally {
+    qqBusy = false
+    if (qqStatus) renderQqStatus(qqStatus)
+    if (failure) setQqErr(failure)
+    void refreshQqLogin()
+  }
+}
+
+async function saveQqSettings() {
+  if (qqBusy) return
+  const wsUrl = String(document.getElementById('qq-ws-url')?.value || '').trim()
+  const token = String(document.getElementById('qq-token')?.value || '').trim()
+  const wait = Number(document.getElementById('qq-wait')?.value)
+  if (!wsUrl) { setQqErr('请填写本地地址，例如 ws://127.0.0.1:3001'); return }
+  if (!Number.isFinite(wait) || wait < 30 || wait > 1800) { setQqErr('最长等待请填 30 到 1800 之间的秒数'); return }
+  const body = { wsUrl, waitSeconds: wait }
+  if (token) body.accessToken = token
+  qqBusy = true
+  let failure = ''
+  let saved = null
+  try {
+    saved = await postQqConfig(body)
+    qqStatus = saved
+    qqFormLoaded = true
+    showToast('连接设置已保存')
+  } catch (e) {
+    failure = '保存失败：' + ((e && e.message) || e)
+  } finally {
+    qqBusy = false
+    if (saved) { fillQqForm(saved); renderQqStatus(saved) }
+    else if (qqStatus) renderQqStatus(qqStatus)
+    if (failure) setQqErr(failure)
+  }
+}
+
+async function postQqRecipient(action, body) {
+  const r = await fetch(RECEIVER + '/qq/recipient', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, ...(body || {}) }),
+  })
+  const d = await r.json().catch(function () { return null })
+  if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || ('HTTP ' + r.status))
+  return d
+}
+
+/** 搜索的是「当前登录的机器人 QQ 的好友」，不是全 QQ。输入可以精确 QQ，也可以是昵称或备注。 */
+async function searchQqRecipient() {
+  if (qqSearchBusy) return
+  const input = document.getElementById('qq-share-qq')
+  const query = String((input && input.value) || '').trim()
+  if (!query) {
+    qqSearchResults = null
+    qqSearchMessage = '请输入 QQ 号、昵称或备注。'
+    qqSearchTone = 'warn'
+    if (qqStatus) renderQqStatus(qqStatus)
+    if (input) input.focus()
+    return
+  }
+  qqSearchBusy = true
+  qqSearchResults = null
+  qqSearchMessage = '正在查找机器人好友…'
+  qqSearchTone = ''
+  qqActionError = ''
+  if (qqStatus) renderQqStatus(qqStatus)
+  try {
+    const r = await fetch(RECEIVER + '/qq/recipient/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query }),
+    })
+    const d = await r.json().catch(function () { return null })
+    if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || ('HTTP ' + r.status))
+    qqSearchResults = Array.isArray(d.friends) ? d.friends : []
+    if (qqSearchResults.length) {
+      qqSearchMessage = '找到 ' + qqSearchResults.length + ' 位好友，选一位作为接收人。'
+      qqSearchTone = ''
+    } else {
+      qqSearchMessage = '没有找到匹配的机器人好友。请核对输入，或先用机器人 QQ 添加对方。'
+      qqSearchTone = 'warn'
+    }
+  } catch (e) {
+    qqSearchResults = null
+    qqSearchMessage = (e && e.message) || '搜索没有成功，请稍后再试。'
+    qqSearchTone = 'warn'
+  } finally {
+    qqSearchBusy = false
+    if (qqStatus) renderQqStatus(qqStatus)
+  }
+}
+
+/** save = 搜索结果写进已保存账号并绑定；use/remove = 操作已保存账号；unbind = 停发但保留列表。 */
+async function qqRecipientAction(action, item) {
+  if (qqBusy) return
+  qqBusy = true
+  qqActionError = ''
+  if (qqStatus) renderQqStatus(qqStatus)
+  let saved = null
+  let failure = ''
+  try {
+    const body = {}
+    if (action === 'save') { body.qq = item.qq; body.nickname = item.nickname || ''; body.remark = item.remark || '' }
+    else if (action === 'use' || action === 'remove') body.qq = item && item.qq
+    saved = await postQqRecipient(action, body)
+    qqStatus = { ...(qqStatus || {}), ...saved }
+    if (action === 'save') {
+      const input = document.getElementById('qq-share-qq')
+      if (input) input.value = ''
+      qqSearchResults = null
+      qqSearchMessage = ''
+      qqSearchTone = ''
+      showToast('已保存，并设为接收人')
+    } else if (action === 'use') showToast('已改用这位接收人')
+    else if (action === 'remove') showToast('已移除接收人')
+    else if (action === 'unbind') showToast('已停止自动发送，接收人仍保留')
+  } catch (e) {
+    failure = '操作失败：' + ((e && e.message) || e)
+    qqActionError = failure
+  } finally {
+    qqBusy = false
+    if (saved) renderQqStatus(saved)
+    else if (qqStatus) renderQqStatus(qqStatus)
+  }
+}
+
+/** 直接开关“自动发送新完成的代读”。关闭只停发送，不改接收人；重新打开时从下一份新完成的结果开始。 */
+async function setQqAutoShareEnabled(on) {
+  if (qqBusy) return
+  const want = on === true
+  const st = qqStatus || {}
+  if (want && !st.autoShareQq) {
+    qqShareOpen = true
+    renderQqLayout()
+    showToast('请先选择接收人')
+    return
+  }
+  if (!!st.autoShareEnabled === want) return
+  qqBusy = true
+  qqActionError = ''
+  if (qqStatus) renderQqStatus(qqStatus)
+  let saved = null
+  let failure = ''
+  try {
+    saved = await postQqConfig({ autoShareEnabled: want })
+    qqStatus = { ...(qqStatus || {}), ...saved }
+    showToast(want ? '已开启自动发送，下一份新完成的代读会自动发出' : '已关闭自动发送，接收人仍保留')
+  } catch (e) {
+    failure = (want ? '开启' : '关闭') + '自动发送没有成功：' + ((e && e.message) || e)
+    qqActionError = failure
+  } finally {
+    qqBusy = false
+    if (saved) renderQqStatus(saved)
+    else if (qqStatus) renderQqStatus(qqStatus)
+    if (failure) setQqErr(failure)
+  }
+}
+
+/** 切换自动发送格式。只改设置、不重建 QQ 连接；已绑定账号时由自动发送器从下一份新完成的代读起生效。 */
+async function setQqAutoShareFormat(format) {
+  if (qqBusy || (format !== 'pdf' && format !== 'html')) return
+  const current = qqStatus && qqStatus.autoShareFormat === 'html' ? 'html' : 'pdf'
+  if (current === format) return
+  qqBusy = true
+  qqActionError = ''
+  if (qqStatus) renderQqStatus(qqStatus)
+  let saved = null
+  let failure = ''
+  try {
+    saved = await postQqConfig({ autoShareFormat: format })
+    qqStatus = { ...(qqStatus || {}), ...saved }
+    showToast(format === 'html' ? '已切换为网页版 HTML，从下一份新完成的代读开始' : '已切换为 PDF，从下一份新完成的代读开始')
+  } catch (e) {
+    failure = '切换发送格式失败：' + ((e && e.message) || e)
+    qqActionError = failure
+  } finally {
+    qqBusy = false
+    if (saved) renderQqStatus(saved)
+    else if (qqStatus) renderQqStatus(qqStatus)
+  }
+}
+
+function openQqSwitchConfirm() {
+  if (qqBusy || qqSwitching) return
+  const dialog = document.getElementById('qq-switch-dialog')
+  if (!dialog) return
+  const current = String((qqLogin && qqLogin.uin) || (qqStatus && qqStatus.selfId) || '')
+  const curEl = document.getElementById('qq-switch-current')
+  if (curEl) curEl.textContent = current || '这个账号'
+  qqDialogReturnFocus = document.activeElement
+  dialog.hidden = false
+  const cancel = document.getElementById('qq-switch-cancel')
+  if (cancel) cancel.focus()
+}
+function closeQqSwitchConfirm(restoreFocus) {
+  const dialog = document.getElementById('qq-switch-dialog')
+  if (dialog) dialog.hidden = true
+  if (restoreFocus !== false) {
+    const target = qqDialogReturnFocus || document.getElementById('qq-switch-account')
+    if (target && typeof target.focus === 'function' && !target.disabled) target.focus()
+  }
+  qqDialogReturnFocus = null
+}
+async function confirmQqSwitchAccount() {
+  if (qqBusy || qqSwitching) return
+  const confirmBtn = document.getElementById('qq-switch-confirm')
+  const cancelBtn = document.getElementById('qq-switch-cancel')
+  qqActionError = ''
+  qqBusy = true
+  qqSwitching = true
+  qqShareOpen = false
+  if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = '正在退出…' }
+  if (cancelBtn) cancelBtn.disabled = true
+  if (qqStatus) renderQqStatus(qqStatus)
+  let failure = ''
+  try {
+    const r = await fetch(RECEIVER + '/qq/account/switch', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    })
+    const d = await r.json().catch(function () { return null })
+    if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || ('HTTP ' + r.status))
+    qqStatus = { ...(qqStatus || {}), ...d, connected: false, state: 'connecting', selfId: '' }
+    qqLogin = { available: false, isLogin: false, phase: '', qrcode: '', autoLoginSaved: false, uin: '' }
+    qqQrRendered = ''
+    closeQqSwitchConfirm(false)
+    showToast('原机器人已退出，请用另一个 QQ 扫码登录')
+    renderQqStatus(qqStatus)
+    void refreshQqPanel({ fillForm: false })
+  } catch (e) {
+    qqSwitching = false
+    qqActionError = '切换没有完成：' + ((e && e.message) || e)
+    closeQqSwitchConfirm(false)
+    if (qqStatus) renderQqStatus(qqStatus)
+    failure = qqActionError
+  } finally {
+    qqBusy = false
+    if (confirmBtn) { confirmBtn.disabled = false; confirmBtn.textContent = '退出并切换' }
+    if (cancelBtn) cancelBtn.disabled = false
+    renderQqLayout()
+    if (failure) setQqErr(failure)
+  }
+}
+
+document.getElementById('qq-enable')?.addEventListener('click', function () { void handleQqToggle() })
+document.querySelectorAll('[data-qq-format]').forEach(function (btn) {
+  btn.addEventListener('click', function () { void setQqAutoShareFormat(btn.dataset.qqFormat) })
+})
+document.getElementById('qq-save-btn')?.addEventListener('click', function () { void saveQqSettings() })
+document.getElementById('qq-refresh-btn')?.addEventListener('click', function () { void refreshQqPanel({ fillForm: false }) })
+document.getElementById('qq-share-qq')?.addEventListener('input', function () {
+  // 改了关键词就把上一次结果收起来，避免按旧结果保存一个和输入框看起来不相关的人。
+  if (qqSearchBusy) return
+  qqSearchResults = null
+  qqSearchMessage = ''
+  qqSearchTone = ''
+  qqActionError = ''
+  if (qqStatus) renderQqStatus(qqStatus)
+})
+document.getElementById('qq-share-qq')?.addEventListener('keydown', function (e) {
+  if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); void searchQqRecipient() }
+})
+document.getElementById('qq-share-save')?.addEventListener('click', function () { void searchQqRecipient() })
+document.getElementById('qq-qr-refresh')?.addEventListener('click', async function () {
+  const btn = this
+  if (btn.disabled) return
+  btn.disabled = true
+  try {
+    const r = await fetch(RECEIVER + '/qq/refresh-qr', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+    const d = await r.json().catch(function () { return null })
+    if (!r.ok || !d || !d.ok) {
+      const msg = d && d.code === 'OTHER_QQ_OPEN'
+        ? '电脑上的 QQ 还在运行。先退出它，再点「重新检查」；手机 QQ 不用退。'
+        : '刷新二维码没有成功，请稍后再试。'
+      setQqErr(msg)
+      await refreshQqLogin()
+      return
+    }
+    await refreshQqLogin()
+  } catch (e) {
+    setQqErr('刷新二维码没有成功，请稍后再试。')
+  } finally { btn.disabled = false }
+})
+
+document.getElementById('qq-switch-account')?.addEventListener('click', openQqSwitchConfirm)
+document.getElementById('qq-switch-cancel')?.addEventListener('click', function () { closeQqSwitchConfirm() })
+document.getElementById('qq-switch-scrim')?.addEventListener('click', function () { if (!qqBusy) closeQqSwitchConfirm() })
+document.getElementById('qq-switch-confirm')?.addEventListener('click', function () { void confirmQqSwitchAccount() })
+document.getElementById('qq-switch-dialog')?.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape' && !qqBusy) { e.preventDefault(); closeQqSwitchConfirm(); return }
+  if (e.key !== 'Tab') return
+  const cancel = document.getElementById('qq-switch-cancel')
+  const confirm = document.getElementById('qq-switch-confirm')
+  const list = [cancel, confirm].filter(function (el) { return el && !el.disabled && !el.hidden })
+  if (!list.length) return
+  const first = list[0]
+  const last = list[list.length - 1]
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
+})
+document.getElementById('qq-autosend-toggle')?.addEventListener('click', function () {
+  const want = this.getAttribute('aria-checked') !== 'true'
+  void setQqAutoShareEnabled(want)
+})
+document.getElementById('qq-share-toggle')?.addEventListener('click', function () {
+  if (this.disabled) return
+  qqShareOpen = !qqShareOpen
+  renderQqLayout()
+})
 
 // ── 语音输入快捷键与懒人模式（2026-12）──────────────────────────────────────
 // 懒人模式 = 语音输入后自动发送，AI 回复完成后自动朗读。开关存在扩展本地；
@@ -10653,13 +11910,8 @@ function selectToolboxTab(name) {
 const VOICE_LAZY_KEY = 'voiceLazyMode'
 // 后台收到语音快捷键时，侧栏可能还没打开：先记下这枚待办，面板加载后补读（见 consumePendingVoiceCommand）。
 const VOICE_PENDING_KEY = 'coreadPendingVoice'
-// 自动划线口令（2026-12）：语音里出现这个（些）词，才去 PDF 里找原文并划引用。
-const VOICE_QUOTE_TRIGGER_KEY = 'voiceQuoteTrigger'
 let voiceLazyMode = false
 let lastVoiceTriggerAt = 0
-let voiceQuoteTriggerRaw = ''
-let voiceQuoteTriggers = []
-let voiceQuoteTriggerSaveTimer = null
 
 function renderVoiceLazy(on) {
   const sw = document.getElementById('voice-lazy')
@@ -10669,13 +11921,6 @@ function renderVoiceLazy(on) {
   }
   document.getElementById('voice-lazy-on')?.classList.toggle('act', on)
   document.getElementById('voice-lazy-off')?.classList.toggle('act', !on)
-  // 懒人模式关着时，它下面的附属设置（自动划线口令）收起且不可聚焦
-  const dependent = document.getElementById('voice-dependent')
-  if (dependent) {
-    dependent.classList.toggle('is-open', on)
-    dependent.toggleAttribute('inert', !on)
-    dependent.setAttribute('aria-hidden', String(!on))
-  }
 }
 
 async function loadVoiceLazyMode() {
@@ -10698,36 +11943,6 @@ async function setVoiceLazy(on) {
     showToast('懒人模式保存失败，请重新加载 CoRead 扩展后再试。', true)
   }
   showToast(voiceLazyMode ? '懒人模式已开启：说完自动发送，回复后自动朗读' : '懒人模式已关闭')
-}
-
-/** 读出"自动划线口令"设置；没设置过时用默认口令，并填进设置框。 */
-async function loadVoiceQuoteTrigger() {
-  let raw
-  try {
-    const store = await chrome.storage.local.get(VOICE_QUOTE_TRIGGER_KEY)
-    raw = store?.[VOICE_QUOTE_TRIGGER_KEY]
-  } catch {}
-  const api = globalThis.CoreadVoiceQuoteTrigger
-  if (!api) return
-  voiceQuoteTriggers = api.parse(raw)
-  voiceQuoteTriggerRaw = raw === undefined || raw === null
-    ? api.DEFAULT.join('，')
-    : String(raw)
-  const input = document.getElementById('voice-quote-trigger')
-  if (input && document.activeElement !== input) input.value = voiceQuoteTriggerRaw
-}
-
-/** 输入框改动先更新内存（立刻生效），再延迟落盘，避免每敲一个字都写一次存储。 */
-function setVoiceQuoteTrigger(raw) {
-  voiceQuoteTriggerRaw = String(raw ?? '')
-  const api = globalThis.CoreadVoiceQuoteTrigger
-  voiceQuoteTriggers = api ? api.parse(voiceQuoteTriggerRaw) : []
-}
-
-function persistVoiceQuoteTrigger() {
-  try {
-    chrome.storage.local.set({ [VOICE_QUOTE_TRIGGER_KEY]: voiceQuoteTriggerRaw }).catch(() => {})
-  } catch {}
 }
 
 function startLocalVoiceInput() {
@@ -10765,108 +11980,7 @@ function startVoiceInput() {
     if (!res?.handled) startLocalVoiceInput()
   }).catch(() => startLocalVoiceInput())
 }
-/**
- * 懒人模式 + PDF 阅读器（2026-12）：语音里说了"自动划线口令"时，才去书里近似找原文并设为引用。
- *
- * 返回值区分两种"没划成"：
- *   · attempted:false —— 当前不是在读 PDF，口令当作普通内容，调用方仍按老流程发送；
- *   · attempted:true、quoted:false —— 确实在读 PDF，但没找到/不够像/同一句有多处，
- *     调用方应把问题退回输入框，让用户自己划选后再发，别发一期没有引用的提问。
- */
-async function autoQuoteFromVoice(transcript) {
-  const text = String(transcript || '').trim()
-  if (!text) return { attempted: false, quoted: false }
-  const requestId = 'vq-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
-  // 活动标签页是不是读着书的阅读器：问后台（与侧栏认书同一条只读通道），不自己猜
-  let ctx = null
-  try {
-    const r = await chrome.runtime.sendMessage({ action: 'readerContextQuery', req: requestId })
-    if (r && r.req === requestId && r.ok && r.activeKind === 'reader') ctx = r
-  } catch {}
-  if (!ctx) return { attempted: false, quoted: false }
-  // 活动标签页是阅读器，但还没读出书来：按"没找到"处理，别把口令当普通内容发出去
-  if (!ctx.book || !ctx.book.bookId) return { attempted: true, quoted: false }
-  // 侧栏当前认的书必须就是这本 PDF；否则（例如手动选了别的书）不该把引用悄悄挂过去
-  const sideBase = effectiveBookBase()
-  if (sideBase && baseBookId(sideBase) !== baseBookId(ctx.book.bookId)) {
-    return { attempted: true, quoted: false }
-  }
-
-  // 让阅读器找并设为引用。它首次要解析整本书，给一个上限；超时按"没找到"走，
-  // 免得语音提问被一本书拖住。
-  let res = null
-  try {
-    res = await Promise.race([
-      chrome.runtime.sendMessage({
-        action: 'readerCommand',
-        type: 'voiceQuote',
-        bookId: ctx.book.bookId,
-        transcript: text,
-        requestId,
-      }),
-      new Promise(resolve => setTimeout(() => resolve(null), 8000)),
-    ])
-  } catch {}
-  if (!res || !res.ok || !res.found || !res.quote || !res.quote.selectedText) {
-    return { attempted: true, quoted: false }
-  }
-
-  // 引用的真值已在接收端（阅读器调了 setTranslationRef）；这里把侧栏的当前引用补选中，
-  // 紧接着 submit 就会带上它。SSE 之后再到同一条会命中幂等分支，不会叠两条。
-  applySetRef({
-    bookId: res.quote.bookId || ctx.book.bookId,
-    bookTitle: res.quote.bookTitle || ctx.book.bookTitle || ctx.book.name || '',
-    chapter: '',
-    chapterUid: '',
-    chapterUidInt: 0,
-    selectedText: res.quote.selectedText,
-    sourceUrl: res.quote.sourceUrl || '',
-  })
-  const flat = res.quote.selectedText.replace(/\s+/g, ' ')
-  showToast('已按语音划出引用：' + flat.slice(0, 30) + (flat.length > 30 ? '…' : ''))
-  return { attempted: true, quoted: true }
-}
-
-/**
- * 懒人模式自动发送的完整流程（2026-12 加入口令）：
- *   ① 主输入框的语音里出现"自动划线口令" → 先去掉口令，再尝试在 PDF 里找原文；
- *   ② 找到：选中引用后发出这一轮提问；
- *   ③ 找不到：把去掉口令的问题放回输入框，不自动发送（让用户手动划选后重发）；
- *   ④ 没有口令 / 当前不在 PDF 阅读器：不找，按原来的懒人模式直接发送。
- *
- * 这样普通提问不必每次都多等一次全书检索，也不会因为碰巧撞上原文而误划线。
- */
 async function submitLazyVoice(transcript, mainInput) {
-  if (!voiceLazyMode) return
-  const input = document.getElementById('input')
-  // 只有发到主输入框（也就是对 AI 提问）时才处理口令；
-  // "添加到对话"弹窗里的语音仍按原样只走自动发送。
-  if (mainInput === true) {
-    const api = globalThis.CoreadVoiceQuoteTrigger
-    const gate = api ? api.take(transcript, voiceQuoteTriggers) : { triggered: false, text: transcript }
-    if (gate.triggered) {
-      // 只说了口令、没说哪一段：别把"划一下"当问题发出去
-      if (!gate.text) {
-        showToast('要划哪一段？把原文或大意和口令一起说。', true)
-        return
-      }
-      let outcome = { attempted: false, quoted: false }
-      try {
-        outcome = await autoQuoteFromVoice(gate.text)
-      } catch {}
-      // 口令已经完成使命：不管找没找到，都不该出现在发给 AI 的问题里
-      if (input) {
-        input.value = gate.text
-        input.dispatchEvent(new Event('input', { bubbles: true }))
-      }
-      if (outcome.attempted && !outcome.quoted) {
-        input?.focus()
-        showToast('没找到能对应的原文，已放回输入框；手动划选后可直接发送。', true)
-        return
-      }
-    }
-  }
-  // 等找原文的这几秒里用户可能把懒人模式关了：关了就把文字留在输入框，不再自动发。
   if (!voiceLazyMode) return
   await submit({ autoSpeak: true })
 }
@@ -10899,40 +12013,29 @@ async function consumePendingVoiceCommand() {
   try { await chrome.storage.session.remove(VOICE_PENDING_KEY) } catch {}
   if (Date.now() - pending > 15000) return
   await loadVoiceLazyMode()
-  await loadVoiceQuoteTrigger()
   requestVoiceToggle()
 }
 
 // 懒人模式开关（语音快捷键行为据此决定）。放在声明之后调用，避免脚本求值期间读到未初始化的 let。
 void loadVoiceLazyMode()
-void loadVoiceQuoteTrigger()
 
-// 面板上的两个动作按钮：先确认已配置且已授权，再发起翻译。
-// chrome.permissions.request 必须在用户手势里调用，所以 origin 提前存在 trStatus 里，
-// 点击时第一个 await 就是它（中间不夹别的异步调用，避免用户手势过期）。
+// 面板上的两个动作按钮：先确认已配置，再发起翻译。模型请求由本机服务代发，
+// 扩展不需要申请模型域名的访问权限（2026-12 起已移除这一步）。
 async function runTranslateAction(action, label) {
   trSetErr('')
-  if (!trStatus) await refreshTranslateStatus()
-  const st = trStatus
+  // 每次动作前都向本机服务要一次最新状态：刚填完配置或刚启动托盘都能立刻用。
+  const st = await refreshTranslateStatus()
   if (!st) { trSetErr('无法读取翻译状态，请重试'); return }
   if (st.enabled === false) { trSetErr('翻译已禁用，请先启用上方开关'); return }
-  if (!st.configured) { trSetErr('尚未配置模型 API，请在「模型 API 配置」中填写地址与 Key'); return }
-  if (st.origin && !st.granted) {
-    let granted = false
-    try { granted = await chrome.permissions.request({ origins: [st.origin] }) } catch (e) {}
-    if (!granted) {
-      trSetErr('尚未授权访问 ' + st.origin + '，翻译请求将被浏览器拦截')
-      refreshTranslateStatus()
-      return
-    }
-  }
+  if (!st.configured) { trSetErr(st.syncError || '尚未配置模型 API，请在「模型 API 配置」中填写地址与 Key'); return }
   const out = await sendTranslate({ action })
   if (out && out.ok) { closeToolbox(); return }
   trSetErr(trErrorText(out, label))
   refreshTranslateStatus()
 }
 
-document.getElementById('mm-toolbox')?.addEventListener('click', function () { openToolbox('translate') })
+// 从「⋯」打开工具箱时落在第一项「自动代读」——这是产品的核心能力，不再默认落在翻译。
+document.getElementById('mm-toolbox')?.addEventListener('click', function () { openToolbox('reading') })
 // ── 相处规则弹窗（2026-12）───────────────────────────────────────────────────
 // 入口只有「⋯ → 相处规则」。规则是全局的，不需要先打开书或进入对话。
 // 数据来自本机接收端：GET /agreement、POST /agreement/{organize,update,delete}。
@@ -10941,16 +12044,175 @@ const agreementOverlay = document.getElementById('agreement-overlay')
 let agreementRules = []
 let agreementMax = 25
 let agreementBusy = false
+let agreementDirty = false      // 本次打开后规则真的改过 → 退出时才提醒
+let agreementReminded = false   // 同一次打开里只提醒一次，不反复拦
+// 效果预览（2026-12）：每次规则变动自动用同一句固定提问让 AI 按当前规则重答一遍。
+// token 是「显示代次」——新请求或关闭面板都会 +1，在途的旧结果回来对不上就丢弃；
+// 同一时刻只留一个 fetch 在途（active），中途又改了规则就等它回来后补跑最新一次（pending）。
+let agreementPreviewToken = 0
+let agreementPreviewPending = false
+let agreementPreviewActive = false
+// 预览披露区：打开面板默认收起；规则一改自动弹出；也可点标题行手动展开/收起。
+let agreementPreviewExpanded = false
+let agreementPreviewReady = false      // 当前显示的回复是否是「当前规则」的有效结果
+// 与 receiver/lib 的 AGREEMENT_PREVIEW_QUESTION 保持同一句。放在前端是为了预览还没返回
+// （或返回 404 这类错误）时，气泡里也显示真正要问的问题，而不是「正在准备…」。
+const AG_PREVIEW_QUESTION = '我明知道该开始做事了，还是刷了一晚上手机。你觉得我这是懒吗？'
 
 function agSetErr(text) {
   const el = document.getElementById('ag-err')
   if (el) el.textContent = text || ''
 }
 
+/** 底部输入框随内容长高（最高 120px，再多就框内滚），像聊天输入框一样不占死两行。 */
+function agAutoGrow() {
+  const ta = document.getElementById('ag-input')
+  if (!ta) return
+  ta.style.height = 'auto'
+  ta.style.height = Math.min(ta.scrollHeight + 2, 120) + 'px'
+}
+
 function agSetBusy(busy) {
   agreementBusy = !!busy
   const submit = document.getElementById('ag-submit-btn')
-  if (submit) { submit.disabled = agreementBusy; submit.textContent = agreementBusy ? '整理中…' : 'AI 整理并添加' }
+  if (submit) { submit.disabled = agreementBusy; submit.textContent = agreementBusy ? '整理中…' : '添加' }
+}
+
+function setAgreementPreviewState(text, kind) {
+  const el = document.getElementById('ag-preview-state')
+  if (!el) return
+  el.textContent = text || ''
+  if (kind) el.dataset.kind = kind
+  else delete el.dataset.kind
+  // 只有失败时才出现「重试」，成功时不占位置、不添噪音。
+  const retry = document.getElementById('ag-preview-retry')
+  if (retry) retry.hidden = kind !== 'error'
+}
+
+function setAgreementPreviewReply(text, kind) {
+  const el = document.getElementById('ag-preview-reply')
+  if (!el) return
+  el.textContent = text || ''
+  el.classList.toggle('is-empty', kind === 'empty' || !text)
+  el.classList.toggle('is-busy', kind === 'busy')
+  el.classList.toggle('is-error', kind === 'error')
+}
+
+/** 展开/收起效果预览披露区：只动一层，不弹第二个面板。 */
+function agSetPreviewExpanded(expanded) {
+  agreementPreviewExpanded = !!expanded
+  const preview = document.getElementById('ag-preview')
+  const toggle = document.getElementById('ag-preview-toggle')
+  const body = document.getElementById('ag-preview-panel')
+  if (preview) preview.classList.toggle('is-open', agreementPreviewExpanded)
+  if (toggle) toggle.setAttribute('aria-expanded', agreementPreviewExpanded ? 'true' : 'false')
+  if (body) body.hidden = !agreementPreviewExpanded
+  // 每次展开从对话顶部看起。
+  if (agreementPreviewExpanded) { const dlg = agreementOverlay?.querySelector('.ag-pv-dialog'); if (dlg) dlg.scrollTop = 0 }
+}
+
+/** 规则清单前后是否真的变了（顺序或内容）；没变就不必再花一次模型调用。 */
+function agRulesChanged(before, after) {
+  if (!Array.isArray(after)) return false
+  if (!Array.isArray(before) || before.length !== after.length) return true
+  for (let i = 0; i < before.length; i++) if (before[i] !== after[i]) return true
+  return false
+}
+
+/** 按当前规则试答一次固定提问，把结果画进预览框；只展示，不写任何对话。 */
+async function drainAgreementPreview() {
+  agreementPreviewActive = true
+  try {
+    while (agreementPreviewPending && agreementOverlay?.classList.contains('on')) {
+      agreementPreviewPending = false
+      const token = agreementPreviewToken
+      agreementPreviewReady = false
+      setAgreementPreviewState('正在试答…', 'busy')
+      setAgreementPreviewReply('正在按正式流程试答…', 'busy')
+      { const dlg = agreementOverlay?.querySelector('.ag-pv-dialog'); if (dlg) dlg.scrollTop = 0 }
+      try {
+        const r = await fetch(`${RECEIVER}/agreement/preview`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        })
+        let data = null
+        try { data = await r.json() } catch {}
+        // 等结果的这段时间里规则又被改了（或有更新的一次请求）→ 这次结果作废，循环去跑最新一次。
+        if (token !== agreementPreviewToken) continue
+        if (data && data.question) {
+          const qEl = document.getElementById('ag-preview-question')
+          if (qEl) qEl.textContent = String(data.question)
+        }
+        if (!r.ok || !data || data.ok === false) {
+          // 404/405 = 本机接收端还是旧进程（没有 /agreement/preview 这条新路由），不是模型或规则的问题。
+          if (r.status === 404 || r.status === 405) {
+            throw new Error('本机服务还是旧版本：请从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启后重试')
+          }
+          throw new Error((data && data.error) || `试答失败（${r.status}）`)
+        }
+        agreementPreviewReady = true
+        setAgreementPreviewReply(String(data.reply || ''), '')
+        setAgreementPreviewState('已更新', 'ok')
+      } catch (e) {
+        if (token !== agreementPreviewToken) continue
+        agreementPreviewReady = false
+        setAgreementPreviewReply(`预览失败：${(e && e.message) || '试答失败'}`, 'error')
+        setAgreementPreviewState('试答失败', 'error')
+      }
+    }
+  } finally {
+    agreementPreviewActive = false
+  }
+}
+
+/**
+ * 打开面板时像 macOS 的设置面板那样保持安静：预览默认收起，只有一行状态。
+ * 先看后台有没有「当前这份规则」的试答状态：
+ *   · 有成功结果 → 只写「上次结果」到收起行里，点开直接看，不重新调模型；
+ *   · 上次规则改了、没等到结果就退出（pending）→ 这次自动展开并继续生成/等待；
+ *   · 从没试过或规则改过但没请求过 → 保持收起「未试答」，不主动调模型；用户点开时再试答。
+ * 老版本后台没有缓存接口（GET 404）→ 临时退回旧行为自动试答，避免旧后台下完全不可用。
+ */
+async function loadAgreementPreviewOnOpen() {
+  if (!agreementOverlay?.classList.contains('on')) return
+  agreementPreviewReady = false
+  agSetPreviewExpanded(false)
+  const token = ++agreementPreviewToken
+  setAgreementPreviewState('未试答', '')
+  setAgreementPreviewReply('按正式流程试答后，这里会显示回答。', 'empty')
+  let data = null
+  let legacyBackend = false
+  try {
+    const r = await fetch(`${RECEIVER}/agreement/preview-cache`, { cache: 'no-store' })
+    if (!r.ok) legacyBackend = true
+    else { try { data = await r.json() } catch {} }
+  } catch { legacyBackend = true }
+  // 等缓存结果的这段时间里规则被改了（或面板关了/又发起了新请求）→ 这次读取作废。
+  if (token !== agreementPreviewToken || !agreementOverlay?.classList.contains('on')) return
+  if (data && data.ok && String(data.reply || '').trim()) {
+    const q = String(data.question || AG_PREVIEW_QUESTION)
+    const qEl = document.getElementById('ag-preview-question')
+    if (qEl) qEl.textContent = q
+    agreementPreviewReady = true
+    setAgreementPreviewReply(String(data.reply), '')
+    setAgreementPreviewState('上次结果', 'ok')
+    return
+  }
+  // 上次改完没等到结果就退出：这次打开自动弹出、接着生成（有在途任务时后台会合并）。
+  if ((data && data.pending) || legacyBackend) requestAgreementPreview()
+}
+
+/** 请求一次「用当前规则试答」并自动弹出预览：规则改了、点开却还没结果、或点重试时走这里。
+ * 面板已关就不发；已有请求在途则只记下待跑，回来后自动补一次最新的。 */
+function requestAgreementPreview() {
+  if (!agreementOverlay?.classList.contains('on')) return
+  agSetPreviewExpanded(true)
+  agreementPreviewReady = false
+  agreementPreviewToken++
+  agreementPreviewPending = true
+  if (agreementPreviewActive) return
+  void drainAgreementPreview()
 }
 
 function renderAgreement(rules, max) {
@@ -11024,6 +12286,8 @@ async function submitAgreement() {
   const input = document.getElementById('ag-input')
   const text = String(input?.value || '').trim()
   if (!text) { agSetErr('请先输入你的要求'); input?.focus(); return }
+  const before = agreementRules.slice()
+  let addedNew = false
   agSetErr('')
   agSetBusy(true)
   try {
@@ -11035,8 +12299,16 @@ async function submitAgreement() {
     let data = null
     try { data = await r.json() } catch {}
     if (!r.ok) throw new Error((data && data.error) || `保存失败（${r.status}）`)
-    if (data && Array.isArray(data.rules)) renderAgreement(data.rules, data.max)
-    if (input) input.value = ''
+    if (data && Array.isArray(data.rules)) {
+      renderAgreement(data.rules, data.max)
+      // 用户每改一次规则，就自动用固定提问让 AI 按新规则重答一遍给他看效果。
+      if (agRulesChanged(before, data.rules)) {
+        agreementDirty = true
+        requestAgreementPreview()
+        addedNew = data.rules.length > before.length
+      }
+    }
+    if (input) { input.value = ''; agAutoGrow() }
     const receipt = document.getElementById('ag-receipt')
     const reply = String((data && data.reply) || '')
     if (/^⚠️/.test(reply)) {
@@ -11044,6 +12316,12 @@ async function submitAgreement() {
       if (receipt) receipt.hidden = true
     } else {
       if (receipt) { receipt.textContent = reply || '已更新'; receipt.hidden = !reply }
+    }
+    // 新增的条目在清单末尾：等回执也显示出来后再把规则区滚到底，让刚加的那条立刻可见。
+    if (addedNew) {
+      const box = agreementOverlay?.querySelector('.ag-rules')
+      // 等回执与新增行都完成布局后再滚，否则读到的还是回执出现前的高度。
+      if (box) setTimeout(() => { box.scrollTop = box.scrollHeight }, 0)
     }
     if (input) input.focus()
   } catch (e) {
@@ -11094,6 +12372,7 @@ async function updateAgreementRule(from, to) {
   const nextText = String(to || '').trim()
   if (!nextText) { agSetErr('内容不能为空'); return }
   if (nextText === from) { renderAgreement(agreementRules, agreementMax); return }
+  const before = agreementRules.slice()
   agSetErr('')
   agSetBusy(true)
   try {
@@ -11105,7 +12384,10 @@ async function updateAgreementRule(from, to) {
     let data = null
     try { data = await r.json() } catch {}
     if (!r.ok) throw new Error((data && data.error) || `保存失败（${r.status}）`)
-    if (data && Array.isArray(data.rules)) renderAgreement(data.rules, data.max)
+    if (data && Array.isArray(data.rules)) {
+      renderAgreement(data.rules, data.max)
+      if (agRulesChanged(before, data.rules)) { agreementDirty = true; requestAgreementPreview() }
+    }
     const receipt = document.getElementById('ag-receipt')
     if (receipt) receipt.hidden = true
     showToast('已修改')
@@ -11118,6 +12400,7 @@ async function updateAgreementRule(from, to) {
 
 async function deleteAgreementRule(rule) {
   if (agreementBusy) return
+  const before = agreementRules.slice()
   agSetErr('')
   agSetBusy(true)
   try {
@@ -11129,7 +12412,10 @@ async function deleteAgreementRule(rule) {
     let data = null
     try { data = await r.json() } catch {}
     if (!r.ok) throw new Error((data && data.error) || `删除失败（${r.status}）`)
-    if (data && Array.isArray(data.rules)) renderAgreement(data.rules, data.max)
+    if (data && Array.isArray(data.rules)) {
+      renderAgreement(data.rules, data.max)
+      if (agRulesChanged(before, data.rules)) { agreementDirty = true; requestAgreementPreview() }
+    }
     const receipt = document.getElementById('ag-receipt')
     if (receipt) receipt.hidden = true
     showToast('已删除')
@@ -11143,27 +12429,82 @@ async function deleteAgreementRule(rule) {
 function openAgreementPanel() {
   if (moreMenu) moreMenu.classList.remove('on')
   if (!agreementOverlay) return
+  agreementDirty = false
+  agreementReminded = false
   const receipt = document.getElementById('ag-receipt')
   if (receipt) receipt.hidden = true
+  const remind = document.getElementById('ag-exit-remind')
+  if (remind) remind.hidden = true
+  agreementOverlay.classList.remove('is-reminding')
   agSetErr('')
   agreementOverlay.classList.add('on')
+  { const box = agreementOverlay.querySelector('.ag-rules'); if (box) box.scrollTop = 0 }
+  { const qEl = document.getElementById('ag-preview-question'); if (qEl) qEl.textContent = AG_PREVIEW_QUESTION }
   void loadAgreement()
   document.getElementById('ag-input')?.focus()
+  // 打开时预览默认收起，只读后台有没有当前规则的上次结果/未完成请求（有结果不重跑，未完成才自动接着生成）。
+  // 之后每改一次规则仍走 requestAgreementPreview()：自动展开预览并按正式流程试答。
+  void loadAgreementPreviewOnOpen()
+  agAutoGrow()
 }
 
-function closeAgreementPanel() {
+/** 真正收起面板：作废在途预览，清掉提醒态。 */
+function hideAgreementPanel() {
   agreementOverlay?.classList.remove('on')
+  agreementOverlay?.classList.remove('is-reminding')
+  const remind = document.getElementById('ag-exit-remind')
+  if (remind) remind.hidden = true
+  agreementPreviewToken++
+  agreementPreviewPending = false
+  agreementDirty = false
+  agreementReminded = false
+}
+
+/** 退出：本次真的改过规则才提醒一次；纯查看、或已经提醒过，直接收起，不反复拦人。 */
+function closeAgreementPanel() {
+  if (!agreementOverlay?.classList.contains('on')) return
+  if (agreementOverlay.classList.contains('is-reminding')) { hideAgreementPanel(); return }
+  if (!agreementDirty || agreementReminded) { hideAgreementPanel(); return }
+  agreementReminded = true
+  const remind = document.getElementById('ag-exit-remind')
+  if (!remind) { hideAgreementPanel(); return }
+  agreementOverlay.classList.add('is-reminding')
+  remind.hidden = false
+  document.getElementById('ag-remind-ok')?.focus()
+}
+
+/** 提醒里的「继续修改」：回到编辑面板，正在编辑的草稿原样还在。 */
+function resumeAgreementPanel() {
+  agreementOverlay?.classList.remove('is-reminding')
+  const remind = document.getElementById('ag-exit-remind')
+  if (remind) remind.hidden = true
+  const edit = agreementOverlay?.querySelector('.ag-edit-input')
+  if (edit) edit.focus()
+  else document.getElementById('ag-input')?.focus()
 }
 
 document.getElementById('mm-agreement')?.addEventListener('click', openAgreementPanel)
 document.getElementById('ag-close-btn')?.addEventListener('click', closeAgreementPanel)
+document.getElementById('ag-remind-back')?.addEventListener('click', resumeAgreementPanel)
+document.getElementById('ag-remind-ok')?.addEventListener('click', hideAgreementPanel)
+document.getElementById('ag-preview-retry')?.addEventListener('click', () => { requestAgreementPreview() })
+document.getElementById('ag-preview-toggle')?.addEventListener('click', () => {
+  if (agreementPreviewExpanded) { agSetPreviewExpanded(false); return }
+  agSetPreviewExpanded(true)
+  // 点开时若还没有当前规则的有效结果，也没有请求在跑/排队，就现场试答一次（有上次结果则只是展开看）。
+  if (!agreementPreviewReady && !agreementPreviewActive && !agreementPreviewPending) requestAgreementPreview()
+})
 bindMaskClose(agreementOverlay, closeAgreementPanel)
 document.getElementById('ag-submit-btn')?.addEventListener('click', () => { void submitAgreement() })
+document.getElementById('ag-input')?.addEventListener('input', agAutoGrow)
 document.getElementById('ag-input')?.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void submitAgreement() }
 })
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && !event.defaultPrevented && agreementOverlay?.classList.contains('on')) closeAgreementPanel()
+  if (event.key !== 'Escape' || event.defaultPrevented || !agreementOverlay?.classList.contains('on')) return
+  // 提醒态按 Esc = 回到编辑（「我再改改」），不顺手把整个面板关掉。
+  if (agreementOverlay.classList.contains('is-reminding')) { event.preventDefault(); resumeAgreementPanel(); return }
+  closeAgreementPanel()
 })
 document.getElementById('nb-favorite-shortcut')?.addEventListener('click', event => openToolbox('reading', event.currentTarget))
 document.getElementById('tb-close-btn')?.addEventListener('click', closeToolbox)
@@ -11179,6 +12520,14 @@ document.getElementById('tb-tabs')?.addEventListener('click', function (e) {
   const tab = e.target.closest('.tb-tab')
   if (tab && tab.dataset.tab) selectToolboxTab(tab.dataset.tab)
 })
+// 页签栏很窄时允许横向滚动：鼠标滚轮竖着滚也换成横向滚，不要求用户去抓底部的细条。
+document.getElementById('tb-tabs')?.addEventListener('wheel', function (e) {
+  const bar = e.currentTarget
+  if (!bar || bar.scrollWidth <= bar.clientWidth) return
+  if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
+  bar.scrollLeft += e.deltaY
+  e.preventDefault()
+}, { passive: false })
 
 /**
  * 阅读器：扩展自己的页面，不是注入到网站里的脚本，所以直接开一个标签页即可。
@@ -11360,31 +12709,9 @@ document.getElementById('sc-shortcuts-btn')?.addEventListener('click', openChrom
 document.getElementById('voice-lazy')?.addEventListener('click', function () {
   void setVoiceLazy(!this.classList.contains('on'))
 })
-document.getElementById('voice-quote-trigger')?.addEventListener('input', function () {
-  setVoiceQuoteTrigger(this.value)
-  clearTimeout(voiceQuoteTriggerSaveTimer)
-  voiceQuoteTriggerSaveTimer = setTimeout(persistVoiceQuoteTrigger, 300)
-})
-document.getElementById('voice-quote-trigger')?.addEventListener('change', function () {
-  setVoiceQuoteTrigger(this.value)
-  clearTimeout(voiceQuoteTriggerSaveTimer)
-  voiceQuoteTriggerSaveTimer = null
-  persistVoiceQuoteTrigger()
-})
 document.getElementById('voice-config-btn')?.addEventListener('click', function () {
   closeToolbox()
   openApiConfig('api-speech-tab')
-})
-
-document.getElementById('tr-grant-btn')?.addEventListener('click', async function () {
-  trSetErr('')
-  const st = trStatus || await refreshTranslateStatus()
-  if (!st || !st.origin) { trSetErr('无法读取模型地址，请先在「模型 API 配置」中填写'); return }
-  let granted = false
-  try { granted = await chrome.permissions.request({ origins: [st.origin] }) } catch (e) {}
-  if (!granted) { trSetErr('尚未授权访问 ' + st.origin); return }
-  showToast('已授权访问 ' + st.origin)
-  refreshTranslateStatus()
 })
 
 document.getElementById('tr-test-btn')?.addEventListener('click', async function () {

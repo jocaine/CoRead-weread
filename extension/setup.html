@@ -12,31 +12,48 @@
     <h1 id="title">正在检查连接</h1>
     <p id="status" role="status" aria-live="polite">正在查找这台电脑上的 CoRead。</p>
     <section id="offline" hidden>
-      <button id="install-download" class="primary" type="button">下载 Windows 程序</button>
-      <p id="install-status" class="steps" role="status" aria-live="polite"></p>
+      <div class="button-row">
+        <button id="install-download" class="primary" type="button">下载 Windows 程序</button>
+      </div>
+      <p id="install-status" class="feedback reserve" role="status" aria-live="polite"></p>
       <ol class="steps">
-        <li>点上面的按钮，在弹出的窗口里选一个空文件夹保存。</li>
-        <li>下载完成后，右键这个 ZIP 选「全部解压缩」。</li>
-        <li>打开解压出的文件夹，双击 <strong>Start-CoRead.vbs</strong>。启动后这里会自动连接。</li>
+        <li>点「下载 Windows 程序」，在弹出的窗口里选择保存位置。</li>
+        <li>下载完成后，右键下载好的 ZIP 文件，选择「全部解压缩」。</li>
+        <li>打开解压出的文件夹，双击 <strong class="filename">Start-CoRead.vbs</strong>。程序启动后，这里会自动连接。</li>
       </ol>
-      <button id="install-open" type="button" hidden>打开下载的文件夹</button>
-      <button id="retry" type="button">重新检查</button>
+      <p class="protocol-help">
+        装过但没在运行？<a href="coread://start">启动 CoRead</a>或<a href="coread://open">打开程序文件夹</a>。<span class="protocol-note">浏览器会先问一次，选「打开」即可。这台电脑上要先成功启动过一次新版 CoRead，这两个链接才会生效。</span>
+      </p>
+      <div class="button-row actions">
+        <button id="install-open" class="secondary" type="button" hidden>打开 ZIP 所在文件夹</button>
+        <button id="retry" class="tertiary" type="button">重新检查</button>
+      </div>
     </section>
     <section id="ready" hidden>
-      <a class="primary" href="reader.html">打开阅读器</a>
-      <button id="check-update" type="button">检查 Windows 更新</button>
-      <p id="update-status" class="steps" role="status"></p>
+      <div class="button-row">
+        <a class="primary" href="reader.html">打开阅读器</a>
+        <button id="check-update" class="secondary" type="button">检查 Windows 更新</button>
+      </div>
+      <p id="update-status" class="feedback" role="status"></p>
       <section id="update" hidden>
-        <button id="update-download" class="primary" type="button"></button>
-        <p id="update-download-status" class="steps" role="status" aria-live="polite"></p>
-        <p id="update-steps" class="steps">把下载好的 ZIP 拖到原目录的 <strong>Update-CoRead.cmd</strong> 上。更新后启动 CoRead，这里会自动确认。</p>
-        <button id="update-open" type="button" hidden>打开下载的文件夹</button>
+        <div class="button-row">
+          <button id="update-download" class="primary" type="button"></button>
+        </div>
+        <p id="update-download-status" class="feedback reserve" role="status" aria-live="polite"></p>
+        <p id="update-steps" class="update-help">把下载好的 ZIP 拖到原目录的 <strong class="filename">Update-CoRead.cmd</strong> 上。更新后启动 CoRead，这里会自动确认。</p>
+        <div class="button-row actions">
+          <button id="update-open" class="secondary" type="button" hidden>打开下载的文件夹</button>
+        </div>
       </section>
     </section>
     <section id="release-notes" hidden>
-      <h2>扩展更新内容</h2>
-      <nav id="release-versions" aria-label="扩展版本"></nav>
-      <ul id="release-changes"></ul>
+      <details id="release-notes-details">
+        <summary id="release-notes-summary">查看本版更新内容</summary>
+        <div class="release-notes-body">
+          <nav id="release-versions" aria-label="扩展版本"></nav>
+          <ul id="release-changes"></ul>
+        </div>
+      </details>
     </section>
   </main>
   <script type="module" src="setup.js"></script>

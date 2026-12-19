@@ -1080,6 +1080,14 @@ body { display: flex; flex-direction: column; }
   white-space: nowrap;
 }
 .rd-ai-handoff-label::before { content: '↓'; margin-right: 4px; }
+/* 行距太紧、页边横向也放不下横排标签时：短标签竖排在正文栏外的空白里，始终可见且不盖字。 */
+.rd-ai-handoff-label.is-side {
+  padding: 0;
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+  letter-spacing: .02em;
+}
+.rd-ai-handoff-label.is-side::before { margin-right: 0; }
 .rd-onward-summary { order: 1; flex-basis: 100%; margin: 0; padding-top: 8px; border-top: 1px solid var(--rd-ai-flag-border); font-size: 13px; font-weight: 400; line-height: 1.7; color: var(--rd-fg); white-space: pre-wrap; overflow-wrap: anywhere; }
 .rd-onward-summary[hidden] { display: none; }
 /* 长交代不能把整张结果卡撑到盖满屏幕：卡片里的正文区限高、内部滚动，按钮仍然留在卡片底部。 */
@@ -1092,6 +1100,27 @@ body { display: flex; flex-direction: column; }
 }
 .rd-onward-status .rd-onward-add { order: 2; margin-right: auto; color: var(--rd-accent); font-weight: 600; }
 .rd-onward-status .rd-onward-delete { order: 2; }
+/* 交代里「添加到对话」的注释：只显示蓝色编号角标（与侧栏 AI 回复气泡同一套角标）。
+   定位用的 <mark> 不涂任何底色，避免在交代原有的原文标识上再叠一层荧光黄、影响阅读；
+   角标浮在独立图层，不参与卡片排版，也不写进摘要文字节点。 */
+.rd-onward-summary .rd-onward-note-mark { background: transparent; color: inherit; border-radius: 0; box-shadow: none; }
+/* 点角标后：这段原文亮起蓝色范围，与侧栏回复气泡里点角标看到的颜色一致。 */
+.rd-onward-summary mark.rd-onward-note-mark.is-note-active {
+  background: #78baff; color: #111; border-radius: 2px;
+  text-decoration: underline #0784ff 2px; text-underline-offset: 2px;
+}
+.rd-onward-note-badges { position: fixed; inset: 0; z-index: 125; pointer-events: none; }
+.rd-onward-note-badge {
+  position: fixed; z-index: 125; pointer-events: auto;
+  min-width: 26px; height: 26px; padding: 0 5px; box-sizing: border-box;
+  border: 0; cursor: pointer;
+  border-radius: 50% 50% 50% 3px; background: #0784ff; color: #fff;
+  font: 600 13px/26px -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+  text-align: center; white-space: nowrap; opacity: .55; transition: opacity 120ms ease;
+}
+.rd-onward-note-badge:hover, .rd-onward-note-badge:focus-visible, .rd-onward-note-badge.is-active { opacity: 1; }
+.rd-onward-note-badge[hidden], .rd-onward-note-badges[hidden] { display: none; }
+@media (prefers-reduced-motion: reduce) { .rd-onward-note-badge { transition: none; } }
 
 /* 代读结果「添加到对话」的就地备注框：贴在被点的按钮旁，样式和侧栏里给 AI 回复
    写备注的小框同一族（圆角、浮起阴影、可选评论 + 语音）。 */

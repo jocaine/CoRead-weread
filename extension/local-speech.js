@@ -19,6 +19,21 @@ const localSpeech = (() => {
   let microphoneAborted = false
   const videoJobs = new Map()
 
+  /**
+   * 麦克风转写写进输入框（或自动发送）前，把服务的分段换行接回同一句话。
+   * 本地识别每遇到停顿就切一段，每段各占一行（worker 用 '\n' 串起来）；
+   * 换行只是分段时间轴的分隔符，不是用户说的话，原样放进输入框会让一句话被拆成多行。
+   * 中文/全角标点之间直接相接，明文两边都是西文可见字符时补一个空格。
+   */
+  function joinDictationText(value) {
+    const text = String(value || '').trim()
+    return text.replace(/[ \t]*\r?\n+[ \t]*/g, (match, offset, whole) => {
+      const before = whole[offset - 1] || ''
+      const after = whole[offset + match.length] || ''
+      return /[\x21-\x7E]/.test(before) && /[\x21-\x7E]/.test(after) ? ' ' : ''
+    })
+  }
+
   async function transcriptCache(key, input) {
     if (!key) throw Error('无法确认视频编号，请重新打开视频')
     const response = await fetch(RECEIVER + '/video-transcript?key=' + encodeURIComponent(key), input ? {
@@ -284,16 +299,17 @@ const localSpeech = (() => {
       if (microphoneAborted) return
       paint('busy', '正在识别…')
       const result = await transcribe(await blob.arrayBuffer())
+      const text = joinDictationText(result.text)
       if (hasConversation && conversation !== effectiveBook()?.base) {
         throw Error('对话已切换，请在要输入的对话中重新录音。')
       }
       // 录音开始时锁定的输入框，可能在识别完成前随弹窗一起被移除。
       // 这时不能退而求其次写进别的框（尤其不能写进被弹窗挡住的侧栏）。
       if (!input.isConnected || input.getClientRects().length === 0) throw Error('输入框已关闭，这次语音没有写入。')
-      input.setRangeText(result.text, input.selectionStart, input.selectionEnd, 'end')
+      input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end')
       input.dispatchEvent(new Event('input', { bubbles: true }))
       input.focus()
-      transcribedText = result.text
+      transcribedText = text
     } catch (error) {
       showToast(error.name === 'NotAllowedError' ? '麦克风权限未开启，请允许 CoRead 使用麦克风。' : error.message, true)
     } finally {
@@ -324,5 +340,5 @@ const localSpeech = (() => {
     recording.stop()
   }
 
-  return { videoText, microphone, cancel, transcribeVideo, transcriptCache, prepare }
+  return { videoText, microphone, cancel, transcribeVideo, transcriptCache, prepare, joinDictationText }
 })()
