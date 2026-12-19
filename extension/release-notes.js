@@ -1,5 +1,9 @@
 export const extensionReleaseNotes = [
   {
+    version: '2.0.5',
+    changes: ['「连接与更新」的更新按钮改为「一键更新」：后端在运行时点一下，就让电脑上的 CoRead 自己下载、验签、核对并装回原文件夹，不用再手动保存或拖 zip。'],
+  },
+  {
     version: '2.0.4',
     changes: ['安装指引改为：解压后的 CoRead-版本号 文件夹里启动 Start-CoRead.vbs；下载的 zip 解出来就是一个文件夹，不再散开。'],
   },

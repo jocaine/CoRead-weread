@@ -1,5 +1,5 @@
 import { readDesktopStatus } from './desktop-connection.js'
-import { reportExtensionToHost } from './translate-protocol.js'
+import { reportExtensionToHost, RECEIVER_URL } from './translate-protocol.js'
 import { compareVersions, fetchDesktopRelease, selectDesktopUpdate } from './desktop-update.js'
 import { extensionReleaseNotes } from './release-notes.js'
 
@@ -139,7 +139,7 @@ if (os !== 'win') {
       updateDownloadStatus.textContent = ''
       updateOpen.hidden = true
     }
-    updateDownload.textContent = '下载更新（' + formatSize(update.size) + ' MB）'
+    updateDownload.textContent = '一键更新（' + formatSize(update.size) + ' MB）'
     updateStatus.textContent = update.installed
       ? '当前插件 ' + extensionVersion + ' 配套 Windows 程序 ' + update.version + '，本机是 ' + desktop.desktopVersion + '。'
       : '当前插件 ' + extensionVersion + ' 配套 Windows 程序 ' + update.version + '；本机版本无法识别，可下载这个版本。'
@@ -186,6 +186,23 @@ if (os !== 'win') {
     }
   }
 
+  // 让「电脑上的后端」自己去更新：扩展只发一个 POST，receiver 拉起 self-update.ps1 的更新窗口。
+  // 返回 false（旧版后端没有这个接口 / 开发目录）时，调用方退回原来的"浏览器下载 zip + 拖给 Update-CoRead.cmd"。
+  async function startDesktopSelfUpdate() {
+    try {
+      const response = await fetch(RECEIVER_URL + '/desktop/self-update', {
+        method: 'POST',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(6000),
+      })
+      if (!response.ok) return false
+      const result = await response.json().catch(() => null)
+      return Boolean(result?.ok)
+    } catch {
+      return false
+    }
+  }
+
   async function downloadUpdate() {
     if (updateBusy || !desktop || !release) return
     const update = selectDesktopUpdate(release, desktop)
@@ -194,6 +211,13 @@ if (os !== 'win') {
     updateDownload.disabled = true
     updateDownload.dataset.version = update.version
     try {
+      updateDownloadStatus.textContent = '正在启动更新…'
+      updateOpen.hidden = true
+      if (await startDesktopSelfUpdate()) {
+        updateDownloadStatus.textContent = '已开始更新：请在电脑上弹出的 CoRead 更新窗口里确认。更新会先保存当前对话，再替换并重启 CoRead。'
+        return
+      }
+      updateDownloadStatus.textContent = ''
       await downloadRelease(update, updateDownloadStatus, updateOpen)
     } catch (error) {
       updateDownloadStatus.textContent = '下载失败：' + (error?.message || '请稍后重试')

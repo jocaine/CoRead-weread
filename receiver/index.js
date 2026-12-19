@@ -87,7 +87,7 @@ import { QqBridge, QqRuntime } from './qq-bridge.js'
 import { NapCatClient } from './qq-napcat.js'
 import { exportReadingPdf, exportReadingHtml } from './reading-export.js'
 import { QqAutoShare } from './qq-autoshare.js'
-import { EXPORTS_DIR } from '../agent/lib/paths.js'
+import { EXPORTS_DIR, LAYOUT_KIND, PACKAGE_ROOT } from '../agent/lib/paths.js'
 
 const PORT = parseInt(process.env.COREAD_PORT || '7239')
 /**
@@ -1219,6 +1219,34 @@ const server = http.createServer(async (req, res) => {
     }
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
     res.end(JSON.stringify({ videos: desktopVideoCompletions.splice(0).filter(video => chatStore().hasMessage(video.resultId)) }))
+    return
+  }
+
+  // 一键更新（2026-12）：扩展「连接与更新」页的「一键更新」按钮调用这个接口。
+  // 浏览器扩展不能自己运行本机程序，所以它只负责"按键"；真正干活的是托盘那套自动更新
+  // （internal\self-update.ps1：验证配套清单签名 → 下载 → 核对 SHA-256 → 交给 Update-CoRead.cmd 替换、重启）。
+  // 只在便携包里可用（开发目录没有更新器）；返回 { ok:true } 只表示"更新窗口已经拉起来"，
+  // 后面用户还要在电脑上弹出的窗口里点一次确认（那里会显示下载进度）。
+  if (req.url === '/desktop/self-update' && req.method === 'POST') {
+    if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+    const reply = (status, value) => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+      res.end(JSON.stringify(value))
+    }
+    if (LAYOUT_KIND !== 'package') { reply(409, { ok: false, error: 'dev-layout' }); return }
+    const helper = path.join(PACKAGE_ROOT, 'internal', 'self-update.ps1')
+    if (!fs.existsSync(helper)) { reply(409, { ok: false, error: 'missing-helper' }); return }
+    try {
+      const powershellExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+      const child = spawn(fs.existsSync(powershellExe) ? powershellExe : 'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', helper, '-Root', PACKAGE_ROOT],
+        { detached: true, stdio: 'ignore', windowsHide: true })
+      child.on('error', () => {})
+      child.unref()
+      reply(200, { ok: true })
+    } catch (error) {
+      reply(500, { ok: false, error: String(error?.message || error) })
+    }
     return
   }
 
