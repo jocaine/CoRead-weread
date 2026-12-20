@@ -1,7 +1,7 @@
 export const extensionReleaseNotes = [
   {
     version: '2.0.8',
-    changes: ['「连接与更新」页把「启动 CoRead」提为首要入口并精简安装说明；配套 Windows 程序 2.0.18。'],
+    changes: ['「连接与更新」页把「启动 CoRead」提为首要入口并精简安装说明；配套 Windows 程序 2.0.20。'],
   },
   {
     version: '2.0.7',

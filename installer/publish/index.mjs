@@ -30,6 +30,12 @@ const prefix = 'releases/'
 const dryRun = process.argv.includes('--dry-run')
 const versionPattern = /^\d+\.\d+\.\d+$/
 
+// 已发布过、且确认仍兼容本次 Windows 程序的旧扩展版本。扩展版本升级的发版里，上一版扩展只读
+// extensions/<自己的版本>.json；若它仍指向上一版桌面，这些用户（例如 2.0.16 里的扩展 2.0.7）
+// 就发现不了新桌面，托盘/侧栏的检查更新都看不到新版本。发版时把这里列出的旧扩展版本的配套清单
+// 一并指向本次 desktop。将来桌面接口有不兼容改动时，把不兼容的旧扩展版本从这里移出。
+export const LEGACY_COMPATIBLE_EXTENSIONS = ['2.0.7']
+
 function fail(message) { throw new Error(message) }
 function argValue(name) {
   const i = process.argv.indexOf(name)
@@ -295,6 +301,18 @@ async function main() {
   console.log('上传配套清单与签名 ' + extensionObject + '（扩展 ' + extensionVersion + ' → Windows 程序 ' + manifest.version + '）…')
   await putSignature(extensionObject, extensionText)
   await putManifest(extensionObject, extensionText)
+
+  // 仍兼容的旧扩展版本同样指向本次 desktop：它们各自只读 extensions/<自己的版本>.json，
+  // 不补这一份，升级后手里还是旧扩展的用户就查不到新桌面（更新链断在旧版本上）。
+  for (const legacyVersion of LEGACY_COMPATIBLE_EXTENSIONS) {
+    if (legacyVersion === extensionVersion) continue
+    if (!versionPattern.test(legacyVersion)) fail('旧扩展版本号不是 x.y.z：' + legacyVersion)
+    const legacyObject = extensionReleaseObjectName(legacyVersion)
+    const legacyText = JSON.stringify(buildExtensionRelease(legacyVersion, manifest), null, 2) + '\n'
+    console.log('上传旧扩展版本的配套清单 ' + legacyObject + '（扩展 ' + legacyVersion + ' → Windows 程序 ' + manifest.version + '）…')
+    await putSignature(legacyObject, legacyText)
+    await putManifest(legacyObject, legacyText)
+  }
 
   console.log('上传 ' + manifestObject + ' 与签名 …')
   await putSignature(manifestObject, manifestText)

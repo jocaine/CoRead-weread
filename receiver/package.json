@@ -1,6 +1,6 @@
 {
   "name": "coread-receiver",
-  "version": "2.0.18",
+  "version": "2.0.20",
   "type": "module",
   "description": "CoRead 本地接收端 — 接收 Chrome 扩展上报的标注和正文",
   "main": "index.js",
