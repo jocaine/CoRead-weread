@@ -239,7 +239,7 @@ if (os !== 'win') {
       title.textContent = desktop ? 'CoRead 已连接' : '连接 CoRead'
       status.textContent = desktop
         ? (desktop.desktopVersion ? 'Windows 程序 ' + desktop.desktopVersion : '本机程序已启动，当前版本无法识别。')
-        : '还没有连上这台电脑上的 CoRead。第一次用请下载并启动 Windows 程序；装过但没在运行，请看下面的启动入口。程序启动后这里会自动连接。'
+        : '还没有连上这台电脑上的 CoRead。装过的话，点「启动 CoRead」；第一次用，先下载并解压。'
       offline.hidden = Boolean(desktop)
       ready.hidden = !desktop
       if (desktop) {

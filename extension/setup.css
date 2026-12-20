@@ -161,7 +161,7 @@ button:disabled { cursor: default; opacity: .45; }
 
 :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
-/* ── 离线态：下载与安装步骤 ───────────────────────────────────────────── */
+/* ── 离线态：日常从「启动 CoRead」进；第一次使用才走下载与解压 ───────────────── */
 .button-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 
 .feedback {
@@ -172,68 +172,57 @@ button:disabled { cursor: default; opacity: .45; }
   text-wrap: pretty;
 }
 .feedback:empty { display: none; }
-/* 下载反馈固定占一行：文案出现时不把下面的步骤和按钮往下顶 */
+/* 下载反馈固定占一行：文案出现时不把下面的按钮往下顶 */
 .feedback.reserve { display: block; min-height: 24px; }
 .feedback.reserve:empty { display: block; }
 
-.steps {
-  list-style: none;
-  counter-reset: step;
-  display: grid;
-  gap: 12px;
-  margin: 8px 0 0;
-  padding: 24px 0 0;
-  border-top: 1px solid var(--separator);
-}
-.steps li {
-  counter-increment: step;
-  position: relative;
-  padding-left: 32px;
-  font-size: 14px;
-  line-height: 24px;
-  color: var(--text-2);
-}
-.steps li::before {
-  content: counter(step);
-  position: absolute;
-  top: 1px;
-  left: 0;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: var(--accent-soft);
+.text-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: 8px;
   color: var(--accent-text);
-  font-size: 11px;
-  line-height: 22px;
+  font-size: 15px;
+  line-height: 24px;
   font-weight: 600;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color 120ms cubic-bezier(.4, 0, .2, 1), color 120ms cubic-bezier(.4, 0, .2, 1);
 }
+.text-link:hover { background: var(--accent-soft); color: var(--accent-text-hover); }
+.text-link:active { background: var(--accent-soft-active); }
 
 .actions { margin-top: 24px; }
 
 /* ── 已经装过但没启动：coread:// 入口（协议由本机托盘登记，点击后浏览器会先询问一次）──── */
-.protocol-help {
-  margin-top: 20px;
+.protocol-note {
+  display: block;
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--text-3);
+}
+
+/* 第一次使用：只保留「下载 → 解压 → 双击一次」，与上面的日常启动入口分开 */
+.first-run {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--separator);
+}
+.first-run-title {
+  margin: 0 0 4px;
+  font-size: 14px;
+  line-height: 24px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.first-run-help {
+  margin: 0 0 12px;
   font-size: 14px;
   line-height: 24px;
   color: var(--text-2);
   text-wrap: pretty;
-}
-.protocol-help a {
-  margin: 0 2px;
-  color: var(--accent-text);
-  font-weight: 600;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-.protocol-help a:hover { color: var(--accent-text-hover); }
-.protocol-note {
-  display: block;
-  margin-top: 4px;
-  font-size: 12px;
-  line-height: 20px;
-  color: var(--text-3);
 }
 
 /* ── 已连接态与更新块 ─────────────────────────────────────────────────── */

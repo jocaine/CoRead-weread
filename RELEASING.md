@@ -235,8 +235,8 @@ zip 校验清单里现在包含 `Start-CoRead.vbs`（包根）、`data\README.tx
 **用户怎么用**：把新下载的 zip 拖到包根 `Update-CoRead.cmd` 上（或双击它、在弹框里选 zip）。
 它调 `internal\update.ps1` 干活：停机 → 解压到 %TEMP% 并校验 → 预检占用 → 替换 → 复核 → 报告。
 
-**托盘也能更新（2026-12 起）**：右键托盘图标 →「检查更新（下载后装回这个文件夹）」。
-它拉起独立进程 `internal\self-update.ps1`：取 `releases/extensions/<本包扩展版本>.json`（与扩展同一份配套清单）与 `.sig` 验签 → 与当前版本比较 →
+**侧栏也能一键更新（2026-12 起；2.0.16 之后托盘不再放重复入口）**：浏览器侧栏「连接与更新」→「检查 Windows 更新」→「一键更新」。
+扩展先请求本机 receiver 的 `/desktop/self-update`，由它拉起独立进程 `internal\self-update.ps1`：取 `releases/extensions/<本包扩展版本>.json`（与扩展同一份配套清单）与 `.sig` 验签 → 与当前版本比较 →
 下载 `CoRead-<版本>-portable.zip` 到 %TEMP%\coread-selfupdate → 核对大小与 SHA-256 →
 交给同一个 `Update-CoRead.cmd`。它不改更新规则，只省掉"手动下载 + 拖 zip"。
 回归测试：`agent/test/self-update-script.test.js`（本地模拟发布源 + 测试用 RSA 钥匙）。
