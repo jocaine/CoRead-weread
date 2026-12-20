@@ -7,19 +7,23 @@ const unassignedCenter=[650,-180,-250]
 const orbitRadius=count=>31+Math.sqrt(count)*16
 
 function arrangeBooks(books,previous){
-  const records=new Map(previous?.records.map(r=>[r.name,{...r}])||[])
-  const count=new Map(books.map(([name,nodes])=>[name,nodes.length]))
-  if(!records.has(''))records.set('',{name:'',center:unassignedCenter,slot:10,radius:orbitRadius(count.get('')||0),fresh:false})
-  const named=books.filter(([name])=>name)
-  if(!previous)named.slice(0,initialCenters.length).forEach(([name,nodes],slot)=>{
-    records.set(name,{name,center:initialCenters[slot],slot,radius:orbitRadius(nodes.length),fresh:false})
+  // books = [{key,name,nodes}]：key 是稳定身份（有 bookId 用 'id:'+bookId，老数据用书名），
+  // name 只是显示名（取组内最短书名）。之前 key 和显示名是同一个书名，改名=换身份。
+  const keyOf=r=>r.key??r.name??''
+  const records=new Map((previous?.records||[]).map(r=>[keyOf(r),{...r,key:keyOf(r)}]))
+  const count=new Map(books.map(b=>[b.key,b.nodes.length]))
+  if(!records.has(''))records.set('',{key:'',name:'',center:unassignedCenter,slot:10,radius:orbitRadius(count.get('')||0),fresh:false})
+  const named=books.filter(b=>b.key)
+  if(!previous)named.slice(0,initialCenters.length).forEach((b,slot)=>{
+    records.set(b.key,{key:b.key,name:b.name,center:initialCenters[slot],slot,radius:orbitRadius(b.nodes.length),fresh:false})
   })
   // Keep old centers and give a growing book its current footprint when looking for free space.
-  for(const [name,r] of records)if(count.has(name))r.radius=orbitRadius(count.get(name))
+  for(const r of records.values())if(count.has(r.key))r.radius=orbitRadius(count.get(r.key))
+  for(const b of books){const r=records.get(b.key);if(r)r.name=b.name}
   let slot=Math.max(...Array.from(records.values(),r=>r.slot))+1
-  for(const [name,nodes] of named){
-    if(records.has(name))continue
-    const radius=orbitRadius(nodes.length)
+  for(const b of named){
+    if(records.has(b.key))continue
+    const radius=orbitRadius(b.nodes.length)
     let center
     for(let ring=0;!center;ring++){
       const tries=Math.max(1,ring*16)
@@ -32,7 +36,7 @@ function arrangeBooks(books,previous){
         }
       }
     }
-    records.set(name,{name,center,slot:slot++,radius,fresh:true})
+    records.set(b.key,{key:b.key,name:b.name,center,slot:slot++,radius,fresh:true})
   }
   return {records:[...records.values()]}
 }
@@ -136,7 +140,7 @@ function mountOrbit(root,books,edges,options){
   const overviewDistance=Math.max(1690,...worlds.map(b=>Math.hypot(b.center[0],b.center[1]-38,b.center[2])+b.radius+520))
   const saved=options.snapshot
   let w=0,h=0,unit=1,yaw=saved?.yaw??.04,pitch=saved?.pitch??-.10,distance=saved?.distance??overviewDistance,target=saved?.target??[0,38,0],flight=null
-  let focus=worlds.find(b=>b.name===saved?.focusName)||null
+  let focus=worlds.find(b=>b.key===saved?.focusName)||null
   let down=null,time=saved?.time??0,last=0,chosen=null,chosenBook=null,hit=[]
   let galaxyBounds=[],pointer=null
   let hovered=null,relationIds=new Set(),drawnRelations=0
@@ -484,14 +488,14 @@ function mountOrbit(root,books,edges,options){
   const newBooks=worlds.filter(b=>b.fresh)
   const seenBooks=new Set()
   try{for(const name of JSON.parse(localStorage.getItem('coread-orbit-seen-books')||'[]'))seenBooks.add(name)}catch{}
-  const newBook=newBooks.find(b=>!seenBooks.has(b.name))
+  const newBook=newBooks.find(b=>!seenBooks.has(b.key))
   let showNew=Boolean(newBook)
   function visitBook(b){
     fly(b)
     searchResults.replaceChildren()
     if(b===newBook){
       showNew=false;newBookButton.hidden=true
-      seenBooks.add(b.name)
+      seenBooks.add(b.key)
       try{localStorage.setItem('coread-orbit-seen-books',JSON.stringify([...seenBooks]))}catch{}
     }
   }
@@ -607,7 +611,7 @@ function mountOrbit(root,books,edges,options){
   wake()
   return {
     wake,syncHighlight,closeNode,refreshFooter,
-    snapshot(){return {yaw,pitch,distance,target,time,focusName:focus?.name,query:nodeSearch.value,selected:chosen?.id,collapsed:detailCard.dataset.collapsed==='true'}},
+    snapshot(){return {yaw,pitch,distance,target,time,focusName:focus?.key,query:nodeSearch.value,selected:chosen?.id,collapsed:detailCard.dataset.collapsed==='true'}},
     clearHover(){hovered=null;pointer=null;down=null},
     fit(ids){
       const matched=searchable.filter(({n})=>ids.has(n.index))
@@ -629,17 +633,31 @@ function mountOrbit(root,books,edges,options){
 }
 const registryKey='coread-orbit-positions-v1'
 function graphScene(graph,previous){
-  const groups=new Map()
+  // 2026-12 根治「一本书裂成几个星系」：星系归属以 discussions[].bookId 为准（书的稳定身份），
+  // 老节点没有 bookId 才回退到书名归一。全图所有讨论算一次归组，节点归属与详情显示用同一份结果。
+  const entries=[]        // 每条讨论：{ item:{id,title}, disc }
+  const primary=[]        // 每个节点用来决定星系的讨论在 entries 里的下标（第一条带书号或书名的）
   for(const n of graph.nodes){
-    const source=(n.discussions||[]).find(d=>d?.book)
-    const name=utils.bookName(source?.book)
-    if(!groups.has(name))groups.set(name,[])
-    groups.get(name).push(n)
+    let at=-1
+    for(const d of (n.discussions||[])){
+      if(!d)continue
+      const i=entries.length
+      entries.push({item:{id:d.bookId||'',title:d.book||''},disc:d})
+      if(at<0&&(d.bookId||d.book))at=i
+    }
+    primary.push(at)
   }
-  const entries=[...groups].sort((a,b)=>Number(!a[0])-Number(!b[0])||b[1].length-a[1].length)
-  const placement=arrangeBooks(entries,previous)
-  const records=new Map(placement.records.map(r=>[r.name,r]))
-  const index=new Map(entries.flatMap(([,nodes])=>nodes).map((n,i)=>[n.id,i]))
+  const resolved=utils.resolveBookGroups(entries.map(e=>e.item))
+  const groups=new Map()  // key → {key,name,nodes}
+  for(let i=0;i<graph.nodes.length;i++){
+    const r=primary[i]>=0?resolved[primary[i]]:{key:'',name:''}
+    if(!groups.has(r.key))groups.set(r.key,{key:r.key,name:r.name,nodes:[]})
+    groups.get(r.key).nodes.push(graph.nodes[i])
+  }
+  const entriesList=[...groups.values()].sort((a,b)=>Number(!a.name)-Number(!b.name)||b.nodes.length-a.nodes.length)
+  const placement=arrangeBooks(entriesList,previous)
+  const records=new Map(placement.records.map(r=>[r.key,r]))
+  const index=new Map(entriesList.flatMap(g=>g.nodes).map((n,i)=>[n.id,i]))
   const degree=Array(index.size).fill(0)
   const edges=[]
   for(const e of graph.edges){
@@ -648,14 +666,16 @@ function graphScene(graph,previous){
     degree[a]++;degree[b]++
     edges.push([a,b,e.kind])
   }
-  const books=entries.map(([name,nodes])=>({
-    ...records.get(name),
-    nodes:nodes.map(n=>[degree[index.get(n.id)],String(n.point||n.id),
+  const discName=new Map()  // 讨论对象 → 归组后的显示书名（详情里的「《书名》」）
+  entries.forEach((e,i)=>{if(e.disc&&typeof e.disc==='object')discName.set(e.disc,resolved[i].name)})
+  return {books:entriesList.map(g=>({
+    ...(records.get(g.key)||{}),
+    key:g.key,name:g.name,
+    nodes:g.nodes.map(n=>[degree[index.get(n.id)],String(n.point||n.id),
       (n.aliases||[]).map(String),
-      (n.discussions||[]).filter(Boolean).map(d=>[utils.bookName(d.book),String(d.chapter||''),String(d.question||''),
+      (n.discussions||[]).filter(Boolean).map(d=>[discName.get(d)||'',String(d.chapter||''),String(d.question||''),
         (d.excerpts||[]).map(e=>[String(e?.q||''),String(e?.a||'')])]),n.id]),
-  }))
-  return {books,edges,placement,index}
+  })),edges,placement,index}
 }
 
 class OrbitGraphView extends GraphView {
@@ -801,4 +821,5 @@ class OrbitGraphView extends GraphView {
   }
 }
 global.CoReadGraphView.GraphView=OrbitGraphView
+global.CoReadGraphView.graphScene=graphScene
 })(window)

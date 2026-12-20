@@ -52,6 +52,9 @@ import { AGENT_PIPE_NAME, serveHello } from './lib/agent-identity.js'
 // 错误分类（2026-10）：网络层失败（fetch failed / ECONNRESET / 超时）此前一次都不重试，
 // 成因与机制见 lib/error-classify.js 头部注释
 import { canRetryError, isNetworkError, networkErrorMessage, isFatalConfigError, fatalErrorMessage } from './lib/error-classify.js'
+// 额度/鉴权类致命错误后的轻量探测 + 间隔节奏（2026-12 改：不再盲等 10 分钟）
+import { probeQuotaReady } from './lib/quota-probe.js'
+import { createQuotaRecovery } from './lib/quota-recovery.js'
 // 引用自带的「划线附近原文」（PDF 阅读器那条路）：微读的书靠 chapters\ 正文取上下文，
 // PDF 没有正文，上下文随标注一起来 —— 认领规则见该模块头部注释。
 import { annotationContextFor, annotationRefFor } from './lib/annotation-context.js'
@@ -1387,14 +1390,17 @@ async function say(userText, options = {}) {
         if (e && e.type === 'guided-reading') readingMeta = e.meta
         // 图命中（2026-10-27）：新路径判完才知道"哪几个真用上了"——顶层派题判「用不上」的、
         // 读了材料但交付被拒的都不在里面（它们这一轮没起作用，画上去等于说"这一轮用了它"）。
-        // 事件在终稿流式之前到达：此刻写库 → receiver 轮询 → 侧栏点亮，用户开始读答案时图已经亮着。
+        // 事件在终稿流式之前到达：此刻写库 → receiver 轮询 → 侧栏**只攒清单**，不在回答中途弹图；
+        // 等这一轮最终回答到齐，侧栏把攒下的全部命中一次性亮出（停 6 秒后渐隐关闭；用户动手则取消自动关）。
         if (e && e.type === 'used' && (path === 'tasks')) {
           const ids = Array.isArray(e.nodes) ? e.nodes.filter(Boolean) : []
           // 这一轮的「真用上」清单交给讨论栈（applyStackTurn 记在 user 条目上）：
           // 回答结束后图关掉再打开、刷新、切书回来，都按这一份画，而不是按累积的 cites。
           // 只在**这一轮确实有命中**时记：没命中的追问不写，图沿用上一轮那份。
-          if (taskHits.length || options.guidedReading) options.turnUsed = ids.slice()
           if (taskHits.length || options.guidedReading) {
+            // 同一轮可能分几次报「用上了哪些」：跟图上的攒批口径一致，取并集（后一次不清掉前一次）。
+            const prevUsed = Array.isArray(options.turnUsed) ? options.turnUsed : []
+            options.turnUsed = [...new Set([...prevUsed, ...ids])]
             appendGraphHit(ids, ids.map(hitLabel).join('、'), key, options.replyToTs, {
               cites: ids.filter((id) => citeHits.has(id)),
             })
@@ -1939,10 +1945,11 @@ async function consolidateClosed(closed, opts = {}) {
           console.log(`  [会意栈] 一段问题归纳失败，弃组（宁漏勿误）: ${e.message}`)
         }
         if (!question) continue
-        const { book, chapter } = segmentBook(seg.entries, { bookless })
+        const { book, bookId, chapter } = segmentBook(seg.entries, { bookless })
         const discussion = {
           question,
           book,
+          bookId,
           chapter,
           excerpts: groupExcerpts(seg.entries),
         }
@@ -2728,11 +2735,18 @@ async function main() {
   const replying = new Set()
   let stopping = false
   embeddingUserBusy = false
-  // 致命故障（401/402/403：余额不足 / 鉴权失败）后暂停队列的截止时间戳。逐条重试只会把同一句
-  // 错误刷满整本书的历史（2026-09-28：重放的 213 条各写一个 ⚠️ 气泡），所以识别到这类错误就
-  // 中止本轮并暂停：充值/改配置后自动继续，重启 agent 立即恢复。
-  const FATAL_PAUSE_MS = 10 * 60 * 1000
-  let queuePausedUntil = 0
+  // 致命故障（401/402/403：余额不足 / 鉴权失败）后的队列恢复（2026-12 改）。
+  // 旧实现把队列整体停 10 分钟再重试——用户看到报错去充值，钱到账了还得干等。
+  // 现在改用轻量探测：5s → 10s → 20s → 30s（封顶）问一次服务商“恢复没有”
+  // （DeepSeek 查余额接口，不耗 token）；探测通过立刻放行队列。暂停期间不逐条重发，
+  // 避免把同一句错误刷满整本书的历史（2026-09-28 重放 213 条各写一个 ⚠️ 气泡）。
+  // 用户点失败气泡上的「重试」或发新提问（timestamp 晚于暂停起点）则不等探测，立刻再试。
+  const quota = createQuotaRecovery()
+  let quotaProbeInFlight = false
+  async function probeQuotaRecovery() {
+    const { apiBase, apiKey, model } = requireApiConfig()
+    return probeQuotaReady({ apiBase, apiKey, model })
+  }
 
   // ── 相处规则效果预览（2026-12）────────────────────────────────────────────
   // receiver 写 <id>.req.json → 这里用同一条 say({ preview: true }) 正式流程试答 → 写 <id>.res.json。
@@ -2966,11 +2980,12 @@ async function main() {
     const fatal = sayOpts.fatalError
     if (fatal) {
       const note = fatalErrorMessage(fatal)
-      if (Date.now() >= queuePausedUntil) appendChatOutput('system', note, key)
+      if (quota.enter()) appendChatOutput('system', note, key)   // 一次暂停只提示一次
       console.log('\n[侧栏] ' + note + '\n')
-      queuePausedUntil = Date.now() + FATAL_PAUSE_MS
       return
     }
+    // 这一轮没撞上致命错误 = 服务可用；若此前因额度暂停，立刻放行队列。
+    quota.recover()
     if (/^⚠️/.test(reply)) {
       // 非致命失败（网络/截断/空流）：status=failed → 等待用户手动重试；
       // 不再自动重发这一轮。
@@ -3026,10 +3041,27 @@ async function main() {
       timerLateMs: Math.max(0, Math.round(elapsedMs - 1000)),
     })
   }, 1000)
+  // 额度/鉴权暂停期间：到点先做一次轻量探测，确认恢复才放行队列（节奏见 lib/quota-recovery.js）。
+  // 手动「重试」/新提问会刷新 pending 提问的 timestamp，此时不等探测，立刻再试一次。
+  const quotaTimer = setInterval(() => {
+    if (stopping || !quota.paused) return
+    if (quota.kickedBy(readPendingMessages([]))) { quota.recover(); return }
+    if (quotaProbeInFlight || quota.dueIn() > 0) return
+    quotaProbeInFlight = true
+    const probeFor = quota.pausedUntil   // 探测期间若已恢复又重新暂停，旧结果不能拿来解除新暂停
+    probeQuotaRecovery().then(r => {
+      if (stopping || !quota.paused || quota.pausedUntil !== probeFor) return
+      if (r.ready) { quota.recover(); console.log('  [额度] 服务已恢复，队列继续…') }
+      else { quota.backoff(); console.log(`  [额度] 还未恢复（${r.detail}），${Math.round(quota.delayMs / 1000)} 秒后再探测`) }
+    }).catch(e => {
+      if (stopping || !quota.paused || quota.pausedUntil !== probeFor) return
+      quota.backoff(); console.log(`  [额度] 探测失败（${e.message}），${Math.round(quota.delayMs / 1000)} 秒后再探测`)
+    }).finally(() => { quotaProbeInFlight = false })
+  }, 1000)
   const poller = setInterval(() => {
     if (stopping) return
     if (fs.existsSync(STOP_FILE)) { void shutdown(); return }
-    if (Date.now() < queuePausedUntil) return
+    if (quota.dueIn() > 0) return
     for (const msg of readPendingMessages([...running.keys()])) {
       if (running.has(msg.id)) continue
       const key = msg.conv || (msg.bookId ? baseBookId(msg.bookId) : currentBookKey || '_common')
@@ -3071,6 +3103,7 @@ async function main() {
     stopping = true
     embeddingUserBusy = true
     clearInterval(poller)
+    clearInterval(quotaTimer)
     const trainingStopped = embeddingTraining.close()?.catch(e => console.log(`⚠️ 本地训练未完成: ${e.message}`))
     // 复用停机请求文件报告进度，托盘只读，不另造数据路径。
     const reportShutdown = phase => {

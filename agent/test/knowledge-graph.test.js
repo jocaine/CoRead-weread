@@ -67,6 +67,17 @@ test('图结构：建边（kind：user/derived）、findNode', () => {
   assert.equal(findNode(g, 'n_missing'), null)
 })
 
+test('节点讨论保留书的稳定身份 bookId（剥掉 k 会话后缀、清文件名噪声；缺省给空串）', () => {
+  const g = createGraph()
+  const n = addNode(g, { id: 'n_x', point: 'x', discussion: { question: 'Q？', book: '置身事内.pdf', bookId: 'rd_dfa5879e164a95a6kabcdef0123456789' } })
+  assert.equal(n.discussions[0].book, '置身事内', '书名仍做文件名噪声清理')
+  assert.equal(n.discussions[0].bookId, 'rd_dfa5879e164a95a6', 'k 会话后缀剥掉，留基础书号')
+  const n2 = addNode(g, { id: 'n_y', point: 'y', discussion: { question: 'Q？', book: '大国大城', bookId: '480328505d095c4808beaf4ka5b325d0225a5bfc9e0772d' } })
+  assert.equal(n2.discussions[0].bookId, '480328505d095c4808beaf4')
+  const n3 = addNode(g, { id: 'n_z', point: 'z', discussion: { question: 'Q？', book: '无书号的老节点' } })
+  assert.equal(n3.discussions[0].bookId, '', '老节点/没传 bookId 的调用方得到空串，不影响书名兜底')
+})
+
 test('图结构：节点不可变（固化直建——addNode 对已存在 id 抛错），显式改写走 updateNodePoint', () => {
   const g = createGraph()
   addNode(g, { id: 'n_nordic', point: '北欧制度的历史位置', discussion: { question: '北欧福利靠内部还是外部？' } })

@@ -48,6 +48,11 @@ echo   Step 2/2: stopping receiver and tray...
 rem Kill whatever holds port 7239
 for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":7239.*LISTENING"') do taskkill /PID %%a /F >nul 2>&1
 
+rem Stop CoRead's NapCat QQ host tree (node qq-host.js -> NapCatWinBootMain -> QQ).
+rem It is detached from receiver, so killing port 7239 leaves it and its SQLite
+rem files (guild*.db-wal/-shm) locked. /T is required to take QQ.exe down too.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process -EA SilentlyContinue | Where-Object { ($_.Name -eq 'node.exe' -and $_.CommandLine -like '*receiver\qq-host.js*') -or ($_.Name -eq 'NapCatWinBootMain.exe' -and $_.CommandLine -like '*\data\qq\napcat\*') } | ForEach-Object { taskkill /PID $_.ProcessId /T /F 2>$null | Out-Null }" >nul 2>&1
+
 rem Kill the tray script only, never other PowerShell windows
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -EA SilentlyContinue | Where-Object { $_.CommandLine -like '*tray.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -EA SilentlyContinue }" >nul 2>&1
 

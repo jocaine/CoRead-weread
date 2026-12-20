@@ -3,14 +3,18 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { QqAutoShare } from '../../receiver/qq-autoshare.js'
 
-test('自动发送：绑定后只处理之后完成的结果，按顺序发 PDF 与说明，失败的记录不再重复', async () => {
+test('自动发送：只发绑定后新完成的视频，跳过书籍、图文和接读交代，重启后不重发', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coread-autoshare-'))
+  const db = new DatabaseSync(':memory:')
   try {
-    let maxId = 10
-    let pending = []
-    const store = { db: { prepare(sql) { return sql.includes('MAX(id)') ? { get: () => ({ id: maxId }) } : { all: (_like, after) => pending.filter((id) => id > after).map((id) => ({ id })) } } } }
+    db.exec('CREATE TABLE messages (id INTEGER PRIMARY KEY, role TEXT, status TEXT, payload TEXT)')
+    const insert = db.prepare('INSERT INTO messages VALUES (?, ?, ?, ?)')
+    const add = (id, scope, role = 'assistant', status = 'ok') => insert.run(id, role, status, JSON.stringify({ guidedReading: { scope } }))
+    add(10, '整个视频')
+    const store = { db }
     const sentFiles = [], sentTexts = []
     const mk = (overrides = {}) => new QqAutoShare({
       stateFile: path.join(dir, 'state.json'), exportsDir: path.join(dir, 'exports'), store,
@@ -29,23 +33,31 @@ test('自动发送：绑定后只处理之后完成的结果，按顺序发 PDF 
     svc.configure({ enabled: true, autoShareEnabled: true, autoShareQq: '123456789' })
     assert.equal(svc.getInfo().active, true)
     // 绑定当下已有的结果不发；之后新完成的 11、12 自动发
-    maxId = 12; pending = [11, 12]
+    add(11, '整个视频')
+    add(12, '选中范围')
+    add(13, 'onward')
+    add(14, '整条笔记')
+    add(15, '指定文章')
+    insert.run(16, 'assistant', 'ok', '{broken')
+    add(17, '整个视频', 'assistant', 'streaming')
+    add(18, '整个视频', 'user')
+    add(19, '整个视频')
     await svc.tick()
     assert.equal(sentFiles.length, 2)
     assert.deepEqual(sentFiles.map((x) => x.uid), [123456789, 123456789])
-    assert.deepEqual(sentFiles.map((x) => x.name), ['视频11.pdf', '视频12.pdf'])
+    assert.deepEqual(sentFiles.map((x) => x.name), ['视频11.pdf', '视频19.pdf'])
     assert.equal(sentTexts.length, 2)
     assert.match(sentTexts[0].text, /视频11/)
-    assert.equal(svc.getInfo().last.id, 12)
+    assert.equal(svc.getInfo().last.id, 19)
     assert.equal(svc.getInfo().last.status, 'sent')
     // 再 tick 不会重复发
     await svc.tick(); assert.equal(sentFiles.length, 2)
     // 模拟重启：同一个绑定接着上次的进度，不重置 lastScannedId
-    const svc2 = mk(); maxId = 99; svc2.configure({ enabled: true, autoShareEnabled: true, autoShareQq: '123456789' })
-    assert.equal(svc2.state.lastScannedId, 12)
+    const svc2 = mk(); add(99, '整个视频'); svc2.configure({ enabled: true, autoShareEnabled: true, autoShareQq: '123456789' })
+    assert.equal(svc2.state.lastScannedId, 19)
     // 换绑定账号 / 解绑
     svc2.configure({ enabled: true, autoShareEnabled: false, autoShareQq: '' }); assert.equal(svc2.getInfo().active, false)
-  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+  } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('自动发送格式：选 HTML 时只导出并发出 .html；切回 PDF 从下一份开始，不把旧结果换格式重发', async () => {
@@ -54,7 +66,7 @@ test('自动发送格式：选 HTML 时只导出并发出 .html；切回 PDF 从
     let maxId = 10
     let pending = []
     let mode = 'html'
-    const store = { db: { prepare(sql) { return sql.includes('MAX(id)') ? { get: () => ({ id: maxId }) } : { all: (_like, after) => pending.filter((id) => id > after).map((id) => ({ id })) } } } }
+    const store = { db: { prepare(sql) { return sql.includes('MAX(id)') ? { get: () => ({ id: maxId }) } : { all: (after) => pending.filter((id) => id > after).map((id) => ({ id })) } } } }
     const stateFile = path.join(dir, 'state.json')
     const exportsDir = path.join(dir, 'exports')
     const sentFiles = [], sentTexts = [], exported = []

@@ -87,6 +87,7 @@ import { QqBridge, QqRuntime } from './qq-bridge.js'
 import { NapCatClient } from './qq-napcat.js'
 import { exportReadingPdf, exportReadingHtml } from './reading-export.js'
 import { QqAutoShare } from './qq-autoshare.js'
+import { isQqConversation } from './qq-conversation-guard.js'
 import { EXPORTS_DIR, LAYOUT_KIND, PACKAGE_ROOT } from '../agent/lib/paths.js'
 
 const PORT = parseInt(process.env.COREAD_PORT || '7239')
@@ -582,6 +583,8 @@ function decorateConversation(c, counts) {
     status: c.status === 'archived' ? 'archived' : 'active',
     archivedAt: c.archivedAt || 0,
     archive: c.archive || null,
+    // QQ 专用自由对话不可删除（侧栏据此不画删除按钮；服务端 delete 也拦）。
+    deletable: !isQqConversation(QQ_CONFIG_FILE, c.key),
   }
 }
 
@@ -1371,6 +1374,7 @@ const server = http.createServer(async (req, res) => {
       if (format !== 'pdf' && format !== 'html') throw new Error('发送格式只支持 PDF 或网页 HTML。')
       if (targetQq && !/^[1-9]\d{4,14}$/.test(targetQq)) throw new Error('请填写正确的 QQ 号。')
       const document = getReadingDocument(chatStore(), id)
+      if (targetQq && document.reading?.scope !== '整个视频') throw new Error('只有视频代读可以发送到 QQ。')
       const args = {
         title: document.title, content: document.content, scope: document.reading?.scope || '',
         createdAt: document.createdAt, exportsDir: EXPORTS_DIR, document,
@@ -1564,6 +1568,8 @@ const server = http.createServer(async (req, res) => {
           id: m.id, role: m.role, content: m.content, _ts: m.timestamp || 0, bookKey: m.conv,
           readingTask: isSilentReading(m),
           replyRef: replyReference(m),
+          // 失败回复挂在哪个提问上：回答成功后侧栏据此把屏幕上残留的 ⚠️ 气泡撤掉。
+          replyTo: m.replyTo || undefined,
           ...(m.status === 'failed' ? { failed: true, retryReplyId: m.replyTo ? m.id : undefined } : {}),
           // 历史回放也要带条目：否则刷新一次面板，正文里的 [编号] 就退化成纯文字（2026-10-27）
           ...(m.payload && Array.isArray(m.payload.sources) ? { sources: m.payload.sources } : {}),
@@ -1869,6 +1875,8 @@ const server = http.createServer(async (req, res) => {
     const { registry, counts } = conversationsSnapshot()
     const items = []
     for (const c of activeConversations(registry)) {
+      // QQ 专用对话不参与闲置提醒/自动整理（整理即归档删除，违背「QQ 项不可删除」）。
+      if (isQqConversation(QQ_CONFIG_FILE, c.key)) continue
       const n = counts.get(c.key) || { user: 0, assistant: 0, lastAt: 0, firstUser: '' }
       const total = (n.user || 0) + (n.assistant || 0)
       if (!total || n.lastAt <= (n.consolidatedThrough || 0)) continue
@@ -3057,6 +3065,11 @@ const server = http.createServer(async (req, res) => {
       }
       if (action === 'delete') {
         const key = String((data && data.key) || '')
+        if (isQqConversation(QQ_CONFIG_FILE, key)) {
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ ok: false, error: 'QQ 专用对话不能删除。' }))
+          return
+        }
         const conversation = isFreeKey(key) && key !== LEGACY_FREE_KEY && findConversation(readRegistry(SESSIONS_DIR), key)
         if (!conversation || conversation.status === 'archived') {
           res.writeHead(404)
@@ -3082,6 +3095,12 @@ const server = http.createServer(async (req, res) => {
     } else if (url === '/free-consolidate') {
       // 保留原文的自动整理。校验闲置时间，并避免同场对话重复排队。
       const key = String((data && data.key) || '')
+      // QQ 专用对话永不整理归档（归档 = 删除原文与这场对话），原文必须一直留着。
+      if (isQqConversation(QQ_CONFIG_FILE, key)) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ ok: false, error: 'QQ 专用对话不参与自动整理。' }))
+        return
+      }
       const conversation = isFreeKey(key) && key !== LEGACY_FREE_KEY && findConversation(readRegistry(SESSIONS_DIR), key)
       const activity = conversationCounts().get(key)
       const lastAt = activity?.lastAt || 0

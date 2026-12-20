@@ -511,6 +511,42 @@ if ($PackageRoot) {
   }
 }
 
+# ── QQ 代管进程的收尾 ──────────────────────────────────────────────
+# qq-host.js 是 receiver 用 detached 方式拉起的独立 node 进程，命令行是
+# <...>\receiver\qq-host.js；它又拉起了 NapCatWinBootMain.exe → QQ.exe。
+# 它不在 Get-CoreadProcesses 认的 agent\index.js / receiver\index.js 名单里，
+# 所以以前托盘退出只杀前两类 node 时，它和它的 QQ 会成为孤儿继续运行，
+# 一直占着 data\qq\napcat 下的 SQLite 文件（-wal / -shm 删不掉、拷不走）。
+# 这里走它自己的停机协议：写 qq-stop-request → 等它结束自己拉起的进程树 →
+# 超时未退则 taskkill /T 强杀整棵树（只杀 node 会留下孤儿 QQ）。
+function Stop-QqHost {
+  $runtimeDir = Join-Path $PackageRoot 'data\qq\runtime'
+  $stopFile = Join-Path $runtimeDir 'qq-stop-request'
+  $isHost = { param($p) $p.Name -eq 'node.exe' -and $p.CommandLine -and $p.CommandLine -like '*receiver\qq-host.js*' }
+  $isBoot = { param($p) $p.Name -eq 'NapCatWinBootMain.exe' -and $p.CommandLine -and $p.CommandLine -like '*\data\qq\napcat\*' }
+  $hosts = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -EA SilentlyContinue | Where-Object { & $isHost $_ })
+  $boots = @(Get-CimInstance Win32_Process -Filter "Name='NapCatWinBootMain.exe'" -EA SilentlyContinue | Where-Object { & $isBoot $_ })
+  if ($hosts.Count -eq 0 -and $boots.Count -eq 0) { return }
+  try {
+    if (-not (Test-Path $runtimeDir)) { New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null }
+    [IO.File]::WriteAllText($stopFile, '{"at":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + '}')
+  } catch {}
+  Write-Log 'tray' '已请求 QQ 代管进程退出（等待它结束自己拉起的 NapCat/QQ）…'
+  $deadline = [DateTime]::UtcNow.AddSeconds(8)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    $left = @(Get-CimInstance Win32_Process -EA SilentlyContinue | Where-Object { (& $isHost $_) -or (& $isBoot $_) })
+    if ($left.Count -eq 0) { break }
+    [System.Windows.Forms.Application]::DoEvents()
+    Start-Sleep -Milliseconds 250
+  }
+  $left = @(Get-CimInstance Win32_Process -EA SilentlyContinue | Where-Object { (& $isHost $_) -or (& $isBoot $_) })
+  foreach ($p in $left) {
+    Write-Log 'tray' "QQ 代管未在 8 秒内退出，强制结束进程树 PID $($p.ProcessId) ($($p.Name))"
+    try { & taskkill.exe /PID $p.ProcessId /T /F 2>$null | Out-Null } catch {}
+  }
+  Remove-Item $stopFile -Force -EA SilentlyContinue
+}
+
 # 某个角色（agent / receiver）还活着吗？（2026-10-07 起，2026-11 改判据）
 # 优先问我们自己的句柄 —— 可靠、不需要任何权限、不受安全软件影响。
 # ⚠️ 但手柄说"已退出"**不等于**这个角色没人干：上一班托盘留下的进程、另一份安装的进程，
@@ -588,6 +624,10 @@ function Stop-All {
   } else {
     Write-Log 'tray' '没有发现运行中的 agent，直接停止其余进程'
   }
+
+  # QQ 代管进程是 detached 的独立 node 进程（不是 agent/receiver 入口），必须单独收尾，
+  # 否则 NapCat/QQ 会带着 SQLite 库句柄留下来，用户关掉 CoRead 后仍删不掉 guild*.db-wal/-shm。
+  Stop-QqHost
 
   foreach ($p in (Get-CoreadProcesses)) {
     Write-Log 'tray' "结束 PID $($p.ProcessId) ($($p.Name))"

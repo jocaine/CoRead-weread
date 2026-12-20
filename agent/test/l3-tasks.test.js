@@ -876,6 +876,117 @@ test('流水线：没有兜底闸——命中几个就跑几个，不由程序�
   assert.equal(kinds.at(-1), 'R4')
 })
 
+test('流水线：命中与上游分支同时跑，共用来路只读一次，按分支收齐后汇总', async () => {
+  const table = Object.fromEntries(['A', 'B', 'P', 'Q', 'G'].map(id => [id, NODE(id, `测试节点${id}`)]))
+  const parents = { A: ['P', 'Q'], P: ['G'], Q: ['G'] }
+  const heldRoot = Promise.withResolvers()
+  const sharedDispatch = Promise.withResolvers()
+  const heldParent = Promise.withResolvers()
+  const requestLog = []
+  const events = []
+  let active = 0
+  let peak = 0
+  let finalInput = ''
+  const complete = async ({ kind, messages }) => {
+    active++
+    peak = Math.max(peak, active)
+    try {
+      const text = messages[0].content
+      if (kind === '事实核查清单') return '待查：无'
+      if (kind === '课题汇总') return '本分支汇总：' + text
+      if (kind === '课题派题') {
+        const candidates = [...text.matchAll(/^(?:[·-] ?)?(K-[\d.]+)\s*「/gm)].map(m => m[1])
+        if (candidates.some(kid => kid.split('.').length === 3)) {
+          requestLog.push(candidates[0])
+          await sharedDispatch.promise
+        }
+        return candidates.map(kid => `${kid}：请交出当时的例子`).join('\n')
+      }
+      assert.equal(kind, '课题报告')
+      const id = text.match(/测试节点([ABPQG])/)[1]
+      if (messages.some(m => m.role === 'tool')) return `讨论${id}的材料。当时用户提了一个具体问题，助手记录了可核对的例子。`
+      requestLog.push(id)
+      if (id === 'B') await heldRoot.promise
+      if (id === 'G') await heldParent.promise
+      return { role: 'assistant', tool_calls: [{ id: 'read-1', type: 'function',
+        function: { name: 'read_discussion_turns', arguments: '{"turnIds":[1]}' } }] }
+    } finally {
+      active--
+    }
+  }
+  const pipeline = runTasksPipeline({
+    hits: ['A', 'B'], nodeOf: id => table[id], parentsOf: id => parents[id],
+    opts: { parallelRequests: 3 }, complete, onEvent: event => events.push(event),
+    stream: async function* ({ messages }) {
+      finalInput = messages.map(m => m.content).join('\n')
+      yield { accumulated: '终稿' }
+    },
+  })
+  const done = (async () => { for await (const _ of pipeline) {} })()
+  try {
+    await new Promise(setImmediate)
+    assert.deepEqual(new Set(requestLog), new Set(['A', 'B', 'P', 'Q', 'K-1.1.1', 'K-1.2.1']))
+    assert.equal(peak, 3)
+    sharedDispatch.resolve()
+    await new Promise(setImmediate)
+    assert.equal(requestLog.filter(id => id === 'G').length, 1)
+    assert.equal(events.some(event => event.type === 'aggregate' && event.kid), false)
+    heldParent.resolve()
+    await new Promise(setImmediate)
+    assert.ok(events.some(event => event.type === 'aggregate' && event.kid === 'K-1'))
+    assert.equal(finalInput, '')
+  } finally {
+    sharedDispatch.resolve()
+    heldParent.resolve()
+    heldRoot.resolve()
+    await done
+  }
+  assert.ok(finalInput.includes('讨论A的材料。') && finalInput.includes('讨论B的材料。'))
+  assert.ok(finalInput.indexOf('讨论A的材料。') < finalInput.indexOf('讨论B的材料。'))
+  assert.equal(events.filter(event => event.type === 'report' && event.point === '测试节点G').length, 1)
+})
+
+test('流水线：一次停止信号也能叫停其他分支和排队请求', async () => {
+  const table = Object.fromEntries(['A', 'B', 'C'].map(id => [id, NODE(id, `测试节点${id}`)]))
+  const held = { A: Promise.withResolvers(), B: Promise.withResolvers() }
+  const events = []
+  const started = []
+  const stop = Object.assign(new Error('用户停止'), { code: 'COREAD_USER_STOPPED' })
+  let stopPending = false
+  const pipeline = runTasksPipeline({
+    hits: ['A', 'B', 'C'], nodeOf: id => table[id], opts: { parallelRequests: 2 },
+    checkStop() {
+      if (!stopPending) return
+      stopPending = false
+      throw stop
+    },
+    complete: async ({ kind, messages }) => {
+      if (kind === '事实核查清单') return '待查：无'
+      if (kind === '课题派题') return 'K-1：交材料\nK-2：交材料\nK-3：交材料'
+      const id = messages[0].content.match(/测试节点([ABC])/)[1]
+      started.push(id)
+      await held[id]?.promise
+      return '这次不应提交报告'
+    },
+    stream: async function* () { assert.fail('停止后不应写终稿') },
+    onEvent: event => events.push(event),
+  })
+  const stopped = assert.rejects(pipeline.next(), error => error === stop)
+  try {
+    await new Promise(setImmediate)
+    assert.deepEqual(started, ['A', 'B'])
+    stopPending = true
+    held.A.resolve()
+    await new Promise(setImmediate)
+    assert.deepEqual(started, ['A', 'B'], '排队中的 C 不再发模型请求')
+  } finally {
+    held.A.resolve()
+    held.B.resolve()
+    await stopped
+  }
+  assert.equal(events.some(event => event.type === 'report' || event.type === 'used'), false)
+})
+
 test('流水线：登记不可用 → 重试一次；再不行就跳过（不阻塞 R4）', async () => {
   let n = 0
   const complete = async (o) => {
@@ -1076,7 +1187,9 @@ test('源码：跨轮继承的接线（判栈提前 → 同栈才继承 → 累�
     'used 必须在终稿流式之前发出')
   // 常驻口径（2026-10-27 第二版）：这一轮真用上的节点记进讨论栈（user 条目的 used），
   // /stack-hits 取最近一轮 → 回答结束后打开图画的还是这一份，而不是累积的 cites。
-  assert.match(SRC, /options\.turnUsed = ids\.slice\(\)/)
+  // 2026-12：同一轮多次 used 通知取并集（回答结束一次性亮出全部命中，后一次不清掉前一次）。
+  assert.match(SRC, /const prevUsed = Array\.isArray\(options\.turnUsed\) \? options\.turnUsed : \[\]/)
+  assert.match(SRC, /options\.turnUsed = \[\.\.\.new Set\(\[\.\.\.prevUsed, \.\.\.ids\]\)\]/)
   assert.match(SRC, /applyStackTurn\(key, stackUnit, reply, stackDecision, sayOpts\.turnUsed\)/)
   // 代读不是"接着上一轮话题的讨论"，既不判栈也不入栈（2026-12-08 用户定）：
   // 判它要白花一次模型调用（实测每次代读 1.7–2.9s，有时还要再判一次专题化 = 3.7s），

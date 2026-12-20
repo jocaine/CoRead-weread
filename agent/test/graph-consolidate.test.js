@@ -26,6 +26,7 @@ test('固化：直建节点（derivePoint → deriveAliases → 新建，讨论�
   const r = await consolidateDiscussion(g, {
     question: '为什么列宁最初分化哥萨克的策略没有奏效？',
     book: '《静静的顿河》',
+    bookId: 'ee442b83643425f356d563865k0123456789abcdef',
     chapter: '五',
     excerpts: [{ q: '为什么没奏效', a: '身份社会错用了手术刀' }],
   }, { callLLM: llm })
@@ -38,6 +39,7 @@ test('固化：直建节点（derivePoint → deriveAliases → 新建，讨论�
   assert.equal(n.discussions.length, 1)
   assert.equal(n.discussions[0].question, '为什么列宁最初分化哥萨克的策略没有奏效？')
   assert.equal(n.discussions[0].excerpts[0].a, '身份社会错用了手术刀', 'excerpts 无损入库')
+  assert.equal(n.discussions[0].bookId, 'ee442b83643425f356d563865', '固化时书号随讨论进节点（k 会话后缀剥掉）')
 })
 
 test('固化：直建节点（不判同）——同样 point 的第二次讨论也新建节点，节点不可变', async () => {
@@ -246,25 +248,60 @@ test('segmentBook：先取划线书名，没有划线就取消息自带的书名
   // ① 划线优先：同一段里划线书名与消息书名不一致时，划线说了算
   assert.deepEqual(segmentBook([
     { role: 'user', content: 'q1', selected: { text: '划线', book: '甲书', chapter: '三' }, bookTitle: '乙书', chapter: '九' },
-  ]), { book: '甲书', chapter: '三' })
+  ]), { book: '甲书', bookId: '', chapter: '三' })
   // ② 段首是纯打字提问（没有 selected）→ 用消息自带的书号/书名。
   //    2026-11 之前这里恒为空 → 收出来的节点在图上没有书、涂成默认灰。
   assert.deepEqual(segmentBook([
     { role: 'assistant', content: '上一轮回复' },
     { role: 'user', content: '什么是表现主义', bookId: 'rd_abc', bookTitle: 'Theories of German Fascism' },
-  ]), { book: 'Theories of German Fascism', chapter: '' })
+  ]), { book: 'Theories of German Fascism', bookId: 'rd_abc', chapter: '' })
   // ③ 段首纯提问、后面才划线：仍然取得到（老实现只看第一条用户消息）
   assert.deepEqual(segmentBook([
     { role: 'user', content: 'q1', bookTitle: '甲书' },
     { role: 'assistant', content: 'a1' },
     { role: 'user', content: 'q2', selected: { text: '划线', book: '甲书', chapter: '五' } },
-  ]), { book: '甲书', chapter: '五' })
-  // ④ 自由对话：按设计恒为「无所属书籍」（图上灰色），哪怕消息带着书名
+  ]), { book: '甲书', bookId: '', chapter: '五' })
+  // ④ 自由对话：按设计恒为「无所属书籍」（图上灰色），哪怕消息带着书名和书号
   assert.deepEqual(segmentBook([
-    { role: 'user', content: 'q', bookTitle: '自由模式', chapter: '一' },
-  ], { bookless: true }), { book: '', chapter: '' })
+    { role: 'user', content: 'q', bookId: 'rd_abc', bookTitle: '自由模式', chapter: '一' },
+  ], { bookless: true }), { book: '', bookId: '', chapter: '' })
   // ⑤ 空段 / 脏数据不炸
-  assert.deepEqual(segmentBook([]), { book: '', chapter: '' })
-  assert.deepEqual(segmentBook(null), { book: '', chapter: '' })
-  assert.deepEqual(segmentBook([null, { role: 'assistant' }, { role: 'user' }]), { book: '', chapter: '' })
+  assert.deepEqual(segmentBook([]), { book: '', bookId: '', chapter: '' })
+  assert.deepEqual(segmentBook(null), { book: '', bookId: '', chapter: '' })
+  assert.deepEqual(segmentBook([null, { role: 'assistant' }, { role: 'user' }]), { book: '', bookId: '', chapter: '' })
+})
+
+test('segmentBook：书名只留书名——本地 PDF 的 .pdf 扩展名与下载站文件名尾巴不进图谱', () => {
+  // 2026-12：《置身事内》曾被拆进三个星系，其中两种 book 值就是这种文件名噪声
+  assert.deepEqual(segmentBook([
+    { role: 'user', content: 'q', bookTitle: '置身事内.pdf' },
+  ]), { book: '置身事内', bookId: '', chapter: '' })
+  assert.deepEqual(segmentBook([
+    { role: 'user', content: 'q', bookTitle: '置身事内 中国政府与经济发展【…】 -- 兰小欢 -- 上海人民出版社 -- 1bbf227e5c7b9621d4474c412fc3d82f -- Anna’s Archive.pdf' },
+  ]), { book: '置身事内 中国政府与经济发展【…】', bookId: '', chapter: '' })
+  // 划线里带的文件名同样清（划线优先的口径不变）
+  assert.deepEqual(segmentBook([
+    { role: 'user', content: 'q', selected: { text: '原文', book: '芬克《拉康精神分析临床导论》.pdf', chapter: '二' } },
+  ]), { book: '芬克《拉康精神分析临床导论》', bookId: '', chapter: '二' })
+  // 干净的真书名原样保留
+  assert.deepEqual(segmentBook([
+    { role: 'user', content: 'q', bookTitle: '列宁：怎么办？' },
+  ]), { book: '列宁：怎么办？', bookId: '', chapter: '' })
+})
+
+test('segmentBook：书的稳定身份 bookId 跟书名一起进节点（k 会话后缀剥掉；老条目没有也能从后面的消息补）', () => {
+  // 微信读书同一本每次打开的 k 后缀都可能不同 → 只留基础书号（与 sidebar 的 baseBookId 同一规则）
+  assert.deepEqual(segmentBook([
+    { role: 'user', content: 'q', bookId: '480328505d095c4808beaf4ka5b325d0225a5bfc9e0772d', bookTitle: '大国大城' },
+  ]), { book: '大国大城', bookId: '480328505d095c4808beaf4', chapter: '' })
+  // 本地 PDF：内容哈希书号（rd_…）原样保留
+  assert.deepEqual(segmentBook([
+    { role: 'user', content: 'q', bookId: 'rd_dfa5879e164a95a6', bookTitle: '置身事内 中国政府与经济发展' },
+  ]), { book: '置身事内 中国政府与经济发展', bookId: 'rd_dfa5879e164a95a6', chapter: '' })
+  // 老栈条目只有书名没有 bookId，同段后面一条消息带了 → 补上（同一栈按书隔离，不会串书）
+  assert.deepEqual(segmentBook([
+    { role: 'user', content: 'q1', bookTitle: '置身事内.pdf' },
+    { role: 'assistant', content: 'a1' },
+    { role: 'user', content: 'q2', bookId: 'rd_abc', bookTitle: '置身事内' },
+  ]), { book: '置身事内', bookId: 'rd_abc', chapter: '' })
 })

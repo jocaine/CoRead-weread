@@ -85,6 +85,27 @@ test('重试：再次失败也只留一条失败回复，成功后历史里只�
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
+test('额度暂停：提问留在 pending 但挂着失败回复时，「重试」也能立即把它叫醒', () => {
+  // 2026-12-20 实况：402 后 agent 把提问留在 pending 等自动重试，失败回复却带 reply_to，
+  // 侧栏显示「重试」；旧 retryFailedReply 只认 status='failed'，点了返回 409「已在处理或已完成」。
+  const dir = tmpDir()
+  const store = openChatStore(path.join(dir, 'chat.db'))
+  const uid = store.insertMessage({ conv: 'bookQ', role: 'user', content: '问题', ts: 1000, status: 'pending' })
+  const failed = store.insertMessage({ conv: 'bookQ', role: 'assistant', content: '⚠️ 余额不足', ts: 1100, status: 'failed', replyTo: uid })
+  const before = store.getMessage(uid).ts
+  const retried = store.retryFailedReply(failed)
+  assert.ok(retried, 'pending + 失败回复 = 额度暂停，允许手动重试')
+  assert.ok(retried.timestamp > before, '刷新 timestamp → agent 据此立即解除暂停')
+  assert.equal(store.getMessage(failed), null, '旧失败回复撤掉')
+  // 已经答完的提问不允许再点失败回复重试
+  const okUid = store.insertMessage({ conv: 'bookQ', role: 'user', content: '问题2', ts: 2000, status: 'pending' })
+  const okFail = store.insertMessage({ conv: 'bookQ', role: 'assistant', content: '⚠️ 旧失败', status: 'failed', replyTo: okUid })
+  store.updateMessage(okUid, { status: 'ok' })
+  assert.equal(store.retryFailedReply(okFail), null, '已回答的提问不能重试')
+  store.close()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
 test('可见历史：被重试取代的失败回复不再回放（旧数据兜底）', () => {
   // 用户报的问题（2026-12）：重试成功后原来的 ⚠️ 还显示、重试再失败又多一条。新流程
   // 会在重试提交时删旧失败回复，这条规则给修补前就写进库的历史兜底：同一条提问有成功

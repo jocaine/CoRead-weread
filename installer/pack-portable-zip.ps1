@@ -404,7 +404,7 @@ Remove-Item (Join-Path $StageDir 'extension\test') -Recurse -Force -EA SilentlyC
 # 后台也读取这些共用模块；包内后台在 internal 下，相对引用需要同层 extension。
 $sharedExt = Join-Path $internal 'extension'
 New-Item -ItemType Directory -Path $sharedExt -Force | Out-Null
-foreach ($name in @('onward-handoff-model.js', 'guided-reading-model.js', 'reading-source-units.js', 'reader-format.js')) {
+foreach ($name in @('onward-handoff-model.js', 'guided-reading-model.js', 'reading-source-units.js', 'reader-format.js', 'source-popover-position.js', 'reading-source-preview.js')) {
   Copy-Item (Join-Path $repo ('extension\' + $name)) $sharedExt
 }
 # 教程（2026-10-20 起）不再是一套内置的虚拟书，改成一本真 PDF 由用户放进书库，
@@ -732,6 +732,8 @@ $need = @(
   'internal\agent\lib\paths.js',
   'internal\extension\onward-handoff-model.js',
   'internal\extension\guided-reading-model.js',
+  'internal\extension\source-popover-position.js',
+  'internal\extension\reading-source-preview.js',
   'internal\extension\reading-source-units.js',
   'internal\extension\reader-format.js',
   'extension\reader-appearance.js',

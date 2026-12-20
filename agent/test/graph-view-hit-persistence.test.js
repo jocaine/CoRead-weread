@@ -171,9 +171,14 @@ function fakeView(over = {}) {
   v._hlHidden = false
   v._focusChain = -1
   v._activeHl = null
-  v._turnHits = null
+  v._turnHits = []
+  v._turnKey = null
+  v._turnReason = ''
+  v._turnDismissed = false
+  v._turnSource = ''
   v._stackIds = []
   v._stackLagUntil = 0
+  v._physics = { running: false, tick: 0 }
   v._open = true
   v._pendingChainFit = false
   v.hover = null
@@ -182,7 +187,10 @@ function fakeView(over = {}) {
   v._anim = null
   v._pulseUntil = 0
   v._settledOnce = true   // 定格的前提 = 布局已收敛过（未收敛时不定格，另有专门用例）
-  v.calls = { hit: 0, seeded: null, cleared: 0 }
+  v.calls = { hit: 0, seeded: null, cleared: 0, opened: 0 }
+  v._openOverlay = () => { v._open = true; v.calls.opened++ }
+  v._cancelAutoDismiss = () => {}
+  v._hideTooltip = () => {}
   v.applyHit = (seeds) => { v.calls.hit++; v.calls.seeded = seeds }
   v.clearHighlight = () => { v.calls.cleared++; v.hl = null; v._turnHits = null }
   Object.assign(v, over)
@@ -219,10 +227,12 @@ test('命中动画保护（2026-10）没被改掉：刚命中 4s 内的空结果
   assert.equal(v._stackLagUntil, 0, '这一条不靠宽限窗口，靠 hl.at 的 4s 判定')
 })
 
-test('高亮丢了但本轮命中还在：打开图时用本轮命中补回来', () => {
+test('回答结束才亮出本轮攒下的命中：回答中（pending）不应用、不补画', () => {
   const v = fakeView({ hl: null, _turnHits: ['n_a', 'n_b'], _open: true })
   v.applyStackHits([], { pending: true })
-  assert.equal(v.calls.hit, 1, '要重放本轮命中')
+  assert.equal(v.calls.hit, 0, '回答进行中不边命中边画')
+  v.finishTurnHits()                       // 回答结束：侧栏调它一次性亮出
+  assert.equal(v.calls.hit, 1)
   assert.deepEqual([...v.calls.seeded], ['n_a', 'n_b'])
 })
 
@@ -241,11 +251,68 @@ test('栈给了 used（最近一轮真用上的）→ 图只亮这一份，不�
   assert.equal(v._stackLagUntil, 0, '真数据到了，宽限窗口作废')
 })
 
-test('回答期间（pending）栈给了真数据：仍优先本轮命中——那一轮的 cites 还没落栈', () => {
+test('回答期间（pending）栈给了真数据也不应用：等回答结束再按栈里的 used 亮出', () => {
   const v = fakeView({ _turnHits: ['n_turn'] })
   v.applyStackHits(['n_stack'], { pending: true, used: ['n_prev'] })
-  assert.deepEqual([...v.calls.seeded], ['n_turn'],
-    '栈里此刻是上一轮的数据，不能拿它顶替刚命中的那一轮')
+  assert.equal(v.calls.hit, 0, '回答进行中不应用（栈里此刻还是上一轮的数据）')
+  v.applyStackHits(['n_turn'], { used: ['n_turn'] })
+  assert.deepEqual([...v.calls.seeded], ['n_turn'], '回答结束按栈里的 used 亮出')
+})
+
+test('同一轮多条命中通知攒成并集，回答结束只亮一次（不命中一次出现一次）', () => {
+  const v = fakeView({ _open: false })
+  v.onHit(['n_a'], '「甲」', 'turn', 1001)
+  v.onHit(['n_b', 'n_a'], '「乙」', 'turn', 1001)
+  assert.equal(v.calls.hit, 0, '回答没结束：一条都不画')
+  assert.equal(v.calls.opened, 0, '回答没结束：不弹图')
+  assert.deepEqual([...v._turnHits], ['n_a', 'n_b'], '同一轮取并集、去重')
+  assert.equal(v._turnReason, '「甲」、「乙」')
+  v.finishTurnHits()
+  assert.equal(v.calls.opened, 1, '回答结束：图一次性打开')
+  assert.equal(v.calls.hit, 1, '只应用一次')
+  assert.deepEqual([...v.calls.seeded], ['n_a', 'n_b'])
+  assert.equal(v._open, true)
+})
+
+test('回答结束自动亮出后停 6 秒再渐隐；用户点/拖/滚轮接管则取消自动关闭', async () => {
+  const src = fs.readFileSync(SRC, 'utf8')
+  assert.match(src, /const HIT_DWELL_MS = 6000/, '自动亮出的停留时长 = 6 秒（不是闪一下马上消失）')
+  const v = fakeView({ _open: false, graph: {} })
+  v.onHit(['n_a'], '', 'turn', 3001)
+  v.finishTurnHits()
+  assert.equal(v._autoOpened, true)
+  await Promise.resolve(); await Promise.resolve()   // 等 applyHit 的 Promise 落定，计时器才挂上
+  assert.ok(v._autoCloseTimer, '应挂上自动渐隐的停留计时器')
+  clearTimeout(v._autoCloseTimer)
+  v._takeOverAutoDismiss()
+  assert.equal(v._autoOpened, false, '用户动手后不再自动关闭')
+  assert.equal(v.calls.opened, 1)
+})
+
+test('换新的一轮清空上一轮攒批；用户自己关过图则回答结束时不再弹回来', () => {
+  const v = fakeView({ _open: false })
+  v.onHit(['n_old'], '', 'turn', 2001)
+  v.onHit(['n_new'], '', 'turn', 2002)
+  assert.deepEqual([...v._turnHits], ['n_new'], '新一轮从零攒')
+  v._open = true
+  v.close()
+  assert.equal(v._turnDismissed, true)
+  v.finishTurnHits()
+  assert.equal(v.calls.hit, 0, '用户已经关过图：结束时不替他再弹')
+  assert.equal(v.calls.opened, 0)
+})
+
+test('同一份命中从栈里重复刷到：不重放 applyHit（不重启镜头动画）', () => {
+  const v = fakeView({ hl: { mode: 'hit', targets: ['n_a', 'n_b'] } })
+  v.applyStackHits(['n_a', 'n_b'], { used: ['n_a', 'n_b'] })
+  assert.equal(v.calls.hit, 0)
+})
+
+test('命中高亮不再"命中一下就弹、3.2 秒就关"，外扩脉冲也已移除', () => {
+  const src = fs.readFileSync(SRC, 'utf8')
+  assert.ok(!/_autoShowHit/.test(src), '命中即弹出的路径应已删除（只在回答结束由 finishTurnHits 打开）')
+  assert.ok(!/setTimeout\(\(\) => this\.fadeOutClose\(\), 3200\)/.test(src), '不再有 3.2 秒后就关的旧逻辑')
+  assert.ok(!/向外扩一圈渐隐/.test(src), '外扩脉冲（闪一下就没）应已删除')
 })
 
 test('老栈没有 used（升级前的记录）→ 退回按累积 cites 画（别把已有的高亮弄丢）', () => {

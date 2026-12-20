@@ -25,8 +25,9 @@ test('登录后页面说明已记住账号、下次自动尝试登录，凭据�
 
 test('代读结果菜单保留 PDF，新增手动发送 HTML 到 QQ；请求带格式而非按 PDF 处理', () => {
   assert.match(readingHtml, /data-action="export-pdf">导出 PDF</)
-  assert.match(readingHtml, /data-action="send-pdf">发送 PDF 到 QQ…</)
-  assert.match(readingHtml, /data-action="send-html">发送 HTML 到 QQ…</)
+  assert.match(readingHtml, /data-action="send-pdf" hidden>发送 PDF 到 QQ…</)
+  assert.match(readingHtml, /data-action="send-html" hidden>发送 HTML 到 QQ…</)
+  assert.match(readingSource, /item\.hidden = !isVideo/)
   assert.ok(readingSource.includes("action === 'send-html'"))
   assert.ok(readingSource.includes("const format = action === 'send-html' ? 'html' : 'pdf'"))
   assert.ok(readingSource.includes("/guided-reading/export-reading"))

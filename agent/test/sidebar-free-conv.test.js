@@ -370,6 +370,22 @@ test('对话列表渲染：当前对话打「当前」标记，行内可重命�
   assert.match(html, /当前/, '当前对话有「当前」标记')
 })
 
+test('QQ 专用对话在列表里不可删除：deletable:false → 不画删除按钮，普通对话照旧可删', async () => {
+  const CONV_QQ = { key: '__coread_free_cccccccc__', title: 'QQ', messages: 3, createdAt: 100, updatedAt: 200, lastAt: 200, status: 'active', deletable: false }
+  const { X, getById } = loadSidebar({ convList: [CONV_QQ, CONV_A] })
+  X.toggleFreeMode()
+  await flush()
+  const list = getById('fcv-list')
+  X.renderFreeConvList()
+  const html = list.children.map((c) => c.innerHTML)
+  const qqHtml = html.find((h) => h.includes('data-act="rename"') && h.includes('>QQ<'))
+  const normalHtml = html.find((h) => h.includes('哥萨克问题'))
+  assert.ok(qqHtml, 'QQ 这一行在列表里')
+  assert.match(qqHtml, /data-act="rename"/, 'QQ 这一行仍可重命名')
+  assert.doesNotMatch(qqHtml, /data-act="delete"/, 'QQ 这一行没有删除按钮')
+  assert.match(normalHtml, /data-act="delete"/, '普通自由对话仍可删除')
+})
+
 test('删除最后一场普通对话要确认，删除后不自动新建', async () => {
   const { X, calls, getById } = loadSidebar({ convList: [CONV_A] })
   X.toggleFreeMode()

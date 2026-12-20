@@ -62,7 +62,7 @@ test('有动作按钮时浮窗选位要让开按钮；实在让不开才退回�
   assert.deepEqual(withAvoid, without)
 })
 
-test('结果卡优先把原文浮窗放左边：左边够就收窄放左侧，上下再空也不主动翻面', () => {
+test('左边够宽时优先放左侧，太窄时回到上下方用完整宽度', () => {
   const rect = line(600, 300, 900, 330)
   const wide = { width: 1200, height: 800 }
   const box = sourcePopoverBox([rect], { width: 420, height: 200 }, wide, { placement: 'left' })
@@ -72,10 +72,9 @@ test('结果卡优先把原文浮窗放左边：左边够就收窄放左侧，�
   assert.ok(box.top >= 12 && box.top + box.height <= wide.height - 12)
 
   const cramped = sourcePopoverBox([line(260, 300, 900, 330)], { width: 420, height: 200 }, wide, { placement: 'left' })
-  assert.equal(cramped.side, 'left')
-  assert.equal(cramped.left, 12, '左边空间不够时收窄，不把右边推到屏幕外')
-  assert.equal(cramped.width, 260 - 12 - 12)
-  assert.equal(cramped.maxHeight, 360, '收窄后文字可能换更多行，允许在窗口内滚动')
+  assert.equal(cramped.side, 'below')
+  assert.equal(cramped.width, 420)
+  assertClear(cramped, [line(260, 300, 900, 330)], wide)
 })
 
 test('左边放不下可读宽度时仍要弹出：回落到上下等不压整句的位置，不再静默消失', () => {

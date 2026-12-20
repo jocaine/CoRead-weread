@@ -1,5 +1,5 @@
 import { sourceReferenceCopy } from './reading-source-preview.js'
-import { placeSourcePopover } from './source-popover-position.js'
+import { placeSourcePopover, revealSourceHighlight } from './source-popover-position.js'
 import { validOnwardHandoff } from './onward-handoff-model.js'
 
 const sourcePreviewFor = new WeakMap()
@@ -116,6 +116,7 @@ export function renderOnwardHandoff(element, content, value) {
       .map(button => button.getBoundingClientRect())
       .filter(rect => rect.width > 0 && rect.height > 0)
     if (!placeSourcePopover(tip, [anchor], { avoid, placement: 'left' })) hide()
+    else revealSourceHighlight(tip)
   }
   element.replaceChildren()
   for (const part of handoff.parts) {
@@ -168,8 +169,8 @@ const referenceStyles = `
 .onward-source-mark.is-source-active, .onward-source-mark:active { background: var(--ref-band-active); }
 .onward-source-mark:focus-visible { outline: 2px solid var(--ref-focus); outline-offset: 2px; }
 .onward-source-preview {
-  box-sizing: border-box; width: min(420px, calc(100vw - 24px));
-  max-height: min(360px, calc(100vh - 24px));
+  box-sizing: border-box; width: min(560px, calc(100vw - 24px));
+  max-height: min(480px, calc(100vh - 24px));
   padding: 16px; overflow: auto; overscroll-behavior: contain;
   border: 1px solid var(--ref-border); border-radius: 12px;
   background: var(--ref-surface); color: var(--ref-ink);

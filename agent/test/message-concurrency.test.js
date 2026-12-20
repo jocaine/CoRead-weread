@@ -19,7 +19,7 @@ test('两份同书代读和不同会话回复可同时开始，同一会话的�
   const tick = vm.runInNewContext(dispatch + '\npoller', {
     setInterval: callback => callback, stopping: false, fs: { existsSync: () => false }, STOP_FILE: '',
     performance, recordConcurrency: event => log.push(event), chatStore: () => db,
-    queuePausedUntil: 0, running: new Map(), replying: new Set(), embeddingUserBusy: false,
+    quota: { dueIn: () => 0 }, running: new Map(), replying: new Set(), embeddingUserBusy: false,
     embeddingTraining: { notifyIdle() {} }, scanAgreementPreviewQueue() {},
     readPendingMessages: excludeIds => db.listPending({ limit: -1, excludeIds }),
     readingRequest: msg => msg.content === 'read',

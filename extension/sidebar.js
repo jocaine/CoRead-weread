@@ -5278,6 +5278,7 @@ function addBubble(role, content, extra, note, bookId, sources, messageId) {
         else patchStreamedComplete(_streamEl, content, sources, messageId)
         _streamEl = null
         finishWaiting()   // 答案补齐进已显示的气泡 = 这一轮结束，按钮回「发送」
+        revealTurnHits()  // 本轮命中攒到最后一次性亮出（不弹了又收）
         return null
       }
       // 非流式的完整渲染（历史回放 / 兜底）：直接渲染
@@ -5636,7 +5637,8 @@ function connect() {
 
       // 会意图命中（AI-020）：2026-10-27 起口径改成**只亮这一轮真读过、交了料的节点**
       // （agent 的命题递归判完才发；判「用不上」/交付被拒的不在里面），图视图不再自己展开上游。
-      // 图未打开时暂存，打开即应用。
+      // 2026-12 用户定：这里只把命中攒进 graphView（onHit 不弹图、不画），回答结束时
+      // revealTurnHits() 调 finishTurnHits() 把这一轮全部命中一次性亮出；停 6 秒后渐隐关闭（用户动手则取消）。
       // 命中按书隔离（2026-09）：graph-hit 带 bookKey（命中所属书），只显示与当前
       // 上下文匹配的命中——自由模式只收 FREE_KEY 的命中（并入引用窗体），读书模式
       // 只收当前书的命中；其他书的命中忽略，避免串上下文
@@ -5650,7 +5652,7 @@ function connect() {
         // 一来就把图点亮，而那一轮已经没有提问、也不在栈里（收口不会碰到它）。
         // 认出来源就整条丢掉，与流式分片同一套身份证。
         if (_discardedTurnTs && Number(d.replyToTs || 0) === _discardedTurnTs) return
-        graphView?.onHit(d.hits, d.reason || '', 'turn')
+        graphView?.onHit(d.hits, d.reason || '', 'turn', d.replyToTs || 0)
         _hitBook = hitBook
         // 自由模式：语义命中自动并入引用窗体（可悬浮取消），随消息提交为 cites。
         // 2026-10-27：只并 cites（其中属于引用命中的）：hits 里还可能有 L3 往下追读到的父节点，
@@ -5684,6 +5686,7 @@ function connect() {
         _histKeys.add(msgHistKey('assistant', d.timestamp, d.content, d.id))
         renderReadingCard(d.id, d.bookKey, d.guidedReading, d.content, true)
         finishWaiting()
+        revealTurnHits()
         return
       }
 
@@ -5706,7 +5709,7 @@ function connect() {
         if (_streamEl) { _streamEl.remove(); _streamEl = null }
         _streamDone = false
         _pendingRefs.shift()
-        renderCompleteAssistant(d.content, d.bookKey, null, d.sources, d.retryReplyId, d.id)
+        renderCompleteAssistant(d.content, d.bookKey, null, d.sources, d.retryReplyId, d.id, d.guidedReading, d.replyTo)
         finishWaiting()
         return
       }
@@ -5714,6 +5717,9 @@ function connect() {
       // 流结束后的最终完整记录：引用回复把流式气泡就地升级出引用条；
       // 普通回复用完整内容补齐（修复流式节流可能丢尾）。
       if (_streamDone && d.role === 'assistant') {
+        // 这条提问已经答出来了：把屏幕上残留的失败气泡（⚠️ … + 重试）撤掉，
+        // 否则自动恢复/重试成功后还挂着旧的报错，看起来像“充值没用”。
+        if (d.replyTo && !d.failed) removeFailedRepliesFor(d.replyTo)
         _streamDone = false
         _seenMsgs.add(_msgKey(d))  // 登记，防 SSE 回放重复
         // 指纹去重检查必须在 rememberAssistant 登记之前：若这条回复已由
@@ -5727,6 +5733,7 @@ function connect() {
           if (_streamEl) { _streamEl.remove(); _streamEl = null }
           maybeAutoSpeakReply(null)   // 回复已由恢复轮询渲染：懒人模式仍然补读最后一条
           finishWaiting()   // 答案已由恢复轮询渲染过：这一轮同样结束了
+          if (!d.failed) revealTurnHits()
           return
         }
         const queuedEntry = _pendingRefs.shift()
@@ -5751,6 +5758,7 @@ function connect() {
         }
         _streamEl = null
         finishWaiting()   // 最终完整记录到齐 = 这一轮结束，按钮回「发送」
+        if (!d.failed) revealTurnHits()   // 回答写完 = 本轮全部命中一次性亮出（停 6 秒后渐隐）
         return
       }
 
@@ -5809,12 +5817,15 @@ function connect() {
         return
       }
       if (d.role === 'assistant') {
+        // 没有流式标记、完整记录直接到达时：成功回答要撤掉同一提问残留的失败气泡。
+        if (d.replyTo && !d.failed) removeFailedRepliesFor(d.replyTo)
         // 必须带上这本书的标记：applyBookFilter 的规则是"没有 dataset.book 就 display:none"，
         // 不传 bookId 的气泡在读书模式下会被整条藏起来（`l3 both` 的第二份答案正是走这条路，
         // 2026-10-26 实测：库里写进去了、屏上没有）。
         // sources：终稿正文里 [编号] 点开要看的那几条（2026-10-27，跟着消息从 receiver 来）
         addBubble('assistant', d.content, null, null, d.bookKey, d.sources, d.id)
         finishWaiting()   // 没有流式气泡可补、答案直接落库到了 = 这一轮结束
+        if (!d.failed) revealTurnHits()
       } else if (d.role === 'user-popup') {
         // 来自共读弹窗的用户消息（AI-001：引用回复绑定该书）
         _pendingRefs.push({ ref: { bookId: d.bookId, bookTitle: d.bookTitle, chapter: d.chapter, selectedText: d.selectedText } })
@@ -5876,6 +5887,14 @@ async function refreshStackHits({ revert = false } = {}) {
   // 打开会意图，刚命中的节点没被高亮，要等回答完成才补上"）。
   // used：最近一轮"真用上"的节点（null = 没有这份数据 → 图视图退回按 hits 画）。
   graphView.applyStackHits(hits, { pending: isAnswerInFlight(), used })
+}
+
+// 回答结束（最终记录到齐）：把这一轮攒下的命中节点**一次性**亮出来（2026-12 用户定）。
+// 命中的图只在"当前上下文就是命中所属书"时自动亮；自动打开的停 6 秒后渐隐（用户动手则取消）。
+function revealTurnHits() {
+  if (!graphView || !_hitBook || _hitBook !== effectiveBookBase()) return
+  if (typeof graphView.hasTurnHits !== 'function' || !graphView.hasTurnHits()) return
+  if (typeof graphView.finishTurnHits === 'function') graphView.finishTurnHits()
 }
 
 // ── 停止当前回答（2026-02 用户定调）─────────────────────────────────────────
@@ -7736,7 +7755,15 @@ function renderReadingCard(messageId, bookId, reading, content, live = false) {
   }
 }
 
-function renderCompleteAssistant(content, bookId, histRef, sources, retryReplyId, messageId, guidedReading) {
+function removeFailedRepliesFor(replyTo) {
+  if (!replyTo) return
+  const msgs = document.getElementById('msgs')
+  if (!msgs || typeof msgs.querySelectorAll !== 'function') return
+  for (const el of msgs.querySelectorAll('.msg-assistant[data-failed-reply]')) {
+    if (el.dataset.replyTo === String(replyTo)) el.remove()
+  }
+}
+function renderCompleteAssistant(content, bookId, histRef, sources, retryReplyId, messageId, guidedReading, replyTo) {
   if (guidedReading && messageId && !retryReplyId) { renderReadingCard(messageId, bookId, guidedReading, content); return }
   const fp = String(content || '').slice(0, 200)
   if (messageId ? _seenReplyIds.has(Number(messageId)) : (!retryReplyId && _seenFingerprints.has(fp))) return  // 失败按消息身份去重，不能吞掉其他轮的同文错误
@@ -7750,6 +7777,12 @@ function renderCompleteAssistant(content, bookId, histRef, sources, retryReplyId
   const msgs = document.getElementById('msgs')
   const el = document.createElement('div')
   el.className = 'msg-assistant'
+  if (retryReplyId) {
+    el.dataset.failedReply = '1'
+    if (replyTo) el.dataset.replyTo = String(replyTo)
+  } else if (replyTo) {
+    removeFailedRepliesFor(replyTo)
+  }
   if (bookId) el.dataset.book = baseBookId(bookId)
   el.innerHTML = mdBubble(content, sources)
   rememberReplyIdentity(el, messageId)
@@ -7865,7 +7898,7 @@ async function loadHistory(opts) {
         const replyBook = (d.bookKey && d.bookKey !== '_common') ? baseBookId(d.bookKey) : histBook
         // 走 renderCompleteAssistant：历史渲染不碰实时流气泡与实时队列（见上），
         // 引用条配对只用本趟局部 histPendingRef；指纹与实时流收尾渲染互斥
-        renderCompleteAssistant(d.content, replyBook, d.replyRef || histPendingRef, d.sources, d.retryReplyId, d.id, d.guidedReading)
+        renderCompleteAssistant(d.content, replyBook, d.replyRef || histPendingRef, d.sources, d.retryReplyId, d.id, d.guidedReading, d.replyTo)
         histPendingRef = null
       }
     }
@@ -8762,7 +8795,8 @@ function renderFreeConvList() {
       `</div>` +
       (c.key === _freeKey ? '<span class="fci-badge">当前</span>' : '') +
       (c.incognito ? '' : `<button class="fci-act" data-act="rename" title="重命名本对话">✎</button>` +
-        `<button type="button" class="fci-act fci-del" data-act="delete" title="删除对话" aria-label="删除对话">🗑</button>`)
+        // QQ 专用对话（服务端标 deletable:false）不给删除按钮——它在列表里永远保留。
+        (c.deletable === false ? '' : `<button type="button" class="fci-act fci-del" data-act="delete" title="删除对话" aria-label="删除对话">🗑</button>`))
     item.addEventListener('click', (e) => {
       const btn = e.target.closest('.fci-act')
       if (btn) {
@@ -8797,6 +8831,10 @@ function renderFreeConvList() {
 }
 
 async function deleteFreeConversation(key, title) {
+  if (_freeConvs.find((c) => c.key === key)?.deletable === false) {
+    showToast('QQ 专用对话不能删除。', true)
+    return
+  }
   const confirmed = await showConfirm('删除自由对话',
     `删除「${title || freeConvTitle(key)}」及其聊天记录？删除后无法从侧栏找回。已整理进知识库的内容会保留。`)
   if (!confirmed) return
@@ -8950,8 +8988,8 @@ function toggleFreeMode({ refreshReading = true } = {}) {
 
 // ── 会意图拓扑视图（AI-020）─────────────────────────────────────────────
 // 图视图（extension/graph-view.js）：Obsidian 式话题拓扑图。常态浏览（缩放/平移/
-// 悬停邻接/点选详情/搜索）；SSE graph-hit 命中 → 自动弹出拓扑图并播放命中路径
-// 动画（横幅即命中通知）→ 渐隐关闭；图已打开时直接高亮不自动关闭。
+// 悬停邻接/点选详情/搜索）；SSE graph-hit 命中只攒清单（不弹图、不画），
+// 回答结束时 revealTurnHits() 把这一轮全部命中一次性亮出，停 6 秒后渐隐关闭。
 // 数据：GET {receiver}/graph（agent/data/knowledge-graph.json，图空时可 ?demo=1 预览；
 // 自由模式激活时 ?free=1 看沙盒图）。
 const graphView = typeof CoReadGraphView !== 'undefined'
@@ -11252,7 +11290,7 @@ function renderQqLayout() {
   const fmt = st.autoShareFormat === 'html' ? '网页版' : 'PDF'
   let summary = '先选择接收人，再开启自动发送。'
   if (showShare && !shareReady) summary = '正在连接 QQ 聊天服务…'
-  else if (boundQq) summary = st.autoShareEnabled ? '下一份新完成的代读会自动发送。' : '自动发送已关闭，接收人仍保留。' 
+  else if (boundQq) summary = st.autoShareEnabled ? '下一份新完成的视频代读会自动发送。' : '自动发送已关闭，接收人仍保留。'
 
   const shareSummary = document.getElementById('qq-share-summary')
   if (shareSummary) shareSummary.textContent = summary
@@ -11741,7 +11779,7 @@ async function setQqAutoShareEnabled(on) {
   try {
     saved = await postQqConfig({ autoShareEnabled: want })
     qqStatus = { ...(qqStatus || {}), ...saved }
-    showToast(want ? '已开启自动发送，下一份新完成的代读会自动发出' : '已关闭自动发送，接收人仍保留')
+    showToast(want ? '已开启自动发送，下一份新完成的视频代读会自动发出' : '已关闭自动发送，接收人仍保留')
   } catch (e) {
     failure = (want ? '开启' : '关闭') + '自动发送没有成功：' + ((e && e.message) || e)
     qqActionError = failure

@@ -20,10 +20,12 @@
  *   图例只列两条：路径起点（无入边，manual 路径预览仍会画）/ 引用到的知识点。
  *   高亮分档（只画强边会让节点变成无线孤点，图失去结构）：清单内部的边分"强（user 边，accent）
  *   / 弱（其余，按边色画满）"两档，只有一端在清单里的边半亮，两端都不在的边压暗但保留可见。
- *   标识环：清单里的节点画引用环（r+3 深蓝 3px 满不透明 + 动画期外扩脉冲）；没有上游节点、
+ *   标识环：清单里的节点画引用环（r+3 深蓝 3px 满不透明；2026-12 起不再画外扩脉冲）；没有上游节点、
  *   也不再有"路径起点"环（roots 恒空）。
  *   多脉络（「全部 / 脉络 N」）只剩单击预览的路径模式还生成；命中态没有路径可分，不出现。
  *   搜索与单击预览仍走混合边路径（"浏览这张网"语义，不是"这一轮用了什么"）。
+ *   2026-12 用户定：命中**不再边命中边弹出/渐隐**——onHit 只把这一轮的通知攒成并集，
+ *   回答结束时侧栏调 finishTurnHits() 一次亮出全部节点；停 6 秒后渐隐关闭（用户动手则取消自动关）。
  *   曾经废弃的口径：① user＋derived 混合全祖先路径并集（图 46 节点 / L3 实际 8 节点，误导）；
  *   ② 把"本轮命中"与"本场已挂"画成两层两色（同一场讨论被拆成两类，用户看不懂）；
  *   ③ 种子取 user 闭包（新路径下闭包远大于实际读到的节点，2026-10-27 废弃）。
@@ -54,6 +56,9 @@
   // 隔着 agent 收口写盘 + receiver 的 3 秒轮询，这段时间 /stack-hits 仍是空的。
   // 取 6s = 3s 轮询 + 3s 余量：窗口内空结果一律当"没有更新"，不清命中高亮（见 applyStackHits）。
   const STACK_LAG_GRACE_MS = 6000
+  // 回答结束自动亮出会意图后的停留时长（2026-12 用户定：要渐隐，但别闪一下马上消失——
+  // 攒到回答结束一次性全部亮出后停 6 秒，再 0.7 秒淡出；用户动手操作则取消自动关闭）。
+  const HIT_DWELL_MS = 6000
   const SETTLE_E = 0.004      // 收敛阈值（平均动能）
   const FRICTION_V = 3.0      // 静止摩擦速度阈值（世界单位/步）：低于此速度额外耗散
   const FRICTION_K = 0.45     // 静止摩擦系数：低速每步再乘 0.45，静止时安静不发飘
@@ -305,12 +310,105 @@
   // 原先只按「两个及以上空格」切，于是《大国大城》按章节碎成好几本"书"，同一本书的节点
   // 拿到两种调色板色（实测第 1 章 #3b82f6 / 第 4 章 #ec4899）——用户看到的就是"一本书两种颜色"。
   // 三条规则从窄到宽依次切：能少切就少切（切错会误伤真书名里本来就有的空格）。
+  // 2026-12：本地 PDF 还会把文件名原样报成书名：文件扩展名（.pdf/.epub）、
+  // 「-- 作者 -- 出版社 -- 16 位以上哈希 -- Anna's Archive」这类下载站尾巴都不属于书名，
+  // 先去掉；同一本书的短名/长名再交给 bookGroups() 合成一个星系。
   function bookName(bookTitle) {
     return String(bookTitle || '').trim()
       .replace(/\s+\d+(?:\.\d+)?\s+\S.*$/, '')   // 「 1 欧洲正经历大考」：空格+纯数字章节号+空格+章节名
       .replace(/\s+第\s*\d+\s*[章节回].*$/, '')  // 「  第1章」
       .replace(/\s{2,}.*$/, '')                  // 「  六」「  制度形式」：没有数字的章节名
+      .replace(/\s+--\s+.*?\s+--\s+[0-9a-f]{16,}\b.*$/i, '')  // 「-- 作者 -- 出版社 -- 哈希 -- Anna’s Archive」文件名尾巴
+      .replace(/\.(pdf|epub|mobi|azw3?)$/i, '')                    // 本地文件名扩展名
       .trim()
+  }
+  // 同一本书的短名/长名认成一家人（只在画图侧用，不改写原始数据）：
+  // 微读元数据书名常带副标题/推荐语（「置身事内 中国政府与经济发展【…】」），本地 PDF
+  // 元数据取不到时回落文件名（「置身事内.pdf」→「置身事内」）。两者是前缀关系，截断处是
+  // 空格/冒号/括号/破折号等分隔符 → 同一本书；「列宁：怎么办？」与「列宁：国家与革命」
+  // 互相不是前缀，不会被误并。
+  function sameBookTitle(a, b) {
+    if (a === b) return true
+    if (!a || !b) return false
+    const [short, long] = a.length <= b.length ? [a, b] : [b, a]
+    if (short.length < 2 || !long.startsWith(short)) return false
+    return /^[\s:：·,，。;；、\-—\/（(【\[]/.test(long.slice(short.length))
+  }
+  // 把一批书名归成组：返回 Map(清理后的书名 → 组名)。组名取组内最短的名字（并列取字典序）——
+  // 显示最干净，也不会因为后来多出一条更长的副标题写法就换名字。
+  function bookGroups(titles) {
+    const names = [...new Set((titles || []).map(bookName).filter(Boolean))]
+    const parent = new Map(names.map((n) => [n, n]))
+    const find = (x) => {
+      let r = x
+      while (parent.get(r) !== r) r = parent.get(r)
+      while (parent.get(x) !== r) { const next = parent.get(x); parent.set(x, r); x = next }
+      return r
+    }
+    for (let i = 0; i < names.length; i++) {
+      for (let j = i + 1; j < names.length; j++) {
+        if (!sameBookTitle(names[i], names[j])) continue
+        const a = find(names[i]), b = find(names[j])
+        if (a !== b) parent.set(a < b ? b : a, a < b ? a : b)
+      }
+    }
+    const best = new Map()
+    for (const n of names) {
+      const r = find(n), cur = best.get(r)
+      if (!cur || n.length < cur.length || (n.length === cur.length && n < cur)) best.set(r, n)
+    }
+    return new Map(names.map((n) => [n, best.get(find(n))]))
+  }
+  // 书的稳定身份：去掉微信读书 k 会话后缀的 bookId（本地 PDF 是内容哈希 rd_…，微读是书号，
+  // 文库是 mia_…）。同一本书的名字会随文件改名/元数据补全而变，bookId 不会——
+  // 它才是「这是哪本书」的依据（与 extension/sidebar.js 的 baseBookId、agent 的 cleanBookId 同一规则）。
+  function baseBookId(bookId) {
+    return String(bookId || '').trim().replace(/k[0-9a-f]{16,}$/i, '')
+  }
+  // 把一组书目信息归成星系（2026-12 根治「《置身事内》裂成三个星系」）：
+  //   item = { id: bookId（可空，老节点没有）, title: 原始书名（可空） }
+  //   · 两个都有 bookId：相同 → 同一本（哪怕书名完全不同）；不同 → 绝不并（书名再像也不行）。
+  //   · 至少一方没有 bookId（老数据）→ 退回 sameBookTitle() 的书名判据。
+  //   · 并查集合并时禁止把两个不同 bookId 传递并进同一组（书名相似的老节点不能当桥）。
+  // 返回与输入等长的数组，每项 { key, name }：
+  //   key  = 稳定分组键（有 bookId 用 'id:'+bookId；老数据用书名；都没有为 ''）
+  //   name = 组内最短的书名（并列取字典序）；整组没书名则为 ''
+  function resolveBookGroups(items) {
+    const list = Array.isArray(items) ? items : []
+    const ids = list.map((it) => baseBookId(it && it.id))
+    const titles = list.map((it) => bookName(it && it.title))
+    const parent = list.map((_, i) => i)
+    const compIds = list.map((_, i) => ids[i] || '')
+    const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x] } return x }
+    const tryUnion = (a, b) => {
+      let ra = find(a), rb = find(b)
+      if (ra === rb) return
+      const ia = compIds[ra], ib = compIds[rb]
+      if (ia && ib && ia !== ib) return   // 两本不同的书：书名再像也不许并
+      if (ra > rb) { const t = ra; ra = rb; rb = t }
+      parent[rb] = ra
+      compIds[ra] = ia || ib
+    }
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        if (ids[i] && ids[j]) {
+          if (ids[i] === ids[j]) tryUnion(i, j)
+          continue
+        }
+        if (sameBookTitle(titles[i], titles[j])) tryUnion(i, j)
+      }
+    }
+    const bestTitle = new Map()
+    for (let i = 0; i < list.length; i++) {
+      const r = find(i), t = titles[i]
+      if (!t) continue
+      const cur = bestTitle.get(r)
+      if (!cur || t.length < cur.length || (t.length === cur.length && t < cur)) bestTitle.set(r, t)
+    }
+    return list.map((_, i) => {
+      const r = find(i), name = bestTitle.get(r) || ''
+      return { key: compIds[r] ? 'id:' + compIds[r] : name, name }
+    })
   }
   function bookColor(bookTitle) {
     const t = bookName(bookTitle)
@@ -415,9 +513,9 @@
       this._pickSelectTimer = 0  // 选取模式下单击→详情打开的延迟计时器（防详情面板遮挡双击）
       this.hover = null      // 悬停节点 id
       this.sel = null        // 选中节点 id
-      // 命中自动弹出 + 渐隐关闭（AI-020 命中动画）：图未打开时命中 → 自动打开 →
-      // 播放命中路径动画（横幅 + 高亮 + 相机适配）→ 停留 → .gv-fading 渐隐关闭。
-      // _autoCloseTimer：停留计时；_fadeTimer：渐隐过渡计时（CSS 0.7s 一致）。
+      // 本轮命中攒批（2026-12 用户定：不再命中一次弹一次、也不渐隐关闭）：
+      //   _turnKey = 这一轮提问的 timestamp；_turnHits = 本轮已通知的全部节点（并集）；
+      //   回答结束时 finishTurnHits() 一次性亮出，停 6 秒后渐隐关闭（用户动手则取消自动关）。
       this._autoCloseTimer = 0
       this._fadeTimer = 0
       this._physics = { running: false, tick: 0 }
@@ -426,6 +524,9 @@
       this._savedState = null   // 单击预览暂存：{ hl, focusChain, hidden }——manual 覆盖消息级高亮前保存，点空白取消时原样恢复（2026-09 修复）
       this._bannerBtnKind = 'hl' // 横幅按钮类型：'hl' 高亮显隐切换 | 'clear' 清除搜索（2026-09）
       this._pulseUntil = 0
+      this._turnKey = null     // 命中攒批的轮次身份证（replyToTs）：换一轮就重新攒
+      this._turnReason = ''    // 本轮命中节点的名字（横幅用），攒批时拼接
+      this._turnDismissed = false  // 用户在回答结束前自己关掉过图：结束时不替他再弹
       this._stackLagUntil = 0   // 栈数据滞后宽限窗口的截止时刻（本轮回答期间/刚结束，见 applyStackHits）
       this._pendingChainFit = false   // 物理收敛时的一次性命中聚焦校准挂起标记（2026-10）
       this._dragging = null
@@ -470,11 +571,16 @@
     }
     open() {
       this._cancelAutoDismiss()   // 用户手动打开：取消挂起的自动渐隐（命中动画让位）
+      this._autoOpened = false    // 用户自己开的：停止一轮时不连窗口一起收（见 sidebar 停止收尾）
+      this._turnDismissed = false // 用户主动打开 = 他想看，结束后可以继续刷新
       this._openOverlay()
       this.loadGraph(this._demo, this._free)   // 每次打开重拉一次，图文件更新即生效
     }
     close() {
       this._open = false
+      this._cancelAutoDismiss()
+      // 本轮命中还没到「回答结束一次性亮出」的时机、用户自己把图关了 → 结束时不再自动弹回来
+      if (Array.isArray(this._turnHits) && this._turnHits.length) this._turnDismissed = true
       this.hover = null
       this._physics.running = false   // 关闭时停掉常驻物理/渲染循环，避免后台空转
       this._hideTooltip()
@@ -487,54 +593,81 @@
 
     /**
      * SSE graph-hit 命中（无论自由模式还是读书模式，行为一致）：
-     * - 图未打开 → 自动弹出拓扑图 → 播放命中动画（横幅 + 高亮 + 相机适配，
-     *   横幅即命中通知）→ 停留后渐隐关闭（.gv-fading，0.7s opacity）。
-     * - 图已打开（用户正在浏览）→ 直接应用命中高亮，不自动关闭。
+     * - 只**攒清单**：同一轮的多条通知取并集（换一轮按 turnKey 清空），不弹窗、不重绘、不动画。
+     *   回答结束时由侧栏调 finishTurnHits()，把这一轮全部命中节点一次性亮出；停 6 秒后渐隐关闭，
+     *   用户点/拖/滚轮则不再自动关（2026-12 用户定：不要"闪一下马上消失"，也不要命中一次出现一次）。
      * @param {string} [source] 'turn'（这一轮真用到的，2026-10-27 起由 agent 判完后才发）|
      *   'stack'（本场讨论引用到的）。只影响横幅那句话，不影响画哪些节点。
+     * @param {number|string} [turnKey] 这一轮提问的 timestamp（replyToTs）：同一轮的多次通知合并。
      */
-    onHit(hits, reason, source) {
+    onHit(hits, reason, source, turnKey) {
       const ids = (Array.isArray(hits) ? hits : []).filter(Boolean)
-      if (!ids.length) {
+      const key = (turnKey === undefined || turnKey === null || turnKey === '') ? this._turnKey : String(turnKey)
+      if (key !== this._turnKey) {   // 新的一轮：上一轮攒的清掉（不管上一轮有没有被消费）
+        this._turnKey = key
+        this._turnHits = []
+        this._turnReason = ''
+        this._turnDismissed = false
+      }
+      console.log('[CoRead][gv] onHit', ids.length, String(reason || '').slice(0, 24), 'open=', this._open, 'turn=', key || '-')
+      if (!ids.length) {   // 本轮全部拒绝 / 没命中：清掉旧高亮，但记住这一轮的身份证
         this.clearHighlight()
         this._turnHits = []
+        this._turnKey = key
         return
       }
-      console.log('[CoRead][gv] onHit', ids.length, String(reason || '').slice(0, 24), 'open=', this._open)
-      this._turnHits = ids.slice()   // 本轮命中：回答期间优先于滞后的栈数据（见 applyStackHits）
+      const prev = Array.isArray(this._turnHits) ? this._turnHits : []
+      this._turnHits = [...new Set([...prev, ...ids])]   // 同一轮多次通知取并集，最后一次性亮出
+      if (reason) this._turnReason = this._turnReason ? (this._turnReason + '、' + String(reason)) : String(reason)
       this._turnSource = source === 'stack' ? 'stack' : 'turn'
-      this._cancelAutoDismiss()   // 新命中取消挂起的自动渐隐（旧动画让位）
-      if (!this._open) {
-        this._autoShowHit(ids, reason || '')
+      this._cancelAutoDismiss()
+    }
+
+    // 回答结束：把这一轮攒下的命中节点**一次性**亮出来（2026-12 用户定）。
+    // 图没开着 → 此时打开一次，停 HIT_DWELL_MS 后自动渐隐关闭；已经在看（用户自己开的）→ 只刷新高亮，不自动关。
+    // 用户在本轮结束前自己关过图 → 不替他再弹（之后点开会意图仍会按栈里的 used 高亮）。
+    finishTurnHits() {
+      const ids = Array.isArray(this._turnHits) ? this._turnHits.slice() : []
+      if (!ids.length || this._turnDismissed) return
+      this._cancelAutoDismiss()
+      const same = !!(this.hl && this.hl.mode === 'hit' && Array.isArray(this.hl.targets) &&
+        this.hl.targets.length === ids.length && ids.every((id) => this.hl.targets.includes(id)))
+      if (same) {   // 已经是同一份高亮：不重播、不重设动画；图没开着就只把窗口打开
+        if (!this._open) {
+          this._autoOpened = true
+          this._openOverlay()
+          this._scheduleAutoDismiss()
+        }
         return
       }
-      this.applyHit(ids, reason || '', 'hit', false, this._turnSource)
-    }
-
-    // 命中自动弹出 + 渐隐关闭：打开遮罩 → 等图加载并应用命中（高亮 + 横幅通知 +
-    // 相机适配）→ 停留后渐隐关闭。
-    // 多链轮播（每条链横幅 + 聚焦）现在只剩单击预览那类路径（manual）；命中态不展开上游、
-    // 也不再有"一条脉络"可分，所以走的是单段 3.2 秒渐隐。
-    //
-    // _autoOpened（2026-02）：标记"这个窗口是命中自动弹出来的"。用户停止一轮时，
-    // 侧栏据此决定要不要连窗口一起收 —— 用户自己开着图在看的话不能关。
-    async _autoShowHit(hits, reason) {
-      this._autoOpened = true
-      this._openOverlay()
-      await this.applyHit(hits, reason, 'hit', false, this._turnSource)
-      if (!this.graph) { this.close(); return }   // 图加载失败：不演动画，直接收起
-      const chains = this.hl && this.hl.chains
-      if (chains && chains.length > 1) {
-        this._startChainCarousel(chains.length)
-      } else {
-        clearTimeout(this._autoCloseTimer)
-        this._autoCloseTimer = setTimeout(() => this.fadeOutClose(), 3200)
+      const autoOpen = !this._open
+      if (autoOpen) {
+        this._autoOpened = true
+        this._openOverlay()
       }
+      const pending = this.applyHit(ids, this._turnReason || '', 'hit', false, this._turnSource || 'turn')
+      if (autoOpen) {
+        Promise.resolve(pending).then(() => {
+          if (!this._open) return
+          if (!this.graph) { this.close(); return }   // 图加载失败：不演动画，直接收起
+          this._scheduleAutoDismiss()
+        })
+      }
+      return pending
     }
 
-    // 渐隐关闭：加 .gv-fading（opacity 0，transition 0.7s）→ 过渡结束后再真正
-    // close（display:none）。过渡期间用户手动打开/关闭都安全（open 清 fading，
-    // close 幂等）。
+    // 自动亮出后的停留计时：到点渐隐关闭。用户一动（打开/点/滚轮）就取消，不抢他正在看的图。
+    // answer 结束自动打开才走这里（_autoOpened=true）；用户自己 open() 的不设这个计时。
+    _scheduleAutoDismiss() {
+      clearTimeout(this._autoCloseTimer)
+      this._autoCloseTimer = setTimeout(() => {
+        if (!this._open || !this._autoOpened) return
+        this.fadeOutClose()
+      }, HIT_DWELL_MS)
+      if (this._autoCloseTimer && typeof this._autoCloseTimer.unref === 'function') this._autoCloseTimer.unref()
+    }
+
+    // 渐隐关闭：加 .gv-fading（opacity 0，transition 0.7s）→ 过渡结束后再真正 close（display:none）。
     fadeOutClose() {
       if (!this._open || !this.container) return
       this.container.classList.add('gv-fading')
@@ -543,6 +676,19 @@
         this.container.classList.remove('gv-fading')
         this.close()
       }, 700)
+      if (this._fadeTimer && typeof this._fadeTimer.unref === 'function') this._fadeTimer.unref()
+    }
+
+    // 用户动手接管这张图（点/拖/滚轮）：取消自动关闭——他在看，就不替他收。
+    _takeOverAutoDismiss() {
+      if (!this._autoOpened) return
+      this._autoOpened = false
+      this._cancelAutoDismiss()
+    }
+
+    // 本轮是否还有"攒着、没亮出"的命中（侧栏 revealTurnHits 用来提前返回）。
+    hasTurnHits() {
+      return !!(Array.isArray(this._turnHits) && this._turnHits.length && !this._turnDismissed)
     }
 
     // 取消挂起的自动渐隐（新命中/用户手动打开时调用），并清残留渐隐态
@@ -750,7 +896,12 @@
       const cites = (Array.isArray(hits) ? hits : []).filter(Boolean)
       console.log('[CoRead][gv] applyStackHits hits=', cites.length, 'used=', used === null ? '-' : used.length,
         'pending=', pending, 'hl=', this.hl && this.hl.mode, 'at-ago=', this.hl ? Math.round((Date.now() - this.hl.at) / 1000) + 's' : '-')
-      if (pending) this._stackLagUntil = Date.now() + STACK_LAG_GRACE_MS
+      if (pending) {
+        // 回答进行中：只记"数据还在路上"，**不应用高亮**（不在这里边命中边画、也不重新播动画）。
+        // 本轮命中的显示统一等回答结束由 finishTurnHits() 一次性完成。
+        this._stackLagUntil = Date.now() + STACK_LAG_GRACE_MS
+        return
+      }
       // 显示清单（2026-10-27 第二次改）：当前这一轮真读到的节点。
       //   ① 回答期间且 graph-hit 已到 → _turnHits（本轮那份，最准）；
       //   ② 否则 → 栈里记的 used（最近一轮；回答结束后/刷新/切书走这里）；
@@ -795,6 +946,10 @@
       // _pendingChainFit 一次性落位。图已加载的栈刷新/切书恢复保持动画聚焦。
       // 图关着、栈里也还没有数据（只有 _turnHits）：别偷偷把图拉起来（2026-11 的守卫）。
       if (!this._open && !this.graph && used === null && !cites.length) return
+      // 已经亮着同一份命中：不重放（否则每次 stack-updated / 刷新都会重设高亮时间、重播镜头动画，
+      // 用户看到的就是"同一份命中断断续续闪好几下"）。
+      const shown = this.hl && this.hl.mode === 'hit' && Array.isArray(this.hl.targets) ? this.hl.targets : null
+      if (shown && shown.length === display.length && display.every((id) => shown.includes(id))) return
       const needLoad = !this.graph
       if (needLoad) this._pendingChainFit = true   // 打开图场景：收敛后落位聚焦
       this._stackLagUntil = 0   // 栈已给到真数据：宽限窗口结束
@@ -872,36 +1027,8 @@
       return true
     }
 
-    // 多链轮播（自动弹出动画）：全部 → 逐条 → 回到全部，然后渐隐关闭。
-    // 用户交互（切链/隐藏/手动打开）会取消。
-    // 2026-10：合并口径下一场讨论的引用常落在 4~6 条链上，逐条播完要十几秒 —— 自动轮播
-    // **只播前 CAROUSEL_MAX 条**，其余交给右下角按钮手动切换。
-    _startChainCarousel(n) {
-      clearTimeout(this._chainTimer)
-      const last = Math.min(n, CAROUSEL_MAX_CHAINS) - 1   // 自动播到第 last 条（下标）
-      const step = () => {
-        if (!this._open) return
-        if (this._focusChain >= last) {
-          // 轮播结束：回到「全部」再渐隐——停在最后一条会把其它脉络一直压暗，
-          // 用户回来看到的不是整轮命中
-          this._focusChain = -1
-          this._updateActiveHl()
-          this._renderBanner()
-          this._renderChainSwitch()
-          this._fitToChain()
-          clearTimeout(this._autoCloseTimer)
-          this._autoCloseTimer = setTimeout(() => this.fadeOutClose(), 3200)
-          return
-        }
-        this._focusChain++
-        this._updateActiveHl()
-        this._renderBanner()
-        this._renderChainSwitch()
-        this._fitToChain()
-        this._chainTimer = setTimeout(step, 2600)
-      }
-      this._chainTimer = setTimeout(step, 2600)   // 「全部」停留后切第 1 条
-    }
+    // 2026-12：命中不再自动弹出 / 轮播 / 渐隐，_startChainCarousel 已删。
+    // 这里只保留取消计时器的入口（切链/隐藏高亮仍会调用）。
     _cancelChainCarousel() {
       clearTimeout(this._chainTimer)
       clearTimeout(this._autoCloseTimer)
@@ -1032,6 +1159,9 @@
       this._pendingChainFit = false
       this._turnHits = null   // 本轮命中随命中态一起清（栈命中的恢复由 /stack-hits 重新喂）
       this._turnSource = ''   // 清单来源也跟着清（下次由 graph-hit / 栈恢复重新标）
+      this._turnReason = ''
+      this._turnKey = null
+      this._turnDismissed = false
       this._stackLagUntil = 0   // 宽限窗口一并作废：清了高亮就没有"要保住的命中"了
       this._renderBanner()
       this._renderChainSwitch()
@@ -1110,14 +1240,25 @@
     buildRun() {
       const g = this.graph
       const rnd = mulberry32(20260828)
-      // 同图取色（AI-028）：先收集全部书名做贪心分配，保证两本书颜色显著不同
-      const bookNames = []
-      for (const n of g.nodes) for (const d of (n.discussions || [])) { const b = bookName(d.book); if (b) bookNames.push(b) }
+      // 同图取色（AI-028）：先按 (bookId, 书名) 归组，整组共用一个名字、一种颜色。
+      // 2026-12：书的身份以 bookId 为准——同一本改名/换元数据标题不会再被当成两本；
+      // 老节点没有 bookId 才退回书名归一。
+      const bookItems = []
+      const bookRawKeys = []
+      for (const n of g.nodes) for (const d of (n.discussions || [])) {
+        if (!d) continue
+        bookItems.push({ id: d.bookId || '', title: d.book || '' })
+        bookRawKeys.push(String(d.bookId || '') + '\u0000' + String(d.book || ''))
+      }
+      const resolvedBooks = resolveBookGroups(bookItems)
+      const bookNameByRaw = new Map()
+      for (let k = 0; k < bookRawKeys.length; k++) bookNameByRaw.set(bookRawKeys[k], resolvedBooks[k].name)
+      const bookNames = resolvedBooks.map((b) => b.name).filter(Boolean)
       const bookColors = assignBookColors(bookNames)
       this._bookColors = bookColors
       const nodes = g.nodes.map((n, i) => {
         const discussions = Array.isArray(n.discussions) ? n.discussions : []
-        const books = [...new Set(discussions.map((d) => bookName(d.book)).filter(Boolean))]
+        const books = [...new Set(discussions.map((d) => bookNameByRaw.get(String((d && d.bookId) || '') + '\u0000' + String((d && d.book) || '')) || '').filter(Boolean))]
         const ang = (i / Math.max(g.nodes.length, 1)) * Math.PI * 2 + rnd() * 0.5
         const rad = 260 + rnd() * 130
         return {
@@ -1640,15 +1781,8 @@
           ctx.beginPath()
           ctx.arc(px, py, r + 3, 0, Math.PI * 2)
           ctx.stroke()
-          // 脉冲：1.4s 内向外扩一圈渐隐。渐隐只作用于这一道，不影响上面的常驻实环。
-          const k = clamp(1 - (Date.now() - hl.at) / 1400, 0, 1)
-          if (k > 0) {
-            ctx.globalAlpha = alpha * 0.5 * k
-            ctx.beginPath()
-            ctx.arc(px, py, r + 6 + (1 - k) * 9, 0, Math.PI * 2)
-            ctx.stroke()
-            ctx.globalAlpha = alpha
-          }
+          // 2026-12 用户定：命中标识只留这道常驻实环——去掉"外扩一圈再渐隐"的脉冲
+          //（用户原话：不要闪一下马上就消失；很多节点命中时最后一次性全部显示）。
         }
         // 隐藏（非聚焦）模式残留标识：引用节点（2026-09 定调加回——隐藏高亮后仍能看到它们在哪；
         // 连接线由上方 faintChain 标记）。**颜色/半径与显示态一致**：用 recentMark（原先误用了
@@ -1969,6 +2103,7 @@
       const cv = this.canvas
 
       cv.addEventListener('pointerdown', (e) => {
+        this._takeOverAutoDismiss()
         if (!this.run) return
         try { cv.setPointerCapture(e.pointerId) } catch {}
         const p = this._pos(e)
@@ -2068,6 +2203,7 @@
         }
       })
       cv.addEventListener('wheel', (e) => {
+        this._takeOverAutoDismiss()
         e.preventDefault()
         const p = this._pos(e)
         const factor = Math.exp(-e.deltaY * 0.0012)
@@ -2647,5 +2783,5 @@
     for (let i = 0; i < lines.length; i++) ctx.fillText(lines[i], x, y + i * lineH)
   }
   console.log('[CoRead] graph-view v55 已加载：命中态只亮"当前这一轮真读到、交了料的节点"（不展开上游；回答结束后也按这一份，不按累积引用）；灰色 = 自由对话的节点（无书籍归属）（2026-10-27）')
-  global.CoReadGraphView = { GraphView, COLORS, utils: { computePath, computeChains, computeExactSet, chainActiveSet, labelShape, labelTier, drawLabel, topoSort, hashStr, mulberry32, clamp, wrapText, bookName, colorDist, assignBookColors } }
+  global.CoReadGraphView = { GraphView, COLORS, utils: { computePath, computeChains, computeExactSet, chainActiveSet, labelShape, labelTier, drawLabel, topoSort, hashStr, mulberry32, clamp, wrapText, bookName, sameBookTitle, bookGroups, baseBookId, resolveBookGroups, colorDist, assignBookColors } }
 })(typeof window !== 'undefined' ? window : globalThis)

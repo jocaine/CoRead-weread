@@ -1,5 +1,5 @@
 /**
- * 代读结果自动发送到绑定的 QQ。
+ * 视频代读结果自动发送到绑定的 QQ。
  * receiver 每 2 秒查一次库：只处理「绑定之后新完成」的代读结果；按所选格式把 Markdown
  * 导成 PDF 或单文件网页（HTML），留在 data/exports，再通过当前手机聊天连接发给绑定账号。
  * 状态写本机文件防重复。
@@ -10,7 +10,7 @@ import { writeFileAtomic } from '../agent/lib/atomic-write.js'
 import { getReadingDocument } from '../agent/lib/guided-reading-document.js'
 import { exportReadingPdf, exportReadingHtml } from './reading-export.js'
 
-const RESULT_LIKE = '%"guidedReading"%'
+const VIDEO_RESULT = "role='assistant' AND status='ok' AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.guidedReading.scope') END = '整个视频'"
 
 export class QqAutoShare {
   constructor({ stateFile, exportsDir, store, getStatus, sendFile, sendText, exportPdf = exportReadingPdf, exportHtml = exportReadingHtml, getDocument = getReadingDocument, log = (l) => console.log(l), intervalMs = 2000, now = () => Date.now() }) {
@@ -43,10 +43,10 @@ export class QqAutoShare {
     try { fs.mkdirSync(path.dirname(this.stateFile), { recursive: true }); writeFileAtomic(this.stateFile, JSON.stringify(this.state)) } catch (e) { this._log('保存自动发送状态失败：' + e.message) }
   }
   _maxResultId() {
-    try { return Number(this.store.db.prepare("SELECT COALESCE(MAX(id),0) AS id FROM messages WHERE role='assistant' AND status='ok' AND payload LIKE ?").get(RESULT_LIKE).id) || 0 } catch { return 0 }
+    try { return Number(this.store.db.prepare(`SELECT COALESCE(MAX(id),0) AS id FROM messages WHERE ${VIDEO_RESULT}`).get().id) || 0 } catch { return 0 }
   }
   _pendingResultIds() {
-    try { return this.store.db.prepare("SELECT id FROM messages WHERE role='assistant' AND status='ok' AND payload LIKE ? AND id > ? ORDER BY id ASC LIMIT 20").all(RESULT_LIKE, Number(this.state.lastScannedId || 0)).map(r => Number(r.id)) } catch { return [] }
+    try { return this.store.db.prepare(`SELECT id FROM messages WHERE ${VIDEO_RESULT} AND id > ? ORDER BY id ASC LIMIT 20`).all(Number(this.state.lastScannedId || 0)).map(r => Number(r.id)) } catch { return [] }
   }
 
   /** 配置变化时调用：从关闭到绑定、换接收人或换格式，都只对之后完成的结果生效；重启时接着上次进度。 */

@@ -346,3 +346,92 @@ test('回归守卫：同一本书的多种章节写法只拿一种颜色（《�
   assert.equal(colors.size, 2, '整张图只有两本书：大国大城 + 学做工')
   assert.notEqual(cities[0], colors.get('学做工'), '两本书必须拿到不同颜色')
 })
+
+// ── 本地 PDF 文件名噪声（2026-12 修「《置身事内》被拆成三个星系」）──
+// 图谱里同一本书存了三种 book 写法：微读长标题、带下载站尾巴的完整文件名、以及「置身事内.pdf」。
+// bookName 负责清掉扩展名/下载站尾巴；短名与长名（副标题）之间再由 bookGroups 归成一组。
+const ZSSN_FULL = '置身事内 中国政府与经济发展【复旦经院“毕业课”解读经济生活背后的政府角色。罗永浩、刘格菘、张军、周黎安、王烁联袂推荐】'
+const ZSSN_PDF = ZSSN_FULL + ' -- 兰小欢 -- 上海人民出版社 -- 1bbf227e5c7b9621d4474c412fc3d82f -- Anna’s Archive.pdf'
+
+test('bookName：本地 PDF 扩展名与下载站文件名尾巴要清掉，真书名不动', () => {
+  assert.equal(U.bookName('置身事内.pdf'), '置身事内')
+  assert.equal(U.bookName(ZSSN_PDF), ZSSN_FULL)
+  assert.equal(U.bookName(ZSSN_FULL), ZSSN_FULL)
+  assert.equal(U.bookName('芬克《拉康精神分析临床导论》.pdf'), '芬克《拉康精神分析临床导论》')
+  assert.equal(U.bookName('国家与革命'), '国家与革命', '书名里本来有的「与国家」不能被当成尾巴砍掉')
+  assert.equal(U.bookName('列宁：怎么办？'), '列宁：怎么办？')
+})
+
+test('bookGroups：同一本书的短名/长名合成一组；前缀相同的不同书不误并', () => {
+  const map = U.bookGroups([
+    ZSSN_PDF, ZSSN_FULL, '置身事内.pdf',
+    '列宁：怎么办？', '列宁：国家与革命',
+    '静静的顿河：全三册（…改变）  六十五', '静静的顿河',
+  ])
+  // 组名取组内最短的名字：三份《置身事内》都归到「置身事内」
+  assert.equal(map.get(U.bookName(ZSSN_PDF)), '置身事内')
+  assert.equal(map.get(U.bookName(ZSSN_FULL)), '置身事内')
+  assert.equal(map.get('置身事内'), '置身事内')
+  // 真不同的两本书：既不能互相合并，也不能被短名吸走
+  assert.equal(map.get('列宁：怎么办？'), '列宁：怎么办？')
+  assert.equal(map.get('列宁：国家与革命'), '列宁：国家与革命')
+  assert.notEqual(map.get('列宁：怎么办？'), map.get('列宁：国家与革命'))
+  // 只差一个副标题（冒号分隔）的两本《静静的顿河》写法归成一本，显示短名
+  assert.equal(map.get('静静的顿河：全三册（…改变）'), '静静的顿河')
+  assert.equal(map.get('静静的顿河'), '静静的顿河')
+  // 空书名不参与归组
+  assert.equal(U.bookGroups(['', '  ']).size, 0)
+})
+
+// ── 书的稳定身份：bookId 优先，书名只是兜底（2026-12 根治「同名不同写法裂成几个星系」）──
+test('resolveBookGroups：同一个 bookId 书名完全不同也归一家（改名/元数据变化不再裂星系）', () => {
+  const r = U.resolveBookGroups([
+    { id: 'rd_abc123', title: '置身事内.pdf' },
+    { id: 'rd_abc123', title: '置身事内 中国政府与经济发展【…】' },
+    { id: 'rd_abc123', title: '完全不同的旧文件名' },
+  ])
+  assert.equal(new Set(r.map((x) => x.key)).size, 1, '同一个 bookId 只能有一个星系键')
+  assert.equal(r[0].key, 'id:rd_abc123')
+  assert.equal(r[0].name, '置身事内', '显示名仍取组内最短书名')
+})
+
+test('resolveBookGroups：不同 bookId 书名再像也绝不并（同名两本书各归各的星系）', () => {
+  const r = U.resolveBookGroups([
+    { id: 'rd_aaa', title: '同名书' },
+    { id: 'rd_bbb', title: '同名书' },
+  ])
+  assert.equal(r[0].key, 'id:rd_aaa')
+  assert.equal(r[1].key, 'id:rd_bbb')
+  assert.notEqual(r[0].key, r[1].key, '书号不同就是两本书，不能因为同名并成一个星系')
+})
+
+test('resolveBookGroups：老节点没有 bookId → 按书名归并进有 bookId 的组；不能当桥把两本不同的书并起来', () => {
+  const r = U.resolveBookGroups([
+    { id: 'rd_dfa5879e164a95a6c160110762d049ec7cecf3b33bd6f43d2f97d904a90abb78', title: ZSSN_FULL },
+    { id: '', title: '置身事内.pdf' },
+    { id: '', title: ZSSN_PDF },
+  ])
+  assert.equal(r[0].key, 'id:rd_dfa5879e164a95a6c160110762d049ec7cecf3b33bd6f43d2f97d904a90abb78')
+  assert.equal(r[1].key, r[0].key, '老节点「置身事内.pdf」要并进同一本')
+  assert.equal(r[2].key, r[0].key, '老节点长文件名写法也要并进同一本')
+  assert.equal(r[1].name, '置身事内')
+  // 一个没有 bookId 的相似书名，夹在两本不同 bookId 之间：不许把两本书并成一本
+  const amb = U.resolveBookGroups([
+    { id: 'rd_a', title: '同名书' },
+    { id: '', title: '同名书' },
+    { id: 'rd_b', title: '同名书' },
+  ])
+  assert.notEqual(amb[0].key, amb[2].key, '书名相似的老节点不能当桥合并两个不同书号')
+})
+
+test('resolveBookGroups：微信读书 k 会话后缀不计入书号；空项归入未归书', () => {
+  const r = U.resolveBookGroups([
+    { id: '480328505d095c4808beaf4ka5b325d0225a5bfc9e0772d', title: '大国大城：当代中国的统一、发展与平衡 1 欧洲正经历大考' },
+    { id: '480328505d095c4808beaf4', title: '大国大城：当代中国的统一、发展与平衡 3 大国的难题' },
+    { id: '', title: '' },
+  ])
+  assert.equal(r[0].key, 'id:480328505d095c4808beaf4')
+  assert.equal(r[1].key, r[0].key)
+  assert.equal(r[2].key, '')
+  assert.equal(r[2].name, '')
+})

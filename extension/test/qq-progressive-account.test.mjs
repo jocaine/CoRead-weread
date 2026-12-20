@@ -60,12 +60,12 @@ test('登录后立刻露出接收入口，聊天服务还在连接时显示“�
 })
 
 test('自动发送有看得见的开关：关闭只保留接收人，重新打开从下一份新结果开始，不再用“暂停/核对”代替操作', () => {
-  assert.ok(html.includes('id="qq-autosend-toggle"') && html.includes('role="switch"') && html.includes('aria-label="自动发送代读结果"'))
+  assert.ok(html.includes('id="qq-autosend-toggle"') && html.includes('role="switch"') && html.includes('aria-label="自动发送视频代读结果"'))
   assert.ok(!html.includes('id="qq-share-unbind"'), '去掉旧的隐晦“停止自动发送”入口，避免和顶行开关重复')
   assert.ok(js.includes('async function setQqAutoShareEnabled(on)'))
   assert.ok(js.includes('postQqConfig({ autoShareEnabled: want })'))
-  assert.ok(js.includes("'已开启自动发送，下一份新完成的代读会自动发出' : '已关闭自动发送，接收人仍保留'"))
-  assert.ok(js.includes("'下一份新完成的代读会自动发送。' : '自动发送已关闭，接收人仍保留。'"))
+  assert.ok(js.includes("'已开启自动发送，下一份新完成的视频代读会自动发出' : '已关闭自动发送，接收人仍保留'"))
+  assert.ok(js.includes("'下一份新完成的视频代读会自动发送。' : '自动发送已关闭，接收人仍保留。'"))
   assert.ok(js.includes("tag: isBound ? (autoOn ? '正在自动发送' : '已选为接收人') : ''"))
   assert.ok(js.includes("document.getElementById('qq-autosend-toggle')?.addEventListener('click'"))
   assert.ok(!js.includes("已暂停 · 上次选择的是") && !js.includes("st.autoShareEnabled ? '更改' : '核对'"))

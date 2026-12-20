@@ -99,11 +99,11 @@ export function fatalErrorMessage(e) {
   const msg = String(e?.message || '')
   if (status === 402 || /Insufficient Balance|余额不足|账户余额|额度不足|欠费/i.test(msg)) {
     return '⚠️ 模型 API 余额不足（402 Insufficient Balance）——已暂停本轮消息队列，不再逐条重试。' +
-      '去服务商控制台充值后最多 10 分钟自动继续（重启 agent 可立即恢复；没回复的那条会重新回答，不会丢）。'
+      '去服务商控制台充值后会自动探测恢复（几秒到半分钟；也可以点失败回复上的「重试」立即重试；没回复的那条会重新回答，不会丢）。'
   }
   if (status === 401 || status === 403 || /Authentication Fails|invalid[_ -]?api[_ -]?key|Unauthorized/i.test(msg)) {
     return '⚠️ 模型 API 鉴权失败（401/403）——已暂停本轮消息队列。请在侧栏「⋯ → 模型 API 配置」里检查 API Key / 地址 / 模型名，' +
-      '改完最多 10 分钟自动继续（重启 agent 可立即恢复）。'
+      '改完会自动探测恢复（几秒到半分钟；重启 agent 也可立即恢复）。'
   }
   return `⚠️ 模型 API 配置/额度类致命错误，已暂停本轮消息队列：${msg || '未知原因'}`
 }

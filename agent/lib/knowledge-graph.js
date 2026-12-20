@@ -153,13 +153,39 @@ export function updateNodePoint(graph, id, point) {
   return n
 }
 
+/**
+ * 书名的写入侧清理（只去文件名噪声，不改书名本身）：
+ *   本地 PDF 元数据取不到时，阅读器会把文件名原样报上来——
+ *   「置身事内.pdf」「标题 -- 作者 -- 出版社 -- 16位以上哈希 -- Anna’s Archive.pdf」。
+ *   这种尾巴进了 discussions[].book，画图侧就会把同一本书认成好几本（几个星系）。
+ *   这里从源头清掉扩展名与下载站文件名尾巴；同一本书短名/长名（带副标题）的归并
+ *   仍在画图侧（extension/graph-view.js 的 bookGroups）做，不改写原文数据。
+ */
+export function cleanBookTitle(raw) {
+  return String(raw || '').trim()
+    .replace(/\s+--\s+.*?\s+--\s+[0-9a-f]{16,}\b.*$/i, '')
+    .replace(/\.(pdf|epub|mobi|azw3?)$/i, '')
+    .trim()
+}
+
+/**
+ * 书的稳定身份（2026-12 根治「《置身事内》裂成三个星系」）：
+ * 微信读书给同一本书拼的 k 后缀是会话噪声（同一本每次打开可能不同），去掉；
+ * 剩下的 bookId（本地 PDF 是内容哈希 rd_…、微读是书号、文库是 mia_…）才是
+ * 「这是哪本书」的唯一依据。与 extension/sidebar.js 的 baseBookId 同一规则。
+ */
+export function cleanBookId(bookId) {
+  return String(bookId || '').trim().replace(/k[0-9a-f]{16,}$/i, '')
+}
+
 function normalizeDiscussion(d) {
   if (!d || typeof d !== 'object') throw new TypeError('normalizeDiscussion: 需要 discussion 对象')
   const question = String(d.question || '').trim()
   if (!question) throw new TypeError('normalizeDiscussion: discussion 需要 question')
   return {
     question,
-    book: String(d.book || '').trim(),
+    book: cleanBookTitle(d.book),
+    bookId: cleanBookId(d.bookId),
     chapter: String(d.chapter || '').trim(),
     excerpts: Array.isArray(d.excerpts) ? d.excerpts : [],
   }

@@ -306,13 +306,18 @@ export class ChatStore {
    *     只有一条失败提示，不会点一次多一条。
    * 删除与入队放在同一个事务里：要么"旧失败已撤 + 提问重新入队"，要么都不动。
    * 只删同一条提问下的失败回复，别的轮次不碰。
+    *
+    * 2026-12：提问停在 pending 但挂着失败回复，是「额度/鉴权致命错误后队列暂停」的形态
+    * （agent 特意不把提问标成 failed，等探测恢复后自动重试）。此时也要允许手动重试：
+    * 刷新 ts 后 agent 会把它当成“用户要求现在再试”，立刻解除暂停。正在处理的提问
+    * 不会有挂着 reply_to 的失败回复（提交重试时已删掉）。
    */
   retryFailedReply(replyId) {
     const reply = this.getMessage(replyId)
     if (!reply || reply.role !== 'assistant' || reply.status !== 'failed' || !reply.reply_to) return null
     const questionId = Number(reply.reply_to)
-    const user = this.db.prepare("SELECT id FROM messages WHERE id = ? AND role = 'user' AND status = 'failed'").get(questionId)
-    if (!user) return null
+    const user = this.db.prepare("SELECT id, status FROM messages WHERE id = ? AND role = 'user'").get(questionId)
+    if (!user || (user.status !== 'failed' && user.status !== 'pending')) return null
     // 重试是这轮的新起点：提问的 timestamp 一并刷新。它是“这一轮”的身份证——
     // 侧栏/视频列表用它算已经等了多久，逐段进度的归属和“停止”信号也按它认轮次；
     // 沿用旧值的话，重试后的运行态一上来就显示“已等 3600 秒”。

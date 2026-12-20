@@ -1,5 +1,9 @@
 export const extensionReleaseNotes = [
   {
+    version: '2.0.6',
+    changes: ['阅读器、会意图、引导阅读与阅读内容导出等处若干改进与修复；配套 Windows 程序 2.0.14 起更新更快。'],
+  },
+  {
     version: '2.0.5',
     changes: ['「连接与更新」的更新按钮改为「一键更新」：后端在运行时点一下，就让电脑上的 CoRead 自己下载、验签、核对并装回原文件夹，不用再手动保存或拖 zip。'],
   },

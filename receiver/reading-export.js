@@ -2,7 +2,7 @@
  * 代读结果 → 适合手机阅读的 PDF 或单文件网页（HTML）。
  * 本地数据仍是 Markdown（result.content）；导出时先渲染成排版 HTML：
  *   - PDF：用本机已安装的 Chrome / Edge 无头模式打印成 A4；
- *   - HTML：直接把同一份自包含网页存成 .html，不含脚本、外部字体、图片或样式资源。
+ *   - HTML：直接把带阅读交互的自包含网页存成 .html，不依赖外部字体、图片或样式资源。
  * 不引入 PDF 浏览器库，也不改原始内容。
  */
 import fs from 'node:fs'
@@ -10,7 +10,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL, fileURLToPath } from 'node:url'
-import { emphasisHtml, tocEntries } from '../extension/guided-reading-model.js'
+import { emphasisHtml, emphasisText, tocEntries } from '../extension/guided-reading-model.js'
+import { sentenceSourceAnchors } from '../extension/reading-source-preview.js'
+import { sourcePopoverBox, placeSourcePopover, revealSourceHighlight } from '../extension/source-popover-position.js'
+import { PACKAGE_ROOT } from '../agent/lib/paths.js'
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
@@ -212,15 +215,50 @@ export function exportReadingPdf({ title, content, scope = '', createdAt = 0, ex
   }
 }
 
-/**
- * 没有脚本时也要能读：把真实标题、取舍说明、导语、逐段判断和原文范围直接写进 HTML。
- * 这段是服务端生成的静态正文，不依赖浏览器执行任何东西；脚本可用时阅读器会接管成完整交互版。
- */
+// 这里只拆 emphasisHtml 生成的两类强调标签和五种转义字符，按阅读器共用的纯文字位置给整句加链接。
+function staticExplanationHtml(block, refs) {
+  const markup = block.html ?? escapeHtml(block.text)
+  if (!refs.length && !block.text.includes('[原文]') && !markup.includes('[原文]')) return markup
+  const entities = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" }
+  const runs = []
+  const emphasis = []
+  let end = 0
+  for (const part of markup.split(/(<\/?(?:strong|em)>)/g)) {
+    if (part.startsWith('</')) { emphasis.pop(); continue }
+    if (part.startsWith('<')) { emphasis.push(part.slice(1, -1)); continue }
+    if (!part) continue
+    const text = part.replace(/&(?:amp|lt|gt|quot|#39);/g, entity => entities[entity])
+    runs.push({ text, emphasis: emphasis.slice(), start: end, end: end + text.length })
+    end += text.length
+  }
+  const plain = runs.map(run => run.text).join('')
+  const markers = [...plain.matchAll(/\[原文\]/g)].map(m => m.index).reverse()
+  const slice = (start, end) => runs.filter(run => run.end > start && run.start < end).map(run => {
+    const from = Math.max(start, run.start), to = Math.min(end, run.end)
+    // 标记可能正好跨过加粗或斜体的边界，按全文里的位置删掉标记的每个字符。
+    let text = run.text.slice(from - run.start, to - run.start)
+    for (const offset of markers) {
+      if (offset >= to || offset + 4 <= from) continue
+      text = text.slice(0, Math.max(0, offset - from)) + text.slice(Math.min(to, offset + 4) - from)
+    }
+    const html = escapeHtml(text)
+    return html ? run.emphasis.reduceRight((body, tag) => '<' + tag + '>' + body + '</' + tag + '>', html) : ''
+  }).join('')
+  let html = '', cursor = 0
+  for (const { start, end, id } of refs) {
+    html += slice(cursor, start) + '<a class="snapshot-source-link" id="' + id + '-link" href="#' + id + '"><mark>'
+      + slice(start, end) + '</mark></a>'
+    cursor = end
+  }
+  return html + slice(cursor, plain.length)
+}
+
+/** 先写完整正文与可以原生点击的原句链接，浏览器允许执行脚本时再接管成完整阅读器。 */
 function staticSnapshotHtml(result) {
   const esc = (v) => escapeHtml(v)
   const h = (tag, cls, text) => '<' + tag + (cls ? ' class="' + cls + '"' : '') + '>' + esc(text) + '</' + tag + '>'
   const reading = result.reading || {}; const scope = String(reading.scope || '')
-  const isVideo = scope === '整个视频'; const isNote = scope === '整条笔记'; const SRC = isVideo ? '字幕' : '原文'
+  const isVideo = scope === '整个视频'; const SRC = isVideo ? '字幕' : '原文'
   const bits = [scope, (reading.chars || String(reading.sourceText || '').length || 0) + ' 个字符', result.createdAt ? new Date(result.createdAt).toLocaleString('zh-CN', { hour12: false }) : ''].filter(Boolean)
   const out = ['<header class="doc-head"><h1>' + esc(result.title || '代读') + '</h1><div class="doc-meta">' + bits.map(b => '<span>' + esc(b) + '</span>').join('') + '</div></header>']
   const lines = []
@@ -229,13 +267,32 @@ function staticSnapshotHtml(result) {
   if (burden) { const num = n => Number(n || 0).toLocaleString('zh-CN'); lines.push('篇幅：AI 讲解 ' + num(burden.aiChars) + ' 字，建议亲读' + SRC + ' ' + num(burden.readChars) + ' 字（' + Math.round((burden.readRatio || 0) * 100) + '%）') }
   if (coverage) lines.push('覆盖：' + coverage); if (notice) lines.push('说明：' + notice)
   if (lines.length) out.push('<div class="doc-lines">' + lines.map(x => h('p', 'doc-line', x)).join('') + '</div>')
-  const blockHtml = (block) => '<div class="annotatable-block"><div class="reading-copy">' + (block.kind === 'explanation' && typeof block.html === 'string' ? block.html : esc(block.text || '')) + '</div></div>'
+  if (/^https?:\/\//i.test(reading.url || '')) {
+    out.push('<a class="source-link" href="' + esc(reading.url) + '" target="_blank" rel="noopener noreferrer">' + (isVideo ? '打开原视频' : '打开原出处') + '</a>')
+  }
+  const blockHtml = (block, refs = []) => '<div class="annotatable-block"><div class="reading-copy">'
+    + (block.kind === 'explanation' ? staticExplanationHtml(block, refs) : esc(block.text || '')) + '</div></div>'
   const intro = result.blocks[0]
   if (intro && String(intro.text || '').trim()) out.push('<section class="doc-intro" id="intro">' + blockHtml(intro) + '</section>')
-  for (const explanation of result.blocks.filter(b => String(b.id).startsWith('section-'))) {
+  for (const [index, explanation] of result.blocks.filter(b => String(b.id).startsWith('section-')).entries()) {
     const source = result.blocks.find(b => b.id === explanation.id.replace('section-', 'source-')); if (!source) continue
     let sec = '<section class="reading-section" data-mode="' + esc(explanation.mode || '') + '" id="' + esc(explanation.id) + '"><div class="sec-head"><h2>' + esc(explanation.title || '这一段') + '</h2><span class="mode' + (explanation.mode === 'read' ? ' read' : '') + '">' + (explanation.mode === 'read' ? '建议亲读' : '概括带过') + '</span></div>'
-    if (String(explanation.text || '').trim()) sec += blockHtml(explanation)
+    // 用渲染强调后的文字定位，避免旧导出数据中的正文与加粗版有差异时标到别句。
+    const plain = typeof explanation.markdown === 'string' ? emphasisText(explanation.markdown) : explanation.text
+    const highlights = source.highlights || []
+    const refs = sentenceSourceAnchors(plain, highlights.length).flatMap((anchor, i) => {
+      const quotes = anchor.hits.map(hit => highlights[hit])
+        .filter(({ start, end }) => Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end > start && end <= source.text.length)
+        .map(({ start, end }) => source.text.slice(start, end))
+      return quotes.length ? [{ ...anchor, quotes, id: 'source-quote-' + index + '-' + i }] : []
+    })
+    if (String(explanation.text || '').trim()) sec += blockHtml(explanation, refs)
+    for (const { id, quotes } of refs) {
+      sec += '<aside class="snapshot-source-quote" id="' + id + '"><div>'
+        + h('p', 'source-preview-title', '对应' + SRC)
+        + quotes.map(quote => h('blockquote', 'source-preview-copy', quote)).join('')
+        + '<a href="#' + id + '-link">回到讲解</a></div></aside>'
+    }
     sec += '<details class="source-range" id="' + esc(source.id) + '"><summary>' + (explanation.mode === 'read' ? '本处亲读' + SRC : '查看带过的' + SRC) + '</summary><div class="source-content">' + h('p', 'range-boundary', '指定' + SRC + '范围 · 开始') + blockHtml(source) + h('p', 'range-boundary end', '指定' + SRC + '范围 · 结束') + '</div></details></section>'
     out.push(sec)
   }
@@ -252,8 +309,9 @@ function staticSnapshotHtml(result) {
 export function buildReadingSnapshotHtml({ document: doc, title, content, scope = '', createdAt = 0, now = Date.now() }) {
   if (!doc || !Array.isArray(doc.blocks) || !doc.blocks.length) throw new Error('这份代读没有可导出的结构化内容。')
   const dir = path.dirname(fileURLToPath(import.meta.url))
-  const css = fs.readFileSync(path.join(dir, '..', 'extension', 'guided-reading.css'), 'utf8')
-  const appearanceJs = fs.readFileSync(path.join(dir, '..', 'extension', 'reader-appearance.js'), 'utf8')
+  const css = fs.readFileSync(path.join(PACKAGE_ROOT, 'extension', 'guided-reading.css'), 'utf8')
+  const appearanceJs = fs.readFileSync(path.join(PACKAGE_ROOT, 'extension', 'reader-appearance.js'), 'utf8')
+  const sourcePopoverJs = [sourcePopoverBox, placeSourcePopover, revealSourceHighlight].join('\n')
   const viewerJs = fs.readFileSync(path.join(dir, 'reading-snapshot-viewer.js'), 'utf8')
   const reading = doc.reading && typeof doc.reading === 'object' ? doc.reading : {}
   const blocks = doc.blocks.map((b) => ({
@@ -306,7 +364,8 @@ export function buildReadingSnapshotHtml({ document: doc, title, content, scope 
 <div id="appearance-panel" popover aria-label="阅读外观"><strong>阅读外观</strong><div id="appearance-options" class="appearance-options"></div><p class="appearance-note">只改变当前设备上这份网页的阅读颜色。</p></div>
 <p id="page-notice" role="status" hidden></p>
 <script id="coread-reading-data" type="application/json">${json}</script>
-<script>${viewerJs}</script>
+<script>${sourcePopoverJs}
+${viewerJs}</script>
 </body></html>`
 }
 

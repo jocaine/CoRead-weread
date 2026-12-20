@@ -156,6 +156,7 @@ try { $manifest = $manifestText | ConvertFrom-Json } catch { Fail '官方发布�
 
 # 目标文件清单（只在差量模式用）：files 把「相对路径 → 目标 sha256/size」列全，签在同一个 packages 清单里。
 $targetFiles = @{}
+if (-not $Delta -and $manifest.files) { foreach ($prop in $manifest.files.PSObject.Properties) { $targetFiles[$prop.Name] = $prop.Value } }
 if ($Delta) {
   if (-not $manifest.delta) { Fail '这份发布清单没有差量更新信息，不能用差量包。请改下完整便携包。' }
   if ([string]$manifest.delta.file -ne $leafName) { Fail '发布清单里的差量包文件名与手头这个对不上，已拒绝更新。' }
@@ -326,19 +327,21 @@ if ($locked.Count) {
 }
 Step "待替换 $($toRemove.Count) 个文件，没有占用"
 
+function Invoke-Robocopy([string]$Src, [string]$Dst) {
+  # 大批量文件复制用 robocopy（比 PowerShell 的 Copy-Item 逐文件走 provider 快很多）；退出码 0–7 都算成功，≥8 才是失败
+  if (-not (Test-Path -LiteralPath $Src)) { return }
+  $null = & robocopy $Src $Dst /E /NFL /NDL /NJH /NJS /NP /MT:8
+  if ($LASTEXITCODE -ge 8) { throw "robocopy 复制失败（退出码 $LASTEXITCODE）：$Src → $Dst" }
+}
+
 # ── 7. 替换：程序那几格整体换掉，data\ 与 logs\ 只补不覆盖 ────────────
 Say "`n[4/6] 正在替换程序文件…"
 $script:replacementStarted = $true
 if ($Delta) {
   # 差量：先删掉本次要覆盖/淘汰的旧文件，再把差量包里的文件按相对路径盖进去。
   foreach ($f in @($toRemove)) { if (Test-Path -LiteralPath $f -PathType Leaf) { Remove-Item -LiteralPath $f -Force -EA SilentlyContinue } }
-  foreach ($f in @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Force)) {
-    $rel = $f.FullName.Substring($tmp.Length + 1)
-    $dst = Join-Path $root $rel
-    $dstDir = Split-Path $dst -Parent
-    if (-not (Test-Path -LiteralPath $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
-    Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
-  }
+  # 差量树本身就是「相对路径 → 文件」，直接整树合并过去（robocopy 比逐文件 Copy-Item 快得多）
+  Invoke-Robocopy $tmp $root
 } else {
   foreach ($d in $PROG_DIRS) {
     $full = Join-Path $root $d
@@ -351,7 +354,7 @@ if ($Delta) {
   foreach ($d in $PROG_DIRS) {
     $src = Join-Path $pkgRoot $d
     $dst = Join-Path $root $d
-    if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force }
+    if (Test-Path -LiteralPath $src) { Invoke-Robocopy $src $dst }
     else { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
   }
   foreach ($f in $PROG_ROOT_FILES) {
@@ -391,8 +394,9 @@ function Get-ContentHash([string]$file) {
 # ── 8. 复核：新包里的文件是不是都落地了，版本号对不对 ──────────────────
 Say "`n[5/6] 核对安装文件是否与更新包一致…"
 if ($Delta) {
+  # 差量模式只核对这次真正覆盖/新增的文件（其余没动的文件不再重新哈希 —— 这是 2.0.12 提速的关键）
   $verifyList = New-Object System.Collections.Generic.List[string]
-  foreach ($key in $targetFiles.Keys) { $verifyList.Add([string]$key) }
+  foreach ($f in @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Force -EA SilentlyContinue)) { $verifyList.Add($f.FullName.Substring($tmp.Length + 1).Replace('\', '/')) }
 } else {
   $packageFiles = New-Object System.Collections.Generic.List[string]
   foreach ($d in $PROG_DIRS) {
@@ -414,9 +418,11 @@ foreach ($rel in $verifyList) {
   $dst = Join-Path $root $relWin
   if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) { $badFiles += $rel; continue }
   # 比较文件内容，不能只看文件存在或版本号；同版本覆盖也能明确确认安装结果。
-  if ($Delta) {
-    # 差量模式：每个目标文件都要与发布清单 files 里的 sha256 一致（不只看差量包里那几个）
-    if (((Get-ContentHash $dst).Replace('-', '').ToLowerInvariant()) -ne ([string]$targetFiles[$rel].sha256).ToLowerInvariant()) {
+  $want = ''
+  if ($targetFiles.ContainsKey($rel)) { $want = ([string]$targetFiles[$rel].sha256).ToLowerInvariant() }
+  if ($Delta -or $want) {
+    # 有发布清单 files 时只算一次「目标文件」哈希，跟清单里的 sha256 比（不再源+目标各算一遍）
+    if (((Get-ContentHash $dst).Replace('-', '').ToLowerInvariant()) -ne $want) {
       $badFiles += $rel
     } else { $verifiedCount++ }
   } else {

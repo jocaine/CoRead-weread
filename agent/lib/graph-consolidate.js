@@ -14,7 +14,7 @@
  * 纯判定 + 纯图操作：不读写文件（IO 在 index.js），callLLM 由调用方注入。
  */
 
-import { addNode, addEdge, isReachable } from './knowledge-graph.js'
+import { addNode, addEdge, isReachable, cleanBookTitle, cleanBookId } from './knowledge-graph.js'
 import { deriveDescriptions, DESCRIPTION_VERSION } from './retrieval-descriptions.js'
 import { deriveTurnIndex } from './discussion-turn-index.js'
 // groupExcerpts 迁到 lib/discussion-text.js（2026-10：收口三段判定共用同一份段全文渲染），
@@ -45,20 +45,22 @@ export function nextNodeId(now = Date.now()) {
  *
  * @param {Array} entries 分段内的栈条目（{ role, content, selected?, bookTitle?, chapter? }）
  * @param {object} [opts] { bookless?: boolean }
- * @returns {{ book: string, chapter: string }}
+ * @returns {{ book: string, bookId: string, chapter: string }}
  */
 export function segmentBook(entries, opts = {}) {
-  if (opts && opts.bookless) return { book: '', chapter: '' }
+  if (opts && opts.bookless) return { book: '', bookId: '', chapter: '' }
   const list = Array.isArray(entries) ? entries : []
   let book = ''
+  let bookId = ''
   let chapter = ''
   for (const e of list) {
     if (!e || e.role !== 'user') continue
-    if (!book) book = String((e.selected && e.selected.book) || e.bookTitle || '').trim()
+    if (!book) book = cleanBookTitle((e.selected && e.selected.book) || e.bookTitle || '')
+    if (!bookId) bookId = cleanBookId(e.bookId)
     if (!chapter) chapter = String((e.selected && e.selected.chapter) || e.chapter || '').trim()
-    if (book && chapter) break
+    if (book && bookId && chapter) break
   }
-  return { book, chapter }
+  return { book, bookId, chapter }
 }
 
 /**

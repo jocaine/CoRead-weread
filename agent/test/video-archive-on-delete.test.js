@@ -38,7 +38,7 @@ test('视频代读会话不算书：收口出的节点恒无书名，与自由�
   const agent = read('agent/index.js')
   assert.match(agent, /import \{ isBooklessConversation, isVideoConversationKey \} from '\.\/lib\/conversation-ownership\.js'/)
   assert.match(agent, /const bookless = bookKey \? isBooklessConversation\(bookKey\) : false/, '收口是否无书按统一判定，不各自写一遍 isFreeKey')
-  assert.match(agent, /const \{ book, chapter \} = segmentBook\(seg\.entries, \{ bookless \}\)/, '视频会话的节点走同一条无书路径')
+  assert.match(agent, /const \{ book, bookId, chapter \} = segmentBook\(seg\.entries, \{ bookless \}\)/, '视频会话的节点走同一条无书路径（bookId 也随之为空）')
 })
 
 test('删除即收口归档：agent 先收口（无书、写正式图）再清栈清消息，只清到归档指令那一刻', () => {

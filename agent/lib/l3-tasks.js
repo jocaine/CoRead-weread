@@ -42,6 +42,7 @@ export const TASK_LIMITS = {
   verificationTokens: 8192,
   reportTokens: 4096,
   askTokens: 6144,         // 派题：要它读完几个候选的标题+别名、再当场写题，思考更长
+  parallelRequests: 8,     // 每轮最多同时发出的取材调用；排队的课题仍然会跑。
   tokenPerChar: 0.62,      // 与 index.js 的 TOKEN_PER_CHAR 同源（2026-09 实测校准）
   finalLabel: '',          // 终稿事件的标题
   finalShown: true,        // 是否向用户显示终稿
@@ -626,7 +627,7 @@ export async function* runTasksPipeline(deps = {}) {
     hits = [], nodeOf = () => null, parentsOf = () => [],
     relevanceConfirmedIds = [],
     retrievalMatches = [], getTurnIndex,
-    complete, stream, judgeSystem = '', checkStop = () => {}, log = () => ({}),
+    complete, stream, judgeSystem = '', checkStop: pollStop = () => {}, log = () => ({}),
     onEvent = () => {}, onRefusal = null, opts = {},
     // 联网搜索（2026-10-27 接上）：search(验行数组) → Promise<{text, stats}>。
     // 传**函数**而不是字符串，是因为它必须在这里当场发出去，才能跟下面的派题递归同时跑。
@@ -640,9 +641,22 @@ export async function* runTasksPipeline(deps = {}) {
   const emit = (evt) => { try { onEvent(evt) } catch {} }
 
   const lim = { ...TASK_LIMITS, ...(opts || {}) }
+  if (!Number.isSafeInteger(lim.parallelRequests) || lim.parallelRequests < 1) {
+    throw new RangeError('取材并行数必须是正整数')
+  }
   const t0 = Date.now()
   // 只用来记账（stats 里报"探索调用 N 次 / 材料约 N token"），不参与任何拦截
   const spent = { calls: 0, chars: 0 }
+
+  // 外层的停止信号只会被读走一次，任意一枝收到后，其余分支也必须停。
+  let stopError
+  const checkStop = () => {
+    if (stopError) throw stopError
+    try { pollStop() } catch (error) {
+      stopError = error
+      throw error
+    }
+  }
 
   /** 把一次流式调用原样转发出去（R4 / 无命中的普通回复共用）。 */
   async function* relay(messages) {
@@ -733,10 +747,38 @@ export async function* runTasksPipeline(deps = {}) {
   let full = ''
 
   // 2026-10-26：兜底闸已删（用户定：该不该再追只由派题判，不由程序数着花销喊停）。
-  // callOnce 现在只做两件事：记一笔调用数（stats 用）、把调用发出去。
-  const callOnce = async (o) => {
-    spent.calls++
-    return complete(o)
+  // 只在发模型请求时占一个名额。等待上游交付的分支必须让出名额，
+  // 否则几条分支都占着名额等上游，上游就永远发不出请求。
+  let activeRequests = 0
+  const requestQueue = []
+  const callOnce = async (o, countExploration = true) => {
+    checkStop()
+    if (activeRequests < lim.parallelRequests) activeRequests++
+    else await new Promise(resolve => requestQueue.push(resolve))
+    try {
+      checkStop()
+      if (countExploration) spent.calls++
+      const out = await complete(o)
+      checkStop()
+      return out
+    } catch (error) {
+      if (error?.code === 'COREAD_USER_STOPPED') stopError = error
+      throw error
+    } finally {
+      const next = requestQueue.shift()
+      if (next) next() // 把刚释放的名额直接交给排在首位的请求
+      else activeRequests--
+    }
+  }
+
+  const visitTogether = async (branches) => {
+    // 等已启动的各枝收尾，防止停止后还有上一轮的记录继续写入。
+    const results = await Promise.allSettled(branches.map(visit))
+    checkStop()
+    return results.map(result => {
+      if (result.status === 'rejected') throw result.reason
+      return result.value
+    })
   }
 
   const nextKid = (parentKid) => {
@@ -777,6 +819,7 @@ export async function* runTasksPipeline(deps = {}) {
       emit({ type: 'dispatch', kid, depth, ms: Date.now() - t, tasks: [...tasks].map(([k, task]) => ({ kid: k, task, ...(purposes.has(k) ? { purpose: purposes.get(k) } : {}), ...(!task && unusedReasons.has(k) ? { reason: unusedReasons.get(k) } : {}) })), raw: String(out || '').trim().slice(0, 600) })
       return tasks
     } catch (e) {
+      checkStop()
       log(`${kid} 派题失败：${e.message}（这一层不再往下）`)
       emit({ type: 'note', text: `${kid} 派题失败：${e.message}` })
       return new Map()
@@ -795,7 +838,7 @@ export async function* runTasksPipeline(deps = {}) {
     try {
       const merged = buildMergeMessage({ own, kids })
       emit({ type: 'aggregate', kid, depth, message: merged })
-      const out = await complete({
+      const out = await callOnce({
         kind: '课题汇总',
         system: asSystem(judgeSystem, ROLE_MERGE),
         messages: [{ role: 'user', content: merged }],
@@ -804,13 +847,14 @@ export async function* runTasksPipeline(deps = {}) {
         // 正文空时绝不许把思考链当中转记录往上传。
         maxTokens: lim.reportTokens,
         contentOnly: true,
-      })
+      }, false)
       const txt = String(out || '').trim()
       log(`${kid} 汇总：${txt.length} 字（回归层，不流给用户，${((Date.now() - t) / 1000).toFixed(1)}s）`)
       // 汇总也记一条 report 事件，脑图上看得到"这一层往上交了什么"
       emit({ type: 'report', kid, point: '', depth, task: '（回归汇总）', body: txt, refused: false, merged: kids.map((k) => k.kid), ms: Date.now() - t })
       return txt
     } catch (e) {
+      checkStop()
       log(`${kid} 汇总失败：${e.message}（直接把交付往上传）`)
       return own
     }
@@ -909,7 +953,7 @@ export async function* runTasksPipeline(deps = {}) {
     if (!candidates.length) return { kid, summary: own, reports: [mine] }
 
     const tasks = await dispatchDown({ kid, taskText, body: own, candidates, depth })
-    const kids = []
+    const assigned = []
     for (const c of candidates) {
       const t = tasks.get(c.kid)
       if (!t) {
@@ -917,9 +961,19 @@ export async function* runTasksPipeline(deps = {}) {
         emit({ type: 'ask', kid: c.kid, depth: c.depth, skipped: '用不上' })
         continue
       }
+      // 派题调用在等待期间，另一枝可能已经给同一条旧讨论派了题。
+      // 检查和登记之间没有等待，整轮仍只读这条讨论一次。
+      if (expanded.has(c.id)) {
+        const text = `${c.kid} 已由本轮其他分支派题，跳过重复取材`
+        log(text)
+        emit({ type: 'note', text })
+        continue
+      }
       expanded.add(c.id)
-      kids.push(await visit({ ...c, taskText: t }))
+      assigned.push({ ...c, taskText: t })
     }
+    if (!assigned.length) return { kid, summary: own, reports: [mine] }
+    const kids = await visitTogether(assigned)
     const withSummary = kids.filter((k) => k.summary)
     // 孩子全拒/全空：没有可合并的东西，别白跑一次汇总（实测这一跑要 37 秒）
     if (!withSummary.length) {
@@ -936,7 +990,7 @@ export async function* runTasksPipeline(deps = {}) {
   const firstT = noHits
     ? new Map()
     : await dispatchDown({ kid: '当前问题', taskText: '', body: '', candidates: points.map((p) => ({ ...p, depth: 0, askedBy: '' })), depth: 0 })
-  const tops = []
+  const topBranches = []
   for (const p of points) {
     const t = firstT.get(p.kid)
     if (!t) {
@@ -944,10 +998,10 @@ export async function* runTasksPipeline(deps = {}) {
       emit({ type: 'ask', kid: p.kid, depth: 0, skipped: '用不上' })
       continue
     }
-    expanded.add(p.id)
-    tops.push(await visit({ kid: p.kid, id: p.id, point: p.point, aliases: p.aliases, depth: 0, askedBy: '', taskText: t }))
+    topBranches.push({ ...p, depth: 0, askedBy: '', taskText: t })
   }
 
+  const tops = await visitTogether(topBranches)
   const finalReports = tops.filter((x) => x.summary).map((x) => ({ kid: x.kid, task: '', body: x.summary, purpose: dispatchPurposes.get(x.kid) || '' }))
   // 图上亮哪些（2026-10-27 用户定）：**只亮这一轮读过、并且交上了料的节点**——顶层判「用不上」的、
   // 读了材料但交付被拒的都不算（它们这一轮没起作用）。发出时机卡在终稿流式之前：终稿是最后一步，
@@ -963,6 +1017,7 @@ export async function* runTasksPipeline(deps = {}) {
   emit({ type: 'used', nodes: usedIds, hits: usedHits })
   // 派题这条路走完了，回头收搜索那份——它多半在几秒前就回来了（实测 0.3–0.5 秒）。
   const searched = await searchTask
+  checkStop()
   const searchText = String(searched?.text || '')
   if (searched?.stats) {
     const s = searched.stats

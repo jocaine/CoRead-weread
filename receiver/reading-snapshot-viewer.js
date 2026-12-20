@@ -99,6 +99,7 @@
   // 数据来源：每个 source-N 块带 start（在整篇源文里的偏移）和 highlights（块内偏移）。
   // 键 source-N:i = 第 N 段的第 i 处高亮，和讲解块里 [原文] 的 data-hits 序号一一对应。
   const sourceRefs = new Map()
+  let sourceQuoteSeq = 0
   function buildSourceRefs() {
     sourceRefs.clear()
     for (const explanation of result.blocks) {
@@ -184,42 +185,88 @@
     for (const r of valid) { const start = Math.max(0, r.start - context), end = Math.min(text.length, r.end + context); const last = windows.at(-1); if (last && start <= last.end) last.end = Math.max(last.end, end); else windows.push({ start, end }) }
     return windows.map(w => { const edges = [...new Set([w.start, w.end, ...valid.flatMap(r => [Math.max(w.start, r.start), Math.min(w.end, r.end)]).filter(n => n >= w.start && n <= w.end)])].sort((a, b) => a - b); return { before: w.start > 0, after: w.end < text.length, pieces: edges.slice(0, -1).map((start, i) => ({ text: text.slice(start, edges[i + 1]), highlighted: valid.some(r => r.start < edges[i + 1] && r.end > start) })) } })
   }
-  let tipOwner = null, hideTimer = null, activeSourceRanges = []
+  let tipOwner = null, hideTimer = null, activeSourceRanges = [], tipPinned = false
   function clearSourceRangeHits() { for (const el of activeSourceRanges) el.classList.remove('is-active'); activeSourceRanges = [] }
-  function clearTip() { clearTimeout(hideTimer); if (tipOwner) for (const el of document.querySelectorAll('.source-mark.is-source-active')) el.classList.remove('is-source-active'); clearSourceRangeHits(); sourceTip.hidden = true; tipOwner = null }
-  function showTip(mark) {
+  function clearTip() { clearTimeout(hideTimer); if (tipOwner) for (const el of document.querySelectorAll('.source-mark.is-source-active')) el.classList.remove('is-source-active'); clearSourceRangeHits(); sourceTip.hidden = true; tipOwner = null; tipPinned = false }
+  function scheduleTipHide() {
     clearTimeout(hideTimer)
+    if (!tipPinned) hideTimer = setTimeout(clearTip, 160)
+  }
+  function showTip(mark, pin = false) {
+    clearTimeout(hideTimer)
+    if (tipPinned && !pin) return
     const copy = mark.closest('.reading-copy'); const block = copy && result.blocks.find(b => b.id === copy.dataset.block); if (!block) return
-    const source = result.blocks.find(b => b.id === String(block.id).replace('section-', 'source-')) || (block.kind === 'source' ? block : null); if (!source) return
-    const highlights = Array.isArray(source.highlights) ? source.highlights : []
-    if (source === block) { const hit = source.highlights?.[Number(mark.dataset.hit)] || null; const ranges = hit ? [hit] : []; if (!ranges.length) return }
-    const ranges = source === block ? [source.highlights[Number(mark.dataset.hit)]].filter(Boolean) : String(mark.dataset.hits || '').split(',').map(n => highlights[Number(n)]).filter(Boolean)
-    clearTip()
-    if (source !== block) for (const el of [...copy.querySelectorAll('.source-mark')].filter(other => other.dataset.sourceGroup === mark.dataset.sourceGroup)) el.classList.add('is-source-active')
-    // 讲解句标黄的同时，把原文块里对应的那一处、以及原文页全文里对应的那一处点亮（原文页常驻标黄，这里只加亮）。
-    if (source !== block) {
-      const wanted = new Set(String(mark.dataset.hits || '').split(',').filter(Boolean).map(n => source.id + ':' + n))
-      activeSourceRanges = [...document.querySelectorAll('#reading-document .source-hit[data-hit-refs], #source-reader-content .source-used')].filter(el => el.classList.contains('source-used')
-        ? String(el.dataset.refs || '').split(',').some(k => wanted.has(k)) : wanted.has(String(el.dataset.hitRefs || '')))
-      for (const el of activeSourceRanges) el.classList.add('is-active')
+    if (tipOwner?.closest('.reading-copy') === copy && tipOwner.dataset.sourceGroup === mark.dataset.sourceGroup) {
+      tipPinned ||= pin
+      return
     }
-    if (source !== block) tipOwner = mark
-    const excerpts = sourcePreviewParts(source.text, ranges); const context = excerpts.some(e => e.pieces.some(p => !p.highlighted))
+    const source = result.blocks.find(b => b.id === String(block.id).replace('section-', 'source-'))
+    if (!source) return
+    const hits = mark.dataset.hits.split(',')
+    const ranges = hits.map(n => source.highlights?.[Number(n)]).filter(Boolean)
+    const excerpts = sourcePreviewParts(source.text, ranges)
+    if (!excerpts.length) return
+    clearTip()
+    tipOwner = mark; tipPinned = pin
+    const marks = [...copy.querySelectorAll('.source-mark')].filter(other => other.dataset.sourceGroup === mark.dataset.sourceGroup)
+    for (const el of marks) el.classList.add('is-source-active')
+    // 讲解句标黄的同时，把原文块里对应的那一处、以及原文页全文里对应的那一处点亮（原文页常驻标黄，这里只加亮）。
+    const wanted = new Set(hits.map(n => source.id + ':' + n))
+    activeSourceRanges = [...document.querySelectorAll('#reading-document .source-hit[data-hit-refs], #source-reader-content .source-used')].filter(el => el.classList.contains('source-used')
+      ? el.dataset.refs.split(',').some(k => wanted.has(k)) : wanted.has(el.dataset.hitRefs))
+    for (const el of activeSourceRanges) el.classList.add('is-active')
+    const context = excerpts.some(e => e.pieces.some(p => !p.highlighted))
     sourceTip.replaceChildren(make('p', 'source-preview-title', isVideo ? '这句讲解对应的字幕' : '这句讲解对应的原文'), make('p', 'source-preview-explanation', '黄色标出与这句讲解对应的内容。' + (context ? '其余文字是前后文。' : '')))
+    const actions = make('div', 'source-preview-actions')
+    const target = activeSourceRanges.find(el => el.classList.contains('source-used'))
+    if (target) {
+      target.id ||= 'quote-' + ++sourceQuoteSeq
+      const jump = make('a', '', '在' + SRC + '中定位')
+      jump.href = '#' + target.id
+      jump.addEventListener('click', event => {
+        event.preventDefault()
+        showPage('reader')
+        const scroll = $('source-reader-scroll')
+        const line = target.getClientRects()[0]
+        if (line) {
+          const top = scroll.scrollTop + line.top - scroll.getBoundingClientRect().top - scroll.clientHeight / 3
+          scroll.scrollTo({ top, behavior: 'instant' })
+        }
+      })
+      actions.append(jump)
+    }
+    const originalUrl = safeUrl(result.reading?.url)
+    if (originalUrl) {
+      const link = make('a', '', isVideo ? '打开原视频' : '打开原出处')
+      link.href = originalUrl; link.target = '_blank'; link.rel = 'noopener noreferrer'
+      actions.append(link)
+    }
+    if (actions.childElementCount) sourceTip.append(actions)
     for (const excerpt of excerpts) { const p = make('p', 'source-preview-copy'); if (excerpt.before) p.append(document.createTextNode('…')); for (const piece of excerpt.pieces) p.append(piece.highlighted ? make('mark', '', piece.text) : document.createTextNode(piece.text)); if (excerpt.after) p.append(document.createTextNode('…')); sourceTip.append(p) }
     sourceTip.hidden = false
-    const box = mark.getBoundingClientRect(); const tw = sourceTip.offsetWidth, th = sourceTip.offsetHeight
-    let left = Math.min(innerWidth - tw - 12, Math.max(12, box.left)); let top = box.bottom + 8; if (top + th > innerHeight - 12) top = Math.max(12, box.top - th - 8)
-    sourceTip.style.left = left + 'px'; sourceTip.style.top = top + 'px'
+    if (!placeSourcePopover(sourceTip, marks)) return clearTip()
+    revealSourceHighlight(sourceTip)
   }
   document.addEventListener('pointerover', event => { const mark = event.target.closest?.('.source-mark'); if (mark) { clearTimeout(hideTimer); showTip(mark); return } const cite = event.target.closest?.('.source-cite'); if (cite) showCiteTip(cite) })
-  document.addEventListener('pointerout', event => { if (event.target.closest?.('.source-mark') && !event.relatedTarget?.closest?.('.source-mark')) { clearTimeout(hideTimer); hideTimer = setTimeout(clearTip, 160) } if (event.target.closest?.('.source-cite') && !event.relatedTarget?.closest?.('.source-cite')) hideCiteTip() })
+  document.addEventListener('pointerout', event => { if (event.target.closest?.('.source-mark') && !event.relatedTarget?.closest?.('.source-mark')) scheduleTipHide(); if (event.target.closest?.('.source-cite') && !event.relatedTarget?.closest?.('.source-cite')) hideCiteTip() })
   document.addEventListener('focusin', event => { const mark = event.target.closest?.('.source-mark'); if (mark) showTip(mark); const cite = event.target.closest?.('.source-cite'); if (cite) showCiteTip(cite) })
-  document.addEventListener('focusout', event => { if (event.target.closest?.('.source-mark')) { clearTimeout(hideTimer); hideTimer = setTimeout(clearTip, 160) } if (event.target.closest?.('.source-cite')) hideCiteTip() })
-  document.addEventListener('click', event => { const mark = event.target.closest?.('.source-mark'); if (mark) { showTip(mark); return } const cite = event.target.closest?.('button.cite'); if (cite) jumpToSource(Number(cite.dataset.n)) })
-  document.addEventListener('keydown', event => { if (event.key === 'Escape') { clearTip(); closeToc(true) } const mark = event.target.closest?.('.source-mark'); if (mark && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); showTip(mark) } })
-  sourceTip.addEventListener('pointerenter', () => clearTimeout(hideTimer)); sourceTip.addEventListener('pointerleave', () => { hideTimer = setTimeout(clearTip, 160) })
-  document.addEventListener('scroll', clearTip, true); window.addEventListener('resize', () => { closeToc(); clearTip() })
+  document.addEventListener('focusout', event => { if (event.target.closest?.('.source-mark')) scheduleTipHide(); if (event.target.closest?.('.source-cite')) hideCiteTip() })
+  document.addEventListener('click', event => { const mark = event.target.closest?.('.source-mark'); if (mark) { showTip(mark, true); return } const cite = event.target.closest?.('button.cite'); if (cite) jumpToSource(Number(cite.dataset.n)) })
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') {
+      if (sourceTip.contains(event.target)) tipOwner?.focus({ preventScroll: true })
+      clearTip(); closeToc(true)
+    }
+    const mark = event.target.closest?.('.source-mark')
+    if (mark && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault()
+      showTip(mark, true)
+      sourceTip.querySelector('a')?.focus({ preventScroll: true })
+    }
+  })
+  sourceTip.addEventListener('pointerenter', () => clearTimeout(hideTimer)); sourceTip.addEventListener('pointerleave', scheduleTipHide)
+  document.addEventListener('scroll', event => { if (!sourceTip.contains(event.target)) clearTip() }, true)
+  window.addEventListener('resize', () => { closeToc(); clearTip() })
 
   // ── 原文页反向交互：原文页里常驻标黄的范围，悬停/点击/聚焦时显示引用它的讲解句，可一键跳回 ──
   const refTip = make('div', 'source-preview source-ref-preview'); refTip.id = 'reading-explanation-preview'; refTip.setAttribute('role', 'dialog'); refTip.setAttribute('aria-label', '这段原文对应的讲解'); refTip.hidden = true; document.body.append(refTip)
@@ -291,7 +338,10 @@
     const wrapper = make('div', 'annotatable-block'); const copy = make('div', 'reading-copy'); copy.dataset.block = block.id
     if (block.kind === 'explanation' && typeof block.html === 'string') copy.innerHTML = block.html; else copy.textContent = String(block.text || '')
     if (block.kind === 'source') decorateSourceAnnotations(copy, block)
-    if (block.kind === 'explanation') { const source = result.blocks.find(b => b.id === String(block.id).replace('section-', 'source-')); if (String(block.id).startsWith('section-') && source && source.highlights?.length) decorateSourceMarks(copy, block); if (String(block.id).startsWith('section-')) decorateCitations(copy) }
+    if (block.kind === 'explanation') {
+      decorateSourceMarks(copy, block)
+      if (String(block.id).startsWith('section-')) decorateCitations(copy)
+    }
     wrapper.append(copy); return wrapper
   }
   function paragraph(text, className = '') { return make('p', className, text) }

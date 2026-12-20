@@ -1,4 +1,4 @@
-import { placeSourcePopover } from './source-popover-position.js'
+import { placeSourcePopover, revealSourceHighlight } from './source-popover-position.js'
 import { sentenceSourceAnchors, sourcePreviewParts, sourceReferenceCopy } from './reading-source-preview.js'
 import { confirmReadingDelete } from './reading-delete.js'
 import { noteInBlock, notesInReadingOrder, emphasisHtml, tocEntries } from './guided-reading-model.js'
@@ -266,6 +266,7 @@ async function runDocAction(action) {
       const label = format === 'html' ? '网页版 HTML' : 'PDF'
       let targetQq = ''
       if (action === 'send-pdf' || action === 'send-html') {
+        if (result.reading?.scope !== '整个视频') return
         const input = window.prompt('输入对方的 QQ 号，把这份' + label + '发给对方：', '')
         if (input == null) return
         targetQq = String(input).trim()
@@ -558,6 +559,7 @@ function showSourcePreview(mark, block) {
   const tools = mark.closest?.('.annotatable-block')?.querySelectorAll('.sec-tools button') || []
   const avoid = [...tools].map(button => button.getBoundingClientRect()).filter(rect => rect.width > 0 && rect.height > 0)
   if (!placeSourcePopover(sourceTip, activeSourceMarks, { avoid, placement: 'left' })) clearSourceHits()
+  else revealSourceHighlight(sourceTip)
 }
 sourceTip.addEventListener('pointerenter', () => {
   clearTimeout(sourceTipTimer); sourceTipTimer = null
@@ -889,6 +891,7 @@ function render() {
   head.append(make('h1', '', result.title), metaRow)
   article.append(head)
   if (docMenuBtn) docMenuBtn.hidden = false
+  for (const item of docMenu?.querySelectorAll('[data-action="send-pdf"], [data-action="send-html"]') || []) item.hidden = !isVideo
 
   // ── 说明：目的 / 篇幅 / 覆盖，三行灰字，不做成卡片 ─────────────────────
   const purpose = String(result.reading.intent || '').trim()

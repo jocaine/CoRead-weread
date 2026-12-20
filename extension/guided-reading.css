@@ -162,6 +162,7 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
   cursor: pointer;
 }
 .doc-menu button:hover { background: var(--fill-1); }
+.doc-menu button[hidden] { display: none; }
 .doc-menu button.danger { color: var(--danger); }
 .doc-menu button:disabled { opacity: .5; cursor: default; }
 
@@ -538,8 +539,8 @@ h2 {
   /* 内容之上，但低于顶栏(20)、目录/菜单(40+)和选区浮钮(10000)。
      段尾操作行 .sec-tools 取 11，正好压在浮窗之上，按钮不会被浮窗盖住。 */
   position: fixed; z-index: 10;
-  width: min(420px, calc(100vw - 24px));
-  max-height: min(360px, calc(100vh - 24px));
+  width: min(560px, calc(100vw - 24px));
+  max-height: min(480px, calc(100vh - 24px));
   overflow: auto; overscroll-behavior: contain;
   box-sizing: border-box; padding: 16px;
   border: 1px solid var(--hairline); border-radius: 12px;
@@ -555,6 +556,18 @@ h2 {
 .source-preview-copy { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .source-preview-copy + .source-preview-copy { margin-top: 12px; }
 .source-preview mark { background: var(--source-band-active); color: inherit; border-radius: 4px; }
+.source-preview-actions { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0 0 12px; }
+.source-preview-actions a { color: var(--accent-text); font-size: 13px; text-decoration: underline; }
+.snapshot-source-link, .snapshot-source-quote { scroll-margin-top: calc(var(--topbar-h) + 16px); }
+.snapshot-source-link { color: inherit; text-underline-offset: .16em; }
+.snapshot-source-link mark { color: inherit; background: var(--source-band-active, #ffeb95); }
+.snapshot-source-quote:not(:target) > div { display: none; }
+.snapshot-source-quote > div {
+  margin: 12px 0 16px; padding: 12px 16px;
+  border-radius: 8px; border: 1px solid var(--hairline); background: var(--source-popup-surface);
+}
+.snapshot-source-quote blockquote { margin: 8px 0; }
+.snapshot-source-quote a { font-size: 13px; color: var(--accent-text); }
 @media (prefers-reduced-transparency: reduce) {
   .source-preview { background: var(--canvas); backdrop-filter: none; -webkit-backdrop-filter: none; }
 }

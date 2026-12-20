@@ -10,7 +10,7 @@ function snapshot() {
     id: 1, title: '测试笔记', createdAt: 1000, conversation: 'video_xhs_test', reading,
     blocks: [
       { id: 'intro', kind: 'explanation', title: '引入', text: '导语', markdown: '导语' },
-      { id: 'section-0', kind: 'explanation', title: '第一段', text: '这句判断有原文依据[原文]。', markdown: '这句判断有原文依据[原文]。', mode: 'pass' },
+      { id: 'section-0', kind: 'explanation', title: '第一段', text: '甲 & 乙，这句判断有原文依据[原文]。', markdown: '甲 & 乙，这句**判断**有原文依据[原文]。', mode: 'pass' },
       { id: 'source-0', kind: 'source', title: '第一段', text: '第一句原文。', start: 0, end: 6, highlights: [{ start: 0, end: 6 }] },
       { id: 'section-1', kind: 'explanation', title: '第二段', text: '另一句判断[原文]。', markdown: '另一句判断[原文]。', mode: 'pass' },
       { id: 'source-1', kind: 'source', title: '第二段', text: '第三句原文。', start: 12, end: 18, highlights: [{ start: 0, end: 6 }] },
@@ -40,4 +40,18 @@ test('快照：原文全文和每段的 highlights 都写进内嵌数据，供�
   assert.equal(data.result.reading.sourceText, '第一句原文。第二句原文。第三句原文。')
   assert.deepEqual(data.result.blocks.find(b => b.id === 'source-1').highlights, [{ start: 0, end: 6 }])
   assert.equal(data.result.blocks.find(b => b.id === 'source-1').start, 12)
+})
+
+test('快照：有可点击的原出处，脚本被禁用时静态正文也保留该链接', () => {
+  const html = snapshot()
+  assert.match(html, /<a class="source-link" href="https:\/\/example\.com\/n\/1"[^>]*>打开原出处<\/a>/)
+})
+
+test('手机预览禁用脚本时，黄线是原生链接，点每句都能打开各自的原句', () => {
+  const article = snapshot().match(/<article id="reading-document">([\s\S]*?)<\/article>/)?.[1] || ''
+  assert.doesNotMatch(article, /\[原文\]/)
+  assert.match(article, /href="#source-quote-0-0"><mark>甲 &amp; 乙，这句<strong>判断<\/strong>有原文依据。<\/mark><\/a>/)
+  assert.match(article, /id="source-quote-0-0"><div>.*?<blockquote class="source-preview-copy">第一句原文。<\/blockquote><a href="#source-quote-0-0-link">回到讲解<\/a>/)
+  assert.match(article, /href="#source-quote-1-0"><mark>另一句判断。<\/mark>/)
+  assert.match(article, /id="source-quote-1-0"><div>.*?<blockquote class="source-preview-copy">第三句原文。<\/blockquote>/)
 })

@@ -2,7 +2,7 @@
 // avoid：调用方额外要求让开的矩形（例如卡片上的「添加到对话」按钮）——浮窗在地理上
 // 盖住按钮时，按钮就点不到了，所以优先选一个既不压讲解、也不压按钮的位置。
 // placement='left'：结果卡/代读页优先把浮窗放整句左边，不上下翻面挡住正文或卡片操作；
-// 左边空间够就收窄浮窗（内部可滚动）放左侧。左边放不下可读宽度（窄窗、分屏、嵌在书页里）时
+// 左边空间够就放左侧。左边放不下可读宽度（窄窗、分屏、嵌在书页里）时
 // 不能直接不弹——回落到下方/上方等候选，仍优先避开 avoid 里的按钮。
 export function sourcePopoverBox(rects, size, viewport, { margin = 12, gap = 12, minHeight = 72, avoid = [], placement = null } = {}) {
   const { width: vw, height: vh } = viewport
@@ -16,17 +16,11 @@ export function sourcePopoverBox(rects, size, viewport, { margin = 12, gap = 12,
     bottom: Math.min(vh - margin, Math.max(...visible.map(r => r.bottom))),
   }
   const width = Math.min(size.width, vw - 2 * margin)
-  const height = Math.min(size.height, 360, vh - 2 * margin)
+  const maxHeight = Math.min(480, vh - 2 * margin)
+  const height = Math.min(size.height, maxHeight)
+  const minWidth = Math.min(320, width)
   if (!(width > 0 && height > 0)) return null
   const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n))
-  if (placement === 'left') {
-    const available = a.left - margin - gap
-    const w = Math.min(width, available)
-    if (w >= Math.min(160, width)) {
-      return { side: 'left', left: a.left - gap - w, top: clamp(a.top, margin, vh - margin - height),
-        width: w, height, maxHeight: Math.min(360, vh - 2 * margin) }
-    }
-  }
   const left = clamp(a.left, margin, vw - margin - width)
   const below = vh - margin - a.bottom - gap
   const above = a.top - gap - margin
@@ -40,13 +34,15 @@ export function sourcePopoverBox(rects, size, viewport, { margin = 12, gap = 12,
   const sideBox = side => {
     const w = Math.min(width, side.available)
     return { side: side.side, left: side.side === 'right' ? a.right + gap : a.left - gap - w,
-      top: clamp(a.top, margin, vh - margin - height), width: w, height, maxHeight: Math.min(360, vh - 2 * margin) }
+      top: clamp(a.top, margin, vh - margin - height), width: w, height, maxHeight }
   }
   // 按原来的偏好顺序列出候选位置；有 avoid 时取第一个不压它的候选，没有就退回第一个（原行为）。
   const boxes = []
+  const leftSide = sides.find(side => side.side === 'left')
+  if (placement === 'left' && leftSide.available >= minWidth) boxes.push(sideBox(leftSide))
   if (below >= height) boxes.push(vertical('below', below))
   if (above >= height) boxes.push(vertical('above', above))
-  for (const side of sides) if (side.available >= Math.min(240, width)) boxes.push(sideBox(side))
+  for (const side of sides) if (side.available >= minWidth && !(placement === 'left' && side === leftSide)) boxes.push(sideBox(side))
   // 空间不足就缩短浮窗，在窗内滚动；绝不把它夹回讲解文字上。
   const min = Math.min(minHeight, height)
   const available = [{ side: 'below', space: below }, { side: 'above', space: above }].sort((x, y) => y.space - x.space)
@@ -60,8 +56,8 @@ export function sourcePopoverBox(rects, size, viewport, { margin = 12, gap = 12,
 export function placeSourcePopover(tip, anchors, { avoid = [], placement = null } = {}) {
   const win = tip.ownerDocument.defaultView
   const viewport = { width: win.innerWidth, height: win.innerHeight }
-  tip.style.width = Math.min(420, viewport.width - 24) + 'px'
-  tip.style.maxHeight = Math.min(360, viewport.height - 24) + 'px'
+  tip.style.width = Math.min(560, viewport.width - 24) + 'px'
+  tip.style.maxHeight = Math.min(480, viewport.height - 24) + 'px'
   const rects = anchors.flatMap(a => [...a.getClientRects()])
   const box = sourcePopoverBox(rects, tip.getBoundingClientRect(), viewport, { avoid, placement })
   if (!box) return false
@@ -73,4 +69,17 @@ export function placeSourcePopover(tip, anchors, { avoid = [], placement = null 
     : Math.min(box.top, viewport.height - 12 - actual.height)) + 'px'
   tip.dataset.side = box.side
   return true
+}
+
+export function revealSourceHighlight(tip) {
+  tip.scrollTop = 0
+  const mark = tip.querySelector('mark')
+  if (!mark || tip.scrollHeight <= tip.clientHeight) return
+  const firstLine = mark.getClientRects()[0]
+  if (!firstLine) return
+  const top = tip.getBoundingClientRect().top + tip.clientTop
+  const offset = firstLine.top - top
+  if (offset + firstLine.height > tip.clientHeight) {
+    tip.scrollTop = offset - (tip.clientHeight - firstLine.height) / 2
+  }
 }
