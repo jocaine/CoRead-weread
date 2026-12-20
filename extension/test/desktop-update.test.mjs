@@ -76,7 +76,7 @@ test('设置页的下载控件和 setup.js 引用的 id 对得上', () => {
 })
 
 test('extensionReleaseUrl 按扩展版本取配套清单，版本号不合法直接拒绝', () => {
-  assert.equal(extensionReleaseUrl('2.0.2'), 'https://coread.oss-cn-beijing.aliyuncs.com/releases/extensions/2.0.2.json')
+  assert.equal(extensionReleaseUrl('2.0.2'), 'https://coread-real.oss-cn-beijing.aliyuncs.com/releases/extensions/2.0.2.json')
   assert.throws(() => extensionReleaseUrl('../latest'), /扩展版本号/)
   assert.throws(() => extensionReleaseUrl(''), /扩展版本号/)
 })
@@ -140,7 +140,7 @@ test('fetchDesktopRelease 遇到缺签名、坏签名、被改过的清单都拒
 })
 
 test('packageManifestUrl 按版本给出 update.ps1 要验签的安装包清单地址', () => {
-  assert.equal(packageManifestUrl('2.0.4'), 'https://coread.oss-cn-beijing.aliyuncs.com/releases/packages/2.0.4.json')
+  assert.equal(packageManifestUrl('2.0.4'), 'https://coread-real.oss-cn-beijing.aliyuncs.com/releases/packages/2.0.4.json')
   assert.throws(() => packageManifestUrl('../latest'), /版本号/)
 })
 

@@ -30,7 +30,7 @@ param(
   # 核对与替换都改走「目标文件清单 files」（signed packages 清单里）；不带 -Delta 就是原来的完整便携包。
   [switch]$Delta,
   # 测试时指向本地模拟发布源；正式使用保持默认（签名仍须由内置公钥验证，换源不能伪造官方包）。
-  [string]$ReleaseBase = 'https://coread.oss-cn-beijing.aliyuncs.com/releases/'
+  [string]$ReleaseBase = 'https://coread-real.oss-cn-beijing.aliyuncs.com/releases/'
 )
 
 $ErrorActionPreference = 'Stop'

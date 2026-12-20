@@ -66,10 +66,10 @@ git push origin main --tags
 用户侧的版本检查和安装包下载都走这里，不再访问 GitHub：
 
 ```
-https://coread.oss-cn-beijing.aliyuncs.com/releases/latest.json
-https://coread.oss-cn-beijing.aliyuncs.com/releases/extensions/<扩展版本>.json
-https://coread.oss-cn-beijing.aliyuncs.com/releases/packages/<后台版本>.json
-https://coread.oss-cn-beijing.aliyuncs.com/releases/CoRead-<后台版本>-portable.zip
+https://coread-real.oss-cn-beijing.aliyuncs.com/releases/latest.json
+https://coread-real.oss-cn-beijing.aliyuncs.com/releases/extensions/<扩展版本>.json
+https://coread-real.oss-cn-beijing.aliyuncs.com/releases/packages/<后台版本>.json
+https://coread-real.oss-cn-beijing.aliyuncs.com/releases/CoRead-<后台版本>-portable.zip
 ```
 
 **发布签名（2026-12 起，发版必须）**：每份清单旁边都有一份同名 `.sig`（base64 的 RSA-4096 / SHA-256 签名，签的是清单原始文本）。扩展内置公钥（`extension/release-public-key.js`），下载前先验证 `extensions/<版本>.json.sig`；`update.ps1` 内置公钥（`release-public-key.xml`），解压前用 `packages/<后台版本>.json.sig` 验签，再核对 zip 的大小与 SHA-256，任何一步不过都拒绝更新。
@@ -80,7 +80,7 @@ https://coread.oss-cn-beijing.aliyuncs.com/releases/CoRead-<后台版本>-portab
 - 同一个扩展版本以后又配了更新的 Windows 程序时，会覆盖它那份 `extensions/<扩展版本>.json`；别的扩展版本各自的清单不动。
 - 上传脚本：`installer/publish/index.mjs`（CI 里先 `npm ci --prefix installer/publish`）。它只在发版时用，不进用户包。
 - 本地验证清单生成（不上传）：`node installer/publish/index.mjs --dry-run`。
-- 需要的 GitHub Repository Secrets：`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_BUCKET`（`coread`）、`OSS_REGION`（`cn-beijing` 或 `oss-cn-beijing`）、`RELEASE_SIGNING_PRIVATE_KEY`（发布签名私钥 PEM）。
+- 需要的 GitHub Repository Secrets：`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_BUCKET`（`coread-real`）、`OSS_REGION`（`cn-beijing` 或 `oss-cn-beijing`）、`RELEASE_SIGNING_PRIVATE_KEY`（发布签名私钥 PEM）。
 - Bucket 必须是**公共读**，否则扩展读到 403。
 - 换域名/换存储时，要同步改 `extension/desktop-update.js` 里的下载源和 `extension/manifest.json` 的 `host_permissions`。
 

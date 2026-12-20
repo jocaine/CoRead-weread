@@ -22,7 +22,7 @@
 
 param(
   [Parameter(Mandatory = $true)][string]$Root,
-  [string]$ReleaseBase = 'https://coread.oss-cn-beijing.aliyuncs.com/releases/',
+  [string]$ReleaseBase = 'https://coread-real.oss-cn-beijing.aliyuncs.com/releases/',
   [switch]$CheckOnly,
   [switch]$Silent,
   [string]$DownloadDir = ''

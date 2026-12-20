@@ -11,7 +11,7 @@
 // 只认 latest.json 的旧版扩展（2.0.1 及更早）仍由 latest.json 得到最新 Windows 程序。
 import { verifyReleaseSignature, signatureUrlFor } from './release-verify.js'
 
-const releaseBase = 'https://coread.oss-cn-beijing.aliyuncs.com/releases/'
+const releaseBase = 'https://coread-real.oss-cn-beijing.aliyuncs.com/releases/'
 const versionPattern = /^\d+\.\d+\.\d+$/
 const sha256Pattern = /^[0-9a-f]{64}$/
 

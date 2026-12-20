@@ -1,5 +1,9 @@
 export const extensionReleaseNotes = [
   {
+    version: '2.0.7',
+    changes: ['下载与检查更新的发布源切换到新地址（coread-real 桶）；配套 Windows 程序 2.0.16。'],
+  },
+  {
     version: '2.0.6',
     changes: ['阅读器、会意图、引导阅读与阅读内容导出等处若干改进与修复；配套 Windows 程序 2.0.14 起更新更快。'],
   },

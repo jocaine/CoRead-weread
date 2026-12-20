@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CoRead — AI 共读",
-  "version": "2.0.6",
+  "version": "2.0.7",
   "description": "微信读书划线共读、框选与划词翻译、PDF 阅读器；需配合 CoRead 本机服务使用",
   "minimum_chrome_version": "116",
   "icons": {
@@ -29,7 +29,7 @@
     "https://*.douyinpic.com/*",
     "https://*.xhscdn.com/*",
     "http://127.0.0.1:7239/*",
-    "https://coread.oss-cn-beijing.aliyuncs.com/*"
+    "https://coread-real.oss-cn-beijing.aliyuncs.com/*"
   ],
   "background": {
     "service_worker": "service_worker.js",
