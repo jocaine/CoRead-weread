@@ -377,7 +377,7 @@ foreach ($f in $userScripts) {
 # receiver 的程序文件放 internal\receiver（与 agent 同级：lib/paths.js 靠这个同级关系定位包根）
 $recvOut = Join-Path $internal 'receiver'
 New-Item -ItemType Directory -Path $recvOut -Force | Out-Null
-foreach ($f in @('index.js', 'package.json', 'graph-data.js', 'guide-book.js', 'qq-bridge.js', 'qq-napcat.js', 'qq-host.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js')) {
+foreach ($f in @('index.js', 'package.json', 'graph-data.js', 'guide-book.js', 'qq-bridge.js', 'qq-napcat.js', 'qq-host.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js', 'qq-conversation-guard.js')) {
   $p = Join-Path $repo "receiver\$f"
   if (Test-Path $p) { Copy-Item $p $recvOut }
 }
@@ -385,7 +385,7 @@ foreach ($f in @('index.js', 'package.json', 'graph-data.js', 'guide-book.js', '
 # receiver\index.js 开头 import './guide-book.js'，那个文件没进包时，Node 直接
 # ERR_MODULE_NOT_FOUND —— 用户看到的是"双击没反应"，而打包脚本一路绿灯（$need 里没它）。
 # 所以这里不靠人记：receiver\ 下**每个** .js 都必须在上面这份名单里。
-$recvList = @('index.js', 'graph-data.js', 'guide-book.js', 'qq-bridge.js', 'qq-napcat.js', 'qq-host.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js')
+$recvList = @('index.js', 'graph-data.js', 'guide-book.js', 'qq-bridge.js', 'qq-napcat.js', 'qq-host.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js', 'qq-conversation-guard.js')
 # 第三方纯 JS 运行库（Markdown 解析）随 receiver 一起进包；不靠系统有 node_modules。
 if (Test-Path (Join-Path $repo 'receiver\vendor')) { Copy-Item (Join-Path $repo 'receiver\vendor') $recvOut -Recurse -Force }
 $recvStray = @(Get-ChildItem (Join-Path $repo 'receiver') -Filter *.js -File -EA SilentlyContinue |
@@ -767,6 +767,7 @@ $need = @(
   'internal\receiver\reading-export.js',
   'internal\receiver\reading-snapshot-viewer.js',
   'internal\receiver\qq-autoshare.js',
+  'internal\receiver\qq-conversation-guard.js',
   'internal\receiver\vendor\marked.umd.cjs',
   # 数据目录（程序运行时往这里写；空壳随包分发，2026-10 重构后数据在包根 data\）
   # 注意：**只有空目录才会在 zip 里有条目**。有内容的目录不会单独出现，
