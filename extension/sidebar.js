@@ -10301,18 +10301,109 @@ function fillApiForm(cfg) {
   })
 }
 
-/** 翻译与识图页签只显示「自己填的覆盖项」；空着 = 沿用对话模型。 */
+// 用现有选项作为数据源，菜单和地址预设共用视觉样式。
+function installSpeechMenu(select, label) {
+  const box = document.createElement('div')
+  box.className = 'speech-menu'
+  const trigger = document.createElement('button')
+  trigger.type = 'button'
+  trigger.id = select.id + '-trigger'
+  trigger.setAttribute('aria-haspopup','listbox')
+  trigger.setAttribute('aria-expanded','false')
+  const pop = document.createElement('div')
+  pop.id = select.id + '-options'
+  pop.className = 'api-combo-pop'
+  pop.setAttribute('role','listbox')
+  pop.setAttribute('aria-label',label)
+  trigger.setAttribute('aria-controls',pop.id)
+  pop.hidden = true
+  select.before(box)
+  box.append(trigger,pop)
+  select.labels[0]?.setAttribute('for',trigger.id)
+  select.classList.add('speech-menu-source')
+  function sync() {
+    box.hidden = select.hidden
+    trigger.textContent = select.selectedOptions[0]?.textContent || ''
+    trigger.setAttribute('aria-label',label+'，'+trigger.textContent)
+  }
+  function close() {
+    pop.hidden = true
+    trigger.setAttribute('aria-expanded','false')
+  }
+  function open() {
+    pop.replaceChildren()
+    for (const option of select.options) {
+      const item = document.createElement('button')
+      item.type = 'button'
+      item.className = 'api-combo-item' + (option.selected ? ' on' : '')
+      item.setAttribute('role','option')
+      item.setAttribute('aria-selected',String(option.selected))
+      item.textContent = option.textContent
+      item.onclick = () => {
+        close()
+        trigger.focus()
+        if (select.value === option.value) return
+        select.value = option.value
+        sync()
+        for (const event of ['input','change']) select.dispatchEvent(new Event(event,{bubbles:true}))
+      }
+      pop.append(item)
+    }
+    pop.hidden = false
+    trigger.setAttribute('aria-expanded','true')
+    const bounds = box.getBoundingClientRect()
+    const panel = box.closest('.api-panel').getBoundingClientRect()
+    const below = panel.bottom - bounds.bottom - (box.closest('#api-tts-page') ? 66 : 8)
+    const above = bounds.top - panel.top - 8
+    const up = below < pop.scrollHeight + 8 && above > below
+    pop.classList.toggle('up',up)
+    pop.style.maxHeight = Math.max(64,up ? above : below) + 'px'
+    pop.querySelector('.on')?.focus({preventScroll:true})
+  }
+  trigger.onclick = () => pop.hidden ? open() : close()
+  box.addEventListener('keydown',event=>{
+    const key = event.key
+    if (key === 'Escape' && !pop.hidden) {
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+      trigger.focus()
+    } else if (['ArrowUp','ArrowDown','Home','End'].includes(key)) {
+      event.preventDefault()
+      if (pop.hidden) return open()
+      const items = [...pop.children]
+      const next = items.indexOf(document.activeElement) + (key === 'ArrowUp' ? -1 : 1)
+      items[key === 'Home' ? 0 : key === 'End' ? items.length-1 : (next+items.length)%items.length].focus()
+    }
+  })
+  box.addEventListener('focusout',e=>{ if (!box.contains(e.relatedTarget)) close() })
+  document.addEventListener('pointerdown',e=>{ if (!box.contains(e.target)) close() })
+  select.addEventListener('change',sync)
+  new MutationObserver(sync).observe(select,{childList:true,subtree:true,attributes:true,attributeFilter:['hidden']})
+  select.syncMenu = sync
+  sync()
+}
+installSpeechMenu(document.getElementById('tts-type'),'服务')
+installSpeechMenu(document.getElementById('tts-filter'),'筛选音色')
+
+
 function renderModelSource(id) {
   const follow = document.getElementById(id+'-follow').checked
   document.getElementById(id+'-linked').hidden = !follow
   document.getElementById(id+'-separate').hidden = follow
-  if (id === 'tts') voiceField('advanced').hidden = follow
+  const unsupported = follow && document.getElementById(id+'-follow').dataset.supported === 'false'
+  document.getElementById(id+'-save-btn').disabled = unsupported
+  if (id === 'tts') {
+    voiceField('advanced').hidden = follow
+    voiceField('preview-btn').disabled = unsupported
+    voiceField('model-picker').hidden = unsupported
+  }
 }
 function fillModelSource(id,cfg) {
   const follow = document.getElementById(id+'-follow')
   const enabled = typeof cfg?.[id]?.followChat === 'boolean'
-  follow.disabled = !enabled
-  follow.title = enabled ? '' : '请更新并重启本机程序'
+  follow.dataset.supported = String(enabled)
+  document.getElementById(id+'-source-note').hidden = enabled
   document.getElementById(id+'-independent').checked = !cfg?.[id]?.followChat
   follow.checked = !!cfg?.[id]?.followChat
   document.getElementById(id+'-linked-host').textContent = voiceHost(cfg?.apiBase) || '尚未配置'
@@ -10322,6 +10413,16 @@ function fillModelSource(id,cfg) {
 for (const id of ['tts','vision']) {
   document.getElementById(id+'-source')?.addEventListener('change',()=>{
     renderModelSource(id)
+    const input = document.getElementById(id+'-follow')
+    if (input.checked && input.dataset.supported === 'false') {
+      fetchApiConfig().then(cfg=>{
+        if (typeof cfg?.[id]?.followChat !== 'boolean' || !input.checked) return
+        input.dataset.supported = 'true'
+        document.getElementById(id+'-source-note').hidden = true
+        renderModelSource(id)
+        if (id === 'tts') scheduleVoices()
+      })
+    }
     if (id !== 'tts') return
     const field = voiceField('speaker')
     const follow = voiceField('follow').checked
@@ -10329,7 +10430,7 @@ for (const id of ['tts','vision']) {
     field.value = field.dataset[follow ? 'follow' : 'independent'] || ''
     voiceField('picker').open = false
     voiceField('search').value = ''
-    scheduleVoices()
+    if (!voiceField('model-picker').hidden) scheduleVoices()
   })
 }
 function fillVisionForm(cfg) {
@@ -10362,6 +10463,7 @@ function fillTtsForm(cfg) {
   set('tts-model', custom.model)
   const speech = custom.speech || {}
   set('tts-type', speech.type || 'auto')
+  voiceField('type').syncMenu?.()
   voiceField('speaker').dataset.independent = speech.voice || ''
   voiceField('speaker').dataset.follow = cfg?.tts?.followVoice || ''
   set('tts-speaker', cfg?.tts?.followChat ? cfg.tts.followVoice : speech.voice)
@@ -10716,6 +10818,7 @@ function scheduleVoices(refresh = false) {
   stopTtsPreview()
   voiceField('sample-status').textContent = ''
   voiceField('filter').value = ''
+  voiceField('filter').syncMenu?.()
   clearTimeout(voiceListTimer)
   availableVoices = []
   voiceListType = ''

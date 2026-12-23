@@ -191,3 +191,21 @@ test('跟随对话时不提交独立服务的地址、密钥、模板或音色',
     assert.ok(html.includes('id="'+id+'-independent"'))
   }
 })
+
+test('旧后台仍可点跟随，提示升级并阻止误保存，重新连接后恢复保存',async()=>{
+  const fields={}
+  const getElementById=id=>fields[id]??={dataset:{},addEventListener(_,fn){this.change=fn}}
+  const code=sidebarSource.slice(sidebarSource.indexOf('function renderModelSource('),sidebarSource.indexOf('function fillVisionForm('))
+  const ctx=vm.createContext({document:{getElementById},voiceHost:()=>'',voiceField:id=>getElementById('tts-'+id),
+    fetchApiConfig:async()=>({tts:{followChat:false}}),scheduleVoices(){}})
+  vm.runInContext(code+'\nfillModelSource("tts",{tts:{}})',ctx)
+  assert.ok(!fields['tts-follow'].disabled)
+  assert.equal(fields['tts-source-note'].hidden,false)
+  fields['tts-follow'].checked=true
+  fields['tts-source'].change()
+  assert.equal(fields['tts-linked'].hidden,false)
+  assert.equal(fields['tts-save-btn'].disabled,true)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(fields['tts-save-btn'].disabled,false)
+  assert.equal(fields['tts-source-note'].hidden,true)
+})

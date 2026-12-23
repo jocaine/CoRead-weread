@@ -326,3 +326,28 @@
 #api-config .api-body { padding-top:16px; }
 #api-vision-page .api-actions { padding-top:8px; }
 #tts-advanced[hidden] { display:none; }
+
+.speech-menu-source { display:none !important; }
+.speech-menu { position:relative; min-width:0; }
+.speech-menu > button, #tts-picker .speech-menu > button {
+  display:flex; align-items:center; justify-content:flex-end; gap:9px; width:100%;
+  padding:7px 3px; border:0; background:transparent; color:var(--co-text-2); font:inherit; cursor:pointer;
+}
+.speech-menu > button::after {
+  content:''; width:6px; height:6px; border:solid currentColor; border-width:0 1.5px 1.5px 0;
+  transform:translateY(-2px) rotate(45deg); opacity:.72;
+}
+.speech-menu > button[aria-expanded=true]::after { transform:translateY(2px) rotate(225deg); }
+.speech-menu > button:focus-visible { outline:2px solid var(--co-accent-text); border-radius:7px; }
+.speech-menu .api-combo-pop {
+  left:auto; right:0; width:max(100%,150px); overflow-y:auto; overscroll-behavior:contain;
+  padding:5px; border:1px solid var(--co-sep); border-radius:13px; z-index:10;
+  box-shadow:0 8px 26px rgb(0 0 0 / 14%),0 2px 6px rgb(0 0 0 / 6%);
+}
+.speech-menu .api-combo-item, #tts-picker .speech-menu .api-combo-item {
+  min-height:35px; padding:7px 10px; border-radius:8px; color:var(--co-text-1); font-size:13px;
+}
+.speech-menu .api-combo-item:hover, #tts-picker .speech-menu .api-combo-item:hover { background:var(--co-surface); }
+.speech-menu .api-combo-item.on, #tts-picker .speech-menu .api-combo-item.on { color:var(--co-accent-text); background:var(--co-accent-soft); }
+.speech-menu .on::after { content:'✓'; }
+#api-tts-page button:disabled, #api-vision-page button:disabled { opacity:.45; cursor:default; }
