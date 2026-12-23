@@ -155,3 +155,25 @@ test('切换服务后忽略旧清单，听官方样例不保存也不发合成�
   choose.onclick()
   assert.equal(fields['tts-speaker'].value,'new')
 })
+
+test('工具箱与模型页共用音色选择，切换豆包音色保留模型和模板，不重发密钥', async()=>{
+  assert.doesNotMatch(html,/name="tts-voice"/)
+  assert.equal(html.match(/id="tts-picker"/g).length,1)
+  const saved = {custom:{apiBase:'https://example.org',model:'doubao-seed-tts-3.0',speech:{type:'auto',template:'{}'}}}
+  const fields = {}, posts = []
+  const context = vm.createContext({
+    toolboxVoiceConfig:saved,toolboxVoiceSaving:false,voiceListType:'doubao',voicePreviewGeneration:0,
+    voiceField:id=>fields[id]??={},fetchApiConfig:async()=>({tts:saved}), RECEIVER:'',
+    stopReplySpeech(){},stopTtsPreview(){},renderVoiceList(){},
+    fetch:async(_,o)=>{
+      const body=JSON.parse(o.body)
+      posts.push(body)
+      return {ok:true,json:async()=>({ok:true,tts:{custom:{...saved.custom,speech:body.speech}}})}
+    }
+  })
+  const source=sidebarSource.slice(sidebarSource.indexOf('async function applyToolboxVoice'),sidebarSource.indexOf('let voiceListGeneration'))
+  await vm.runInContext(source+'\napplyToolboxVoice("demo")',context)
+  assert.deepEqual(posts,[{ttsBase:'https://example.org',ttsModel:'doubao-seed-tts-3.0',speech:{type:'auto',template:'{}',voice:'demo'}}])
+  assert.equal(fields.speaker.value,'demo')
+  assert.equal(fields.picker.open,false)
+})

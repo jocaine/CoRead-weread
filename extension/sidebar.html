@@ -3464,13 +3464,6 @@ color-scheme: light;
     @media (pointer: coarse) { .api-tab { min-height: 44px; } .api-close { min-width: 44px; min-height: 44px; } }
     .api-tab[aria-selected="true"] { color: var(--co-accent-text); border-bottom-color: var(--co-accent-text); font-weight: 600; }
     .api-tab:focus-visible, .api-embedding-refresh:focus-visible { outline: 2px solid var(--co-accent-text); outline-offset: 2px; }
-    #tts-picker summary { cursor:pointer; color:var(--co-accent-text); font-size:14px; padding:6px 0 }
-    #tts-picker .voice-tools, #tts-list > div { display:flex; align-items:center; gap:6px; margin:4px 0 }
-    #tts-search { min-width:0 }
-    #tts-picker button, #tts-filter { background:var(--co-surface); color:var(--co-text-1); border:0; border-radius:6px; padding:7px; cursor:pointer; font-size:12px }
-    #tts-list { max-height:180px; overflow:auto; font-size:12px; overscroll-behavior:contain }
-    #tts-list button:first-child { flex:1; text-align:left; overflow-wrap:anywhere }
-    #tts-picker button:hover, #tts-picker button[aria-pressed=true] { color:var(--co-accent-text); background:var(--co-canvas); outline:1px solid currentColor; outline-offset:-1px }
     .api-body { padding: 12px 16px 0; }
     .api-embedding { padding: 12px 16px 16px; color: var(--co-text-2); font-size: 12px; line-height: var(--lh-read); }
     .api-embedding-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -4769,54 +4762,50 @@ color-scheme: light;
       </section>
       <section id="api-tts-page" role="tabpanel" aria-labelledby="api-tts-tab" hidden>
         <div class="api-body">
-          <div class="api-hint">留空就沿用对话模型。</div>
-          <div class="api-field">
-            <label class="api-label" for="tts-base">API 地址</label>
-            <input type="text" class="api-input" id="tts-base" dir="ltr" placeholder="沿用对话模型的地址" autocomplete="off" spellcheck="false">
-          </div>
-          <div class="api-field">
-            <label class="api-label" for="tts-key">API Key</label>
-            <input type="password" class="api-input" id="tts-key" dir="ltr" placeholder="沿用对话模型的 Key" autocomplete="off" spellcheck="false">
-            <label class="api-key-clear" id="tts-key-clear-wrap" hidden><input type="checkbox" id="tts-key-clear">清除自定义 Key</label>
-          </div>
-          <div class="api-field">
-            <label class="api-label" for="tts-model">模型</label>
-            <input type="text" class="api-input" id="tts-model" dir="ltr" placeholder="沿用对话模型" autocomplete="off" spellcheck="false">
-          </div>
-          <div class="api-field">
-            <label class="api-label" for="tts-type">接口类型</label>
+          <div class="tts-group">
+            <div class="tts-row"><label class="api-label" for="tts-type">服务</label>
             <select class="api-input" id="tts-type">
               <option value="auto">自动识别</option><option value="doubao">豆包 3.0</option>
               <option value="openai">OpenAI 兼容</option><option value="deepseek">DeepSeek</option>
               <option value="custom">自定义请求</option>
-            </select>
+            </select></div>
+            <div class="tts-row"><label class="api-label" for="tts-base">地址</label>
+            <input type="text" class="api-input" id="tts-base" dir="ltr" placeholder="沿用对话模型的地址" autocomplete="off" spellcheck="false"></div>
+            <div class="tts-row"><label class="api-label" for="tts-key">密钥</label>
+            <input type="password" class="api-input" id="tts-key" dir="ltr" placeholder="沿用对话模型的 Key" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="tts-row"><label class="api-label" for="tts-model">模型</label>
+            <input type="text" class="api-input" id="tts-model" dir="ltr" placeholder="沿用对话模型" autocomplete="off" spellcheck="false"></div>
           </div>
-          <div class="api-field">
+          <p class="tts-caption">留空沿用对话设置。更换服务时请更新密钥。</p>
+          <div id="tts-model-picker">
             <details id="tts-picker">
-              <summary id="tts-picker-title">选择音色</summary>
+              <summary><span>音色</span><span id="tts-picker-title">默认</span></summary>
               <div class="voice-tools">
                 <input class="api-input" type="search" id="tts-search" aria-label="搜索音色" placeholder="搜索名称、语言或场景">
                 <select id="tts-filter" aria-label="筛选音色"><option value="">全部</option><option>女声</option><option>男声</option><option>方言</option></select>
               </div>
               <div class="api-hint" id="tts-catalog" role="status"></div>
-              <div id="tts-list"></div>
+              <div id="tts-list" role="group" aria-label="可选音色"></div>
               <div class="voice-tools">
-                <button type="button" id="tts-refresh">刷新</button><button type="button" id="tts-stop">停止</button>
+                <button type="button" id="tts-refresh">刷新列表</button><button type="button" id="tts-stop">停止试听</button>
                 <span class="api-hint" id="tts-sample-status" role="status"></span>
               </div>
             </details>
-            <label class="api-label" for="tts-speaker">音色编号（可选）</label>
-            <input class="api-input" id="tts-speaker" placeholder="豆包默认团子，OpenAI 默认 alloy">
-            <div class="api-hint">点击名称选用，清空编号恢复默认。更换服务时请同时更换密钥。</div>
           </div>
-          <details id="tts-advanced" class="api-field">
-            <summary class="api-label">高级请求设置</summary>
-            <label class="api-label" for="tts-resource">资源编号（服务商要求时填写）</label>
-            <input class="api-input" id="tts-resource" placeholder="豆包 3.0 通常留空">
-            <label class="api-label" for="tts-template">自定义请求模板</label>
+          <details id="tts-advanced">
+            <summary>高级设置</summary>
+            <label class="api-key-clear" id="tts-key-clear-wrap" hidden><input type="checkbox" id="tts-key-clear">清除已存密钥</label>
+            <label class="api-label" for="tts-speaker">音色编号</label>
+            <input class="api-input" id="tts-speaker" placeholder="留空使用默认音色">
+            <label class="api-label" for="tts-resource">资源编号</label>
+            <input class="api-input" id="tts-resource" placeholder="仅在服务商要求时填写">
+            <div id="tts-custom-fields" hidden>
+              <label class="api-label" for="tts-template">自定义请求模板</label>
             <div class="api-hint">选择自定义并填完整地址。密钥只填在密钥栏，模板用 {{key}} 引用。请返回 24000 Hz、16 位单声道原始声音（pcm）或带文件头的声音（wav）。</div>
             <textarea class="api-input" id="tts-template" rows="9" spellcheck="false"></textarea>
             <div class="api-hint">response 可填 base64（文字编码的音频）或 url（同一网站的下载地址），用 field 指定字段，如 data.audio。资源编号用 {{resource}} 引用。可添加 voicesPath 指定同一网站的音色查询路径。</div>
+            </div>
           </details>
           <div class="api-err" id="tts-err"></div>
         </div>
@@ -5075,12 +5064,10 @@ color-scheme: light;
           </section>
           <section class="voice-section">
             <h3 class="voice-section-title">朗读</h3>
-            <div class="voice-group">
-              <p class="voice-label" id="tts-voice-label">DeepSeek 音色</p>
-              <fieldset id="tts-voice-choice" class="segmented" aria-labelledby="tts-voice-label">
-                <label class="segmented-option"><input type="radio" name="tts-voice" value="stella" checked><span>女声</span></label>
-                <label class="segmented-option"><input type="radio" name="tts-voice" value="tide"><span>男声</span></label>
-              </fieldset>
+            <div id="tts-tool-picker"></div>
+            <div class="tts-service-line">
+              <span id="tts-api-status" role="status"></span>
+              <button type="button" class="voice-link" id="tts-open-chat">配置服务</button>
             </div>
             <div class="voice-group">
               <p class="voice-label" id="tts-speed-label">速度</p>
@@ -5091,8 +5078,6 @@ color-scheme: light;
                 <label class="segmented-option"><input type="radio" name="tts-speed" value="1.5"><span>1.5×</span></label>
               </fieldset>
             </div>
-            <p class="voice-status" id="tts-api-status" role="status"></p>
-            <button type="button" class="voice-link" id="tts-open-chat" hidden>配置模型 API</button>
             <div class="voice-actions">
               <button type="button" class="voice-button" id="tts-test" disabled>试听</button>
               <span class="voice-test-status" id="tts-test-status" role="status"></span>

@@ -264,3 +264,49 @@
 @media (prefers-reduced-motion: reduce) {
   #speech-mic, .speech-panel button, .voice-button, .segmented-option span { transition: none; }
 }
+
+/* 朗读设置和工具箱共用一份音色列表。 */
+.tts-group, #tts-picker {
+  background: var(--co-surface);
+  color: var(--co-text-1);
+  border-radius: 13px;
+  padding: 0 13px;
+  font-size: 13px;
+}
+.tts-row { display: grid; grid-template-columns: 52px minmax(0,1fr); align-items:center; min-height:44px; }
+.tts-row + .tts-row, #tts-list > div + div { border-top:1px solid var(--co-sep); }
+.tts-row .api-label { margin:0; color:inherit; font-size:13px; }
+.tts-row .api-input { border:0; background:transparent; min-width:0; width:100%; text-align:right; padding:9px 0; font-size:13px; color:var(--co-text-2); }
+.tts-row .api-input:focus { color:var(--co-text-1); }
+#tts-advanced .api-key-clear { margin:6px 0 12px; }
+.tts-row input:not(:focus) { text-overflow:ellipsis; }
+.tts-caption, #tts-picker .api-hint, .tts-service-line { font-size:11px; color:var(--co-text-3); line-height:1.55; margin:6px 3px 14px; }
+#tts-picker summary, #tts-advanced summary { display:flex; align-items:center; min-height:44px; cursor:pointer; list-style:none; gap:9px; }
+#tts-picker summary::after, #tts-advanced summary::after { content:''; width:6px; height:6px; flex:none; border:solid var(--co-text-3); border-width:1.5px 1.5px 0 0; transform:rotate(45deg); margin-right:3px; }
+#tts-picker[open] summary::after, #tts-advanced[open] summary::after { transform:rotate(135deg); }
+#tts-picker-title { margin-left:auto; color:var(--co-accent-text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#tts-advanced summary { justify-content:space-between; color:var(--co-text-2); padding:0 13px; font-size:13px; }
+#tts-advanced .api-label { margin-top:9px; }
+#tts-advanced textarea { height:auto; font:12px/1.5 monospace; resize:vertical; }
+#tts-picker .voice-tools, #tts-list > div, .tts-service-line { display:flex; align-items:center; gap:8px; }
+#tts-picker .voice-tools { flex-wrap:wrap; padding:5px 0; }
+#tts-search, #tts-filter { border:none; background:var(--co-canvas); color:var(--co-text-1); border-radius:9px; font:inherit; padding:8px; }
+#tts-search { min-width:80px; flex:1; }
+#tts-picker .api-hint { margin:4px 0; }
+#tts-list { max-height:min(30vh,228px); overflow:auto; overscroll-behavior:contain; }
+#tts-picker button { background:transparent; color:var(--co-accent-text); border:0; font:inherit; font-size:12px; padding:6px 2px; cursor:pointer; min-height:34px; }
+#tts-list button:first-child { flex:1; text-align:left; color:var(--co-text-1); font-size:13px; overflow-wrap:anywhere; min-height:42px; }
+#tts-list button[aria-pressed=true] { color:var(--co-accent-text); font-weight:600; }
+#tts-list > div:hover { background:var(--co-canvas); border-radius:8px; }
+#tts-picker :focus-visible { outline:2px solid var(--co-accent-text); outline-offset:-2px; }
+#tts-picker #tts-sample-status { flex-basis:100%; overflow-wrap:anywhere; }
+#tts-sample-status:empty, #tts-err:empty { display:none; }
+#api-tts-page .api-actions { position:sticky; bottom:0; background:var(--co-canvas); padding-top:8px; flex-wrap:wrap; z-index:2; }
+#api-tts-page .api-body { scroll-margin-bottom:64px; }
+#api-tts-page :is(input,textarea,summary,button) { scroll-margin-bottom:66px; }
+#api-tts-page .api-cancel { color:var(--co-accent-text); background:transparent; }
+#api-tts-page #tts-preview-btn { flex:1.6; }
+#api-tts-page .api-save { border-radius:10px; min-height:36px; }
+.tts-service-line { justify-content:space-between; }
+.tts-service-line span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.tts-service-line .voice-link { flex:none; margin:0; }

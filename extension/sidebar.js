@@ -9937,7 +9937,7 @@ function voiceHost(apiBase) {
 }
 
 function setVoiceBusy(busy) {
-  for (const id of ['speech-provider-choice', 'tts-voice-choice']) {
+  for (const id of ['speech-provider-choice']) {
     const group = document.getElementById(id)
     if (!group) continue
     for (const input of group.querySelectorAll('input')) input.disabled = busy
@@ -10020,22 +10020,16 @@ function renderSpeechSettings(status) {
 }
 
 function renderTtsSettings(status) {
-  const choice = document.getElementById('tts-voice-choice')
-  if (choice) {
-    const checked = choice.querySelector(`input[value="${status.ttsVoice}"]`)
-    if (checked) checked.checked = true
-    for (const input of choice.querySelectorAll('input')) input.disabled = voiceTtsPending || status.legacy
-  }
   const apiStatus = document.getElementById('tts-api-status')
   if (apiStatus) {
     apiStatus.dataset.error = 'false'
     apiStatus.textContent = status.ttsConfigured
-      ? '使用模型 API · 发送到 ' + (voiceHost(status.ttsApiBase) || '当前地址')
+      ? voiceHost(status.ttsApiBase) || '当前服务'
       : '未配置模型 API'
   }
   const apiLink = document.getElementById('tts-open-chat')
   if (apiLink) {
-    apiLink.hidden = status.ttsConfigured
+    apiLink.hidden = false
     apiLink.disabled = voiceTtsPending
   }
   const test = document.getElementById('tts-test')
@@ -10167,27 +10161,6 @@ async function recheckLocalSpeech() {
   }
 }
 
-async function saveTtsVoice(voice) {
-  if (voiceTtsPending) return
-  voiceTtsPending = true
-  setVoiceBusy(true)
-  stopTtsPreview()
-  stopReplySpeech()
-  const testStatus = document.getElementById('tts-test-status')
-  if (testStatus) { testStatus.dataset.error = 'false'; testStatus.textContent = '' }
-  try {
-    const status = normalizedVoiceStatus(await voiceRequest('tts-voice', { voice }))
-    voiceStatus = status
-    renderVoiceSettings(status)
-  } catch (error) {
-    showToast(String(error?.message || '保存音色失败'), true)
-  } finally {
-    voiceTtsPending = false
-    if (voiceStatus) renderVoiceSettings(voiceStatus)
-    else setVoiceBusy(false)
-  }
-}
-
 function stopTtsPreview() {
   if (voiceTtsAudio) {
     voiceTtsAudio.onended = null
@@ -10233,7 +10206,6 @@ async function testTts() {
     showToast('请先在「语音合成」里配置模型，或沿用对话模型。', true)
     return
   }
-  const voice = document.querySelector('#tts-voice-choice input:checked')?.value === 'tide' ? 'tide' : 'stella'
   const speed = normalizeTtsSpeed(document.querySelector('#tts-speed-choice input:checked')?.value)
   const testStatus = document.getElementById('tts-test-status')
   voiceTtsPending = true
@@ -10244,7 +10216,7 @@ async function testTts() {
   try {
     const response = await fetch(`${RECEIVER}/speech/tts`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: '你好，我是 CoRead。', voice }),
+      body: JSON.stringify({ text: '你好，我是 CoRead。' }),
     })
     if (!response.ok) {
       const data = await response.json().catch(() => null)
@@ -10267,6 +10239,7 @@ async function testTts() {
 }
 
 function openApiConfig(tabId = 'api-chat-tab') {
+  returnVoicePicker()
   if (moreMenu) moreMenu.classList.remove('on')
   if (!apiOverlay) return
   speechDraftProvider = null
@@ -10366,6 +10339,8 @@ function fillTtsForm(cfg) {
   }, null, 2))
   const advanced = document.getElementById('tts-advanced')
   if (advanced) advanced.open = speech.type === 'custom'
+  voiceField('custom-fields').hidden = speech.type !== 'custom'
+  voiceField('picker').open = false
   voiceField('filter').value = ''
   voiceField('search').value = ''
   voiceField('sample-status').textContent = ''
@@ -10553,8 +10528,79 @@ async function saveSpeechProvider() {
   }
 }
 document.getElementById('tts-type')?.addEventListener('change', event => {
+  voiceField('custom-fields').hidden = event.target.value !== 'custom'
   if (event.target.value === 'custom') document.getElementById('tts-advanced').open = true
 })
+let toolboxVoiceConfig = null
+let toolboxVoiceSaving = false
+
+function returnVoicePicker() {
+  if (!voiceField('tool-picker').contains(voiceField('picker'))) return
+  voicePreviewGeneration++
+  voiceListGeneration++
+  clearTimeout(voiceListTimer)
+  stopTtsPreview()
+  voiceField('model-picker').append(voiceField('picker'))
+  toolboxVoiceConfig = null
+}
+
+async function loadToolboxVoices() {
+  const host = voiceField('tool-picker')
+  host.append(voiceField('picker'))
+  voiceField('picker').open = false
+  voiceField('picker-title').textContent = '读取中…'
+  voiceField('list').replaceChildren()
+  const generation = ++voiceListGeneration
+  const cfg = await fetchApiConfig()
+  if (generation !== voiceListGeneration) return
+  if (!cfg?.tts) {
+    voiceField('picker-title').textContent = '暂时无法读取'
+    voiceField('catalog').textContent = '请检查本机程序。'
+    return
+  }
+  toolboxVoiceConfig = cfg.tts
+  fillTtsForm(cfg)
+  scheduleVoices()
+}
+
+async function applyToolboxVoice(id) {
+  if (toolboxVoiceSaving || !toolboxVoiceConfig) return
+  toolboxVoiceSaving = true
+  const saved = toolboxVoiceConfig
+  const provider = voiceListType
+  const note = voiceField('sample-status')
+  try {
+    const current = await fetchApiConfig()
+    if (saved !== toolboxVoiceConfig) return
+    if (JSON.stringify(current?.tts) !== JSON.stringify(saved)) {
+      showToast('朗读设置已变化，请重新选择音色。')
+      return loadToolboxVoices()
+    }
+    if (provider === 'deepseek') {
+      await voiceRequest('tts-voice',{voice:id})
+    } else {
+      const c = saved.custom
+      const speech = {...(c.speech || {type:'auto'}),voice:id}
+      const r = await fetch(RECEIVER + '/api-config/tts',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({ttsBase:c.apiBase,ttsModel:c.model,speech})})
+      const data = await r.json()
+      if (!r.ok || !data.ok || data.tts?.custom?.speech?.voice !== id) throw Error(data.error || '请更新本机程序后再试。')
+      saved.custom = data.tts.custom
+    }
+    if (saved !== toolboxVoiceConfig) return
+    stopReplySpeech()
+    voicePreviewGeneration++
+    stopTtsPreview()
+    voiceField('speaker').value = id
+    voiceField('picker').open = false
+    voiceField('test-status').textContent = ''
+    note.textContent = ''
+    renderVoiceList()
+  } catch (e) {
+    if (saved === toolboxVoiceConfig) note.textContent = e.message
+  } finally { toolboxVoiceSaving = false }
+}
+
 let voiceListGeneration = 0
 let voicePreviewGeneration = 0
 let voiceListTimer
@@ -10570,9 +10616,9 @@ function matchesVoice(v, query, filter) {
 function renderVoiceList() {
   const list = voiceField('list')
   const speaker = voiceField('speaker')
-  const selected = availableVoices.find(v=>v.id === speaker.value)
-  voiceField('picker-title').textContent = selected ? '音色 · ' + selected.name :
-    speaker.value ? '音色 · 手动指定' : '选择音色 · 使用默认值'
+  const defaultId = {doubao:'multi_female_tuanzi_v3_uranus_bigtts',openai:'alloy',deepseek:'stella'}[voiceListType]
+  const selected = availableVoices.find(v=>v.id === (speaker.value || defaultId))
+  voiceField('picker-title').textContent = selected ? selected.name : speaker.value || '默认'
   list.replaceChildren()
   for (const v of availableVoices) {
     if (!matchesVoice(v,voiceField('search').value,voiceField('filter').value)) continue
@@ -10583,10 +10629,10 @@ function renderVoiceList() {
     choose.setAttribute('aria-pressed',String(selected === v))
     choose.textContent = (selected === v ? '✓ ' : '') + [v.name,v.language].filter(Boolean).join(' · ')
     choose.onclick = () => {
-      const top = list.scrollTop
+      if (voiceField('picker').parentElement === voiceField('tool-picker')) return applyToolboxVoice(v.id)
       speaker.value = v.id
       renderVoiceList()
-      list.scrollTop = top
+      voiceField('picker').open = false
     }
     const play = document.createElement('button')
     play.type = 'button'
@@ -10639,6 +10685,8 @@ function scheduleVoices(refresh = false) {
   voiceListType = ''
   renderVoiceList()
   const note = voiceField('catalog')
+  const auto = voiceField('type').querySelector?.('option[value="auto"]')
+  if (auto) auto.textContent = '自动识别'
   note.textContent = '正在获取音色…'
   voiceListTimer = setTimeout(async () => {
     try {
@@ -10656,6 +10704,8 @@ function scheduleVoices(refresh = false) {
         if (current?.ttsVoice && voiceField('speaker').value === payload.speech.voice) voiceField('speaker').value = current.ttsVoice
       }
       const name = {doubao:'豆包 3.0',openai:'OpenAI',deepseek:'DeepSeek',custom:'自定义'}[data.type]
+      const auto = voiceField('type').querySelector?.('option[value="auto"]')
+      if (auto && payload.speech.type === 'auto') auto.textContent = '自动识别 · ' + name
       note.textContent = name + ' · ' + data.source + ' · ' + data.voices.length + ' 个。' +
         (data.type === 'doubao' ? '官方样例不代表账号权限。' : '合成试听可能计费。')
       voiceField('filter').hidden = !availableVoices.some(v=>v.gender)
@@ -10671,6 +10721,13 @@ voiceField('key')?.addEventListener('change',()=>{
   if (voiceField('type').value === 'custom') scheduleVoices()
 })
 for (const id of ['search','filter','speaker']) voiceField(id)?.addEventListener('input',renderVoiceList)
+voiceField('picker')?.addEventListener('toggle',()=>{
+  if (!voiceField('picker').open) {
+    voicePreviewGeneration++
+    stopTtsPreview()
+    voiceField('sample-status').textContent = ''
+  } else voiceField('picker').scrollIntoView({block:'nearest'})
+})
 voiceField('refresh')?.addEventListener('click',()=>scheduleVoices(true))
 voiceField('stop')?.addEventListener('click',()=>{voicePreviewGeneration++; stopTtsPreview(); voiceField('sample-status').textContent = ''})
 
@@ -10732,15 +10789,15 @@ document.getElementById('speech-open-chat')?.addEventListener('click', () => {
   document.getElementById('api-base')?.focus()
 })
 document.getElementById('tts-open-chat')?.addEventListener('click', () => {
-  openApiConfig('api-tts-tab')
+  closeToolbox()
+  fetchApiConfig().then(cfg => {
+    if (cfg) showApiConfigModal(cfg,false,'api-tts-tab')
+    else showToast('暂时无法读取朗读设置。',true)
+  })
 })
 document.getElementById('speech-download')?.addEventListener('click', () => { void downloadSpeechModel() })
 document.getElementById('speech-remove')?.addEventListener('click', () => { void removeSpeechModel() })
 document.getElementById('speech-local-recheck')?.addEventListener('click', () => { void recheckLocalSpeech() })
-document.getElementById('tts-voice-choice')?.addEventListener('change', (event) => {
-  const input = event.target.closest('input[name="tts-voice"]')
-  if (input) void saveTtsVoice(input.value)
-})
 document.getElementById('tts-speed-choice')?.addEventListener('change', (event) => {
   const input = event.target.closest('input[name="tts-speed"]')
   if (input) void saveTtsSpeed(input.value)
@@ -11234,6 +11291,7 @@ function openToolbox(tab, opener = null) {
 function closeToolbox() {
   if (!toolbox?.classList.contains('on')) return
   stopQqPolling()
+  returnVoicePicker()
   toolbox.classList.remove('on')
   toolboxOpener?.focus()
   toolboxOpener = null
@@ -11256,7 +11314,9 @@ function selectToolboxTab(name) {
     refreshTranslateStatus()
     void migrateLegacyTranslateOverrides()
   }
+  if (name !== 'voice') returnVoicePicker()
   if (name === 'voice') {
+    void loadToolboxVoices()
     void loadVoiceLazyMode()
     void loadTtsSpeed()
     void refreshVoiceSettings()
