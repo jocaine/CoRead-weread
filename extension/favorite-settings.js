@@ -266,6 +266,7 @@
     working = true
     checkOutcome = ''
     controls()
+    const usage = operation === 'bind' && globalThis.CoreadUsage?.submit('favorite', selectedSite())
     const button = operation === 'bind' ? save : operation === 'check' ? check : null
     const oldText = button?.textContent
     if (button) button.textContent = operation === 'bind' ? '正在绑定…' : '正在检查…'
@@ -274,11 +275,15 @@
       const result = await chrome.runtime.sendMessage({ action: 'coreadFavoriteBinding', operation,
         site: selectedSite(), input: input.value, includeExisting: existing.checked })
       if (!result?.ok) throw Error(result?.error || '后台未响应，请重新加载 CoRead 扩展')
+      if (usage) globalThis.CoreadUsage?.emit('bind_ok', usage)
       if (operation === 'bind' || operation === 'unbind') editing = false
       if (operation === 'unbind') { input.value = ''; existing.checked = false }
       if (operation === 'check') checkOutcome = result.outcome || ''
       paint(result.state)
-    } catch (e) { error.textContent = String(e.message || e); error.hidden = false }
+    } catch (e) {
+      if (usage) globalThis.CoreadUsage?.emit('bind_failed', usage)
+      error.textContent = String(e.message || e); error.hidden = false
+    }
     finally {
       working = false
       if (button) button.textContent = operation === 'bind' ? (current ? '保存绑定' : '绑定收藏夹') : oldText

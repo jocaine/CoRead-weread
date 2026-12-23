@@ -2776,6 +2776,21 @@ color-scheme: light;
       color: var(--co-text-3);
     }
     .nb-video-hint[hidden] { display: none; }
+    #nb-video-purpose {
+      display: block;
+      box-sizing: border-box;
+      width: 100%;
+      margin-top: 8px;
+      padding: 6px 8px;
+      border: 1px solid var(--co-border);
+      border-radius: 8px;
+      background: var(--co-canvas);
+      color: var(--co-text-1);
+      font: inherit;
+      font-size: 13px;
+    }
+    #nb-video-purpose[hidden] { display: none; }
+    #nb-video-purpose:focus-visible { outline: 2px solid var(--co-accent-text); outline-offset: 1px; }
     .nb-video-act {
       margin-top: 8px;
       width: 100%;
@@ -4205,6 +4220,9 @@ color-scheme: light;
     .idle-note { font-size:11px; color:var(--co-text-3); line-height:1.6; margin-top:8px; }
     .idle-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:12px; }
     @media (prefers-reduced-motion: reduce) { .ib-btn, .idle-row { transition:none; } }
+    #usage-dialog { width:min(360px,88vw); padding:18px; color:var(--co-text-1); background:var(--co-surface); border:0; border-radius:12px; line-height:1.65 }
+    #usage-dialog::backdrop { background:rgba(0,0,0,.32) }
+    #usage-dialog p { margin:12px 0 }
   </style>
   <link rel="stylesheet" href="speech-ui.css">
 </head>
@@ -4245,6 +4263,10 @@ color-scheme: light;
       <div class="mm-item" role="menuitem" tabindex="0" id="mm-api-config" title="配置模型 API（地址 / Key / 模型），保存后立即生效">
         <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-key"></use></svg></span><span class="mm-name">模型 API 配置</span>
         <span class="mm-desc" id="mm-api-desc">读取中…</span>
+      </div>
+      <div class="mm-item" role="menuitem" tabindex="0" id="mm-usage">
+        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-pulse"></use></svg></span>
+        <span class="mm-name">使用统计</span><span class="mm-desc" id="mm-usage-desc">已关闭</span>
       </div>
       <!-- PDF 阅读器入口 2026-12 从「⋯」菜单移除（用户要求）：菜单只留设置/工具类入口。
            阅读器仍可从托盘双击、无书界面底部的「打开 PDF →」打开。 -->
@@ -4374,6 +4396,7 @@ color-scheme: light;
         </div>
         <div class="nb-video-title" id="nb-video-title">正在取字幕…</div>
         <div class="nb-video-hint" id="nb-video-hint" hidden></div>
+        <input id="nb-video-purpose" type="text" maxlength="500" autocomplete="off" aria-label="这次代读想弄清什么（可选）" placeholder="这次想弄清什么？（可选）" hidden>
         <button type="button" class="nb-video-act" id="nb-video-act" hidden>代读整个视频</button>
       </div>
       <!-- 代读过的视频（2026-12）：按视频一场对话，标题取视频标题；点一行 = 打开最近那份
@@ -4688,7 +4711,9 @@ color-scheme: light;
       <section id="api-chat-page" role="tabpanel" aria-labelledby="api-chat-tab">
       <div class="api-body">
         <div class="api-hint">填写服务地址、Key 和模型名。保存后立即生效。</div>
-        <div class="api-first" id="api-first" hidden>先完成模型配置，才能开始共读。</div>
+        <div class="api-first" id="api-first" hidden>先完成模型配置，才能开始共读。
+          <button type="button" id="usage-intro" class="voice-link" hidden>使用统计设置（可选）</button>
+        </div>
         <div class="api-src" id="api-src" hidden>当前配置来自 agent/.env，在此保存后以插件配置为准。</div>
         <div class="api-field">
           <label class="api-label" for="api-base">API 地址</label>
@@ -5314,6 +5339,17 @@ color-scheme: light;
   <script src="video-url.js"></script>
   <script src="voice-focus.js"></script>
   <script src="local-speech.js"></script>
+  <dialog id="usage-dialog" aria-labelledby="usage-title">
+    <form method="dialog">
+      <h3 id="usage-title">分享使用统计</h3>
+      <p>开启后，本机程序会把是否安装当天首次开启、模型是否已配置、功能操作、时间、耗时、版本、随机安装和任务编号发送给火山引擎，帮助我们改进首次使用、问答和代读。此设置对连接这份本机程序的浏览器生效。</p>
+      <p>不发送书名、正文、提问、网址、账号或密钥。关闭后清空本机待发记录，已发送的数据不会撤回。</p>
+      <p id="usage-status" role="status">正在读取设置…</p>
+      <button type="submit" class="api-cancel">返回</button>
+      <button type="button" id="usage-toggle" class="api-save" disabled>同意并开启</button>
+    </form>
+  </dialog>
+  <script src="usage.js"></script>
   <script src="speech-stretch.js"></script>
   <script src="sidebar.js"></script>
   <script src="auto-read-settings.js"></script>

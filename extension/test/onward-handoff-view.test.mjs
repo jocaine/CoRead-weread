@@ -40,6 +40,15 @@ class FakeElement extends FakeNode {
     }
   }
   appendChild(node) { this.append(node); return node }
+  querySelector(selector) {
+    assert.equal(selector, 'mark')
+    for (const child of this.childNodes) {
+      if (child.tagName === 'MARK') return child
+      const match = child.querySelector?.(selector)
+      if (match) return match
+    }
+    return null
+  }
   replaceChildren(...nodes) { for (const node of this.childNodes) node.parentNode = null; this.childNodes = []; this.append(...nodes) }
   before(node) {
     const parent = this.parentNode

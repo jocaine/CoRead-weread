@@ -252,6 +252,13 @@ chrome.commands.onCommand.addListener((command, tab) => {
 })
 // 来自 content.js / sidebar 的消息
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.action === 'coreadHandoffVisible') {
+    if (!Number.isSafeInteger(msg.result) || sender.id !== chrome.runtime.id) return
+    fetch(RECEIVER + '/usage', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'view', kind: 'reading', result: msg.result }),
+    }).then(() => sendResponse(true), () => sendResponse(false))
+    return true
+  }
   if (msg?.action === 'coreadDouyinMediaFallback') {
     if (sender.url !== chrome.runtime.getURL('sidebar.html')) return
     Promise.resolve().then(() => readDouyinMedia(msg.id)).then(
@@ -320,6 +327,9 @@ reportExtensionToHost()
 chrome.runtime.onStartup.addListener(() => reportExtensionToHost())
 chrome.runtime.onInstalled.addListener(async ({ reason, previousVersion }) => {
   if (reason === 'install') {
+    // 仅本地保留安装的北京时间自然日，授权后清掉。升级不重置安装日期。
+    const installDay = Math.floor((Date.now() + 8 * 3600000) / 86400000)
+    await chrome.storage.local.set({ installedWithFunnels: installDay }).catch(() => {})
     const { os } = await chrome.runtime.getPlatformInfo()
     if (os !== 'win' || !(await checkDesktopConnection())) {
       await chrome.tabs.create({ url: chrome.runtime.getURL('setup.html') })

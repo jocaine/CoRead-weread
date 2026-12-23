@@ -1370,7 +1370,10 @@ document.addEventListener('scroll', hideCiteTip, true)
 
 try {
   result = await request(); notes = []
-  if (!videoResultRevoked) render()
+  if (!videoResultRevoked) {
+    render()
+    globalThis.CoreadUsage?.view($('reading-document').querySelector('.doc-intro, .reading-section'), result.id)
+  }
   if (!videoResultRevoked && String(result.conversation || '').startsWith('video_')) {
     const markViewed = () => {
       if (document.visibilityState !== 'visible') return

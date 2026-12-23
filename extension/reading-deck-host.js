@@ -367,6 +367,23 @@
       finally { remove.disabled = false }
     }
     place(rootEl, id, handoff.resume?.anchors?.[0])
+    // 微信读书里的连续代读直接显示交代卡，不会经过独立结果页。
+    if (summaryText && typeof IntersectionObserver === 'function') {
+      let inView = false
+      const stop = () => {
+        observer.disconnect()
+        document.removeEventListener('visibilitychange', report)
+      }
+      const report = () => {
+        if (!active()) return stop()
+        if (!inView || document.hidden) return
+        stop()
+        void chrome.runtime.sendMessage({ action: 'coreadHandoffVisible', result: messageId }).catch(() => {})
+      }
+      const observer = new IntersectionObserver(([entry]) => { inView = entry.isIntersecting; report() })
+      observer.observe(copy)
+      document.addEventListener('visibilitychange', report)
+    }
     return { ok: true, openedInPlace: true }
   }
   function open(id, bookId) {

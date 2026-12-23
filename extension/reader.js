@@ -1133,6 +1133,7 @@ function onScroll() {
 
 async function loadDocument(bytes, name) {
   state.hash = await sha256Hex(bytes)
+  globalThis.CoreadUsage?.book(state.hash)
   _outlineCache = { hash: '', items: null }   // 换书了，目录缓存作废
   const format = readerFormat(bytes)
   const doc = format !== 'pdf'
@@ -5969,13 +5970,14 @@ function readingPopSetMode(mode) {
     ? '略过调查过程，讲到结果时交给我'
     : '想了解什么，或希望略过什么（可选）'
   els.readingPopNote.textContent = _readingPopMode === 'onward'
-    ? '从选中文字开始往后读，到适合你接手的地方停下。你会看到前情、停下的理由和接读原句。'
+    ? '从选中处往后读，优先按你这次的要求，也会参考你在这本书里问过的相关问题。停下时告诉你，接着看哪里、能弄清什么。'
     : '按内容划分片区，说明哪些可由 AI 概括带过、哪些值得亲读及其理由。'
 }
 
 function closeReadingPopover() {
   if (!els.readingPop || els.readingPop.hidden) return
   if (typeof localSpeech !== 'undefined' && document.getElementById('rd-reading-pop-mic')?.dataset.state === 'recording') localSpeech.cancel()
+  if (!_readingPopSubmitting) globalThis.CoreadUsage?.emit('dialog_cancel', { mode: _readingPopMode === 'onward' ? 'onward' : 'selection' })
   els.readingPop.hidden = true
   syncReadingVoiceModal()
   const focus = _readingPop?.returnFocus
@@ -6016,6 +6018,7 @@ function openReadingPopover(hit, selectedText, rect) {
   els.readingPopStart.disabled = false
   els.readingPopStart.textContent = '开始代读'
   els.readingPop.hidden = false
+  globalThis.CoreadUsage?.modes(...els.readingPopModes.querySelectorAll('button'))
   positionReadingPopover(rect)
   els.readingPopIntent.focus({ preventScroll: true })
   syncReadingVoiceModal()
@@ -6038,6 +6041,7 @@ async function submitReadingPopover() {
   if (!hasBook() || !state.hash) { els.readingPopError.textContent = '请先打开一本书。'; return }
   const bookId = readerBookId(state.hash)
   const bookTitle = state.bookTitle || state.name || ''
+  const usage = globalThis.CoreadUsage?.submit(mode === 'onward' ? 'onward' : 'selection')
   _readingPopSubmitting = true
   els.readingPopStart.disabled = true
   els.readingPopStart.textContent = '正在提交…'
@@ -6058,7 +6062,7 @@ async function submitReadingPopover() {
     }
     const body = {
       content: buildReadingQuestion(bookTitle, selectedText, label),
-      bookId, bookTitle, selectedText, guidedReading,
+      bookId, bookTitle, selectedText, guidedReading, usage,
     }
     const response = await fetch(RECEIVER_URL + '/chat', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -6076,6 +6080,7 @@ async function submitReadingPopover() {
     window.getSelection()?.removeAllRanges()
     renderReadingMarks()
   } catch (e) {
+    if (usage) globalThis.CoreadUsage?.emit('submit_failed', usage)
     els.readingPopError.textContent = e.message || '代读未能提交，请重试。'
   } finally {
     _readingPopSubmitting = false
@@ -6088,7 +6093,10 @@ async function submitReadingPopover() {
 
 if (els.readingPop) {
   for (const button of els.readingPopModes.querySelectorAll('button')) {
-    button.addEventListener('click', () => readingPopSetMode(button.dataset.mode))
+    button.addEventListener('click', () => {
+      readingPopSetMode(button.dataset.mode)
+      globalThis.CoreadUsage?.emit('mode_selected', { mode: button.dataset.mode === 'onward' ? 'onward' : 'selection' })
+    })
   }
   for (const button of els.readingPop.querySelectorAll('.rd-reading-pop-presets button')) {
     button.addEventListener('click', () => {

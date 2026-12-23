@@ -1019,6 +1019,7 @@ function refreshDot() {
 function setBackendAlive(alive) {
   const was = _backendAlive
   _backendAlive = alive
+  if (alive && !was) globalThis.CoreadUsage?.refresh()
   // 状态**变化**才记（每 5 秒刷一条日志会把 debug.jsonl 冲爆）。
   // 为什么必须留痕：指示灯灰着的时候，"轮询不通"和"推送通道没连上"是两种完全不同的
   // 故障，而它们都表现成一个灰点（2026-10-20 用户报"接收端在跑、灯是灰的"，
@@ -2189,6 +2190,8 @@ function effectiveBookBase() {
 
 // 头部队列显示有效上下文，无书时回落到格言；自由模式显示「自由模式 · 对话标题」
 function renderCurrentBook() {
+  const usageBook = effectiveBookBase()
+  globalThis.CoreadUsage?.book(!_freeMode && !isVideoConvKey(usageBook) ? usageBook : '')
   const exit = document.getElementById('exit-conversation')
   if (exit) exit.hidden = !effectiveBookBase() || _freeMode || !!_readingEmbedContext
   const el = document.getElementById('current-book')
@@ -3883,6 +3886,8 @@ function paintVideoCard() {
   const src = _videoSource
   const isArticle = src?.kind === 'article' || !!biliArticle(_videoPageUrl)
   const douyinNote = isDouyinNoteUrl(_videoPageUrl)
+  const purpose = document.getElementById('nb-video-purpose')
+  if (purpose && (!src || src.error || isArticle || src.kind === 'note')) purpose.hidden = true
   card.hidden = false
   if (eyebrow) eyebrow.textContent = isArticle || douyinNote ? '当前图文'
     : xhsNoteId(_videoPageUrl) && src?.kind !== 'video' ? '当前笔记' : '当前视频'
@@ -3924,6 +3929,14 @@ function paintVideoCard() {
   const key = videoConversationKey(src)
   const running = !!(key && videoPendingInfo(key)?.pending)
   const preparing = _videoSending.get(key)?.preparing
+  if (purpose && !isArticle && src.kind !== 'note') {
+    // 同一视频的进度刷新不动正在输入的文字；换视频或换分集不带走上次的问题。
+    if (purpose.dataset.key !== key) {
+      purpose.dataset.key = key
+      purpose.value = ''
+    }
+    purpose.hidden = !key || !!preparing || running
+  }
   act.hidden = false
   act.textContent = preparing || (running ? '正在代读…'
       : src.kind === 'article' ? '代读这篇图文'
@@ -4234,6 +4247,10 @@ async function startVideoReading() {
   if (!key) { showToast('认不出这是什么内容，请刷新页面后重试。', true); return }
   if (_videoSending.has(key) || videoPendingInfo(key)?.pending) return
   if (!_backendAlive) { showToast('CoRead 本机服务未运行，请双击 Start-CoRead.vbs 启动后重试。', true); pingOnce(); return }
+  // 提交、转写都可能跨标签页。只带走点击时属于本视频的要求。
+  const purposeField = globalThis.document?.getElementById('nb-video-purpose')
+  const intent = src.kind !== 'note' && src.kind !== 'article' && purposeField?.dataset.key === key
+    ? purposeField.value.trim().slice(0, 500) : ''
   const row = { key, title: videoLabel(src), cover: src.cover, preparing: '正在准备内容…' }
   _videoSending.set(key, row)
   paintVideoHistory({ revealNewReading: true })
@@ -4335,6 +4352,7 @@ async function startVideoReading() {
             input: '',
             // 正文由扩展侧取好传进来：主程序不抓网页（视频页抓不到字幕）
             scope: isNote ? 'note' : 'video',
+            ...(intent ? { intent } : {}),
             text: src.text,
             title,
             sourceUrl: src.douyinId
@@ -4345,6 +4363,7 @@ async function startVideoReading() {
     })
     const receipt = await resp.json().catch(() => null)
     if (!resp.ok) throw Error(receipt?.error || `请求失败（HTTP ${resp.status}）`)
+    if (intent && purposeField.dataset.key === key && purposeField.value.trim() === intent) purposeField.value = ''
     Object.assign(row, { preparing: '', pending: true, pendingSince: receipt?.timestamp || Date.now() })
     refreshVideoHistory()
   } catch (e) {
@@ -4757,6 +4776,7 @@ document.getElementById('rc-preview')?.addEventListener('click', () => {
 
 // 跳转到原文位置（微信读书原生章节 URL）
 document.getElementById('rc-jump-btn').addEventListener('click', () => {
+  if (!_freeMode && selectedAnn) globalThis.CoreadUsage?.emit('back_to_source', { mode: 'question' })
   if (selectedAnn) jumpToAnnotation(selectedAnn)
 })
 
@@ -4930,6 +4950,7 @@ function rememberReplyIdentity(el, messageId) {
   _seenReplyIds.add(Number(messageId))
   el.dataset.messageId = String(messageId)
   observeVideoReply(el)
+  if (!isVideoConvKey(el.dataset.book) && !isFreeConvKey(el.dataset.book)) globalThis.CoreadUsage?.view(el, messageId, 'answer')
   window.CoreadReplyComments?.bindReply?.(el, messageId)
 }
 
@@ -6150,11 +6171,15 @@ function openReadingDialog(ref = null) {
       ? (picked ? picked.slice(0, 1) + '…' : '')
       : picked
     note.textContent = onward
-      ? '从选中文字开始往后读，到适合你接手的地方停下。你会看到前情、停下的理由和接读原句。'
+      ? '从选中处往后读，优先按你这次的要求，也会参考你在这本书里问过的相关问题。停下时告诉你，接着看哪里、能弄清什么。'
       : note.dataset.fixedText
   }
   onwardBox.open = false
   onwardBox.ontoggle = showReadingMode
+  document.getElementById('reading-mode').onclick = event => {
+    if (ref?.bookId && event.target.closest('button')) globalThis.CoreadUsage?.emit('mode_selected',
+      { mode: onwardBox.open ? 'onward' : 'selection' })
+  }
   document.getElementById('reading-mode-fixed').onclick = () => { onwardBox.open = false; showReadingMode() }
   document.getElementById('reading-mode-onward').onclick = () => { onwardBox.open = true; showReadingMode() }
   showReadingMode()
@@ -6168,6 +6193,8 @@ function openReadingDialog(ref = null) {
   if (!selected) document.getElementById('reading-input').value = _readingArticleDraft
   document.getElementById('reading-purpose').value = _readingPurposeDraft
   document.getElementById('reading-overlay').hidden = false
+  if (ref?.bookId) globalThis.CoreadUsage?.modes(document.getElementById('reading-mode-fixed'),
+    canReadOnward && document.getElementById('reading-mode-onward'), !scopeLabel.hidden && scopeLabel)
   refreshSavedReadings(ref?.bookId || effectiveBookBase())
   document.getElementById(selected ? 'reading-preview' : 'reading-input').focus()
 }
@@ -6203,6 +6230,9 @@ async function refreshSavedReadings(bookId) {
 
 function closeReadingDialog(force = false) {
   if (_readingSending && !force) return
+  if (!force && _readingDialogRef?.bookId && !document.getElementById('reading-overlay').hidden) {
+    globalThis.CoreadUsage?.emit('dialog_cancel', { mode: document.getElementById('reading-onward').open ? 'onward' : 'selection' })
+  }
   if (!_readingDialogRef) _readingArticleDraft = document.getElementById('reading-input').value
   _readingPurposeDraft = document.getElementById('reading-purpose').value
   document.getElementById('reading-overlay').hidden = true
@@ -6242,6 +6272,7 @@ async function startReadingFromDialog(mode) {
   if (!input || input.length > 80000) { errorEl.textContent = '请提供 80,000 个字符以内的文章链接或正文。'; return false }
   if (isAnswerInFlight()) { errorEl.textContent = '请等待当前回答完成，或先停止当前回答。代读范围已保留。'; return false }
   if (!_backendAlive) { errorEl.textContent = 'CoRead 本机服务未运行，请双击 Start-CoRead.vbs 启动后重试。'; pingOnce(); return false }
+  const usage = ref?.bookId && globalThis.CoreadUsage?.submit(onward ? 'onward' : chapter ? 'chapter' : 'selection')
   _readingSending = true
   const start = document.getElementById('reading-start')
   start.disabled = true
@@ -6291,6 +6322,7 @@ async function startReadingFromDialog(mode) {
     // agent 每写完一段会推 step=reading，气泡上显示"正在代读 5/19 · 段标题"。
     // 结果到达时 renderReadingCard 会把它收掉（2026-12-09 用户定：进度要一直看得见）。
     showThinking(book.base)
+    if (usage) body.usage = usage
     const resp = await fetch(`${RECEIVER}/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
     const receipt = await resp.json().catch(() => null)
     if (!resp.ok) throw Error(receipt?.error || `请求失败（HTTP ${resp.status}）`)
@@ -6318,6 +6350,7 @@ async function startReadingFromDialog(mode) {
     document.getElementById('reading-purpose').value = ''
     return true
   } catch (e) {
+    if (usage) globalThis.CoreadUsage?.emit('submit_failed', usage)
     if (pending) {
       const idx = _pendingRefs.indexOf(pending)
       if (idx >= 0) _pendingRefs.splice(idx, 1)
@@ -6484,6 +6517,9 @@ async function submit(options) {
   }
 
   // 真正要发出去了才立起「这一轮读完自动朗读」的标记（前面任何一个提前 return 都不会留下它）。
+  if (!_freeMode && msgBook && !_isCmd && !fixedReading) {
+    body.usage = globalThis.CoreadUsage?.submit(isVideoConvKey(msgBook) ? 'followup' : 'question')
+  }
   lazySpeakPending = autoSpeak
   try {
     const resp = await fetch(`${RECEIVER}/chat`, {
@@ -6505,6 +6541,7 @@ async function submit(options) {
       else if (_stopBeforeTs) { _discardedTurnTs = receipt.timestamp; _stopBeforeTs = false }
     }
   } catch (e) {
+    if (body.usage) globalThis.CoreadUsage?.emit('submit_failed', body.usage)
     console.warn('[CoRead] chat POST failed:', e.message)
     // 兜底（2026-10）：轮询最多滞后 5 秒，"刚好在断掉那一瞬间"发送仍会走到这里。
     // 必须说一句 —— 否则屏幕上就是"我的话在、思考闪了一下、然后什么都没有"。
@@ -10336,6 +10373,7 @@ function applyApiPresetDefaults() { apiPresets?.applyDefaults() }
 
 // 菜单项状态文案：已配置=绿（带模型名）/ 未配置=灰 / 接收端未连=灰
 function renderApiStatus(cfg) {
+  if (typeof cfg?.configured === 'boolean') globalThis.CoreadUsage?.modelStatus(cfg.configured)
   const desc = document.getElementById('mm-api-desc')
   if (!desc) return
   if (!cfg) { desc.textContent = '本机服务未连接'; desc.classList.remove('ok'); return }
@@ -11016,6 +11054,7 @@ function openToolbox(tab, opener = null) {
   if (tab) selectToolboxTab(tab)
   void refreshShortcutLabels()
   toolbox.classList.add('on')
+  if (tab === 'reading') globalThis.CoreadUsage?.emit('settings_open', { mode: 'favorite', surface: opener?.id === 'nb-favorite-shortcut' ? 'shortcut' : 'toolbox' })
   toolbox.querySelector('.tb-tab.on')?.focus()
 }
 
@@ -11989,7 +12028,7 @@ function startLocalVoiceInput() {
   // 语音只服务对话输入框和「添加到对话」这类弹窗里的文本框；搜索框、API 配置等一律不接。
   const target = CoreadVoiceFocus.pick(() => document.getElementById('input'), {
     allowed: el => typeof el.matches === 'function'
-      && el.matches('#input, #reading-input, #reading-purpose, #reading-intent, #reply-comment-editor textarea'),
+      && el.matches('#input, #reading-input, #reading-purpose, #reading-intent, #nb-video-purpose, #reply-comment-editor textarea'),
   })
   if (target.barrier) {
     showToast(target.reason === 'not-allowed'

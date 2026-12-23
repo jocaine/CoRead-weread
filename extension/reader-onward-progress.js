@@ -671,6 +671,7 @@ let chip = null, chipLabel = null, chipKind = null, chipExcerpt = null, chipTogg
     chipToggle.textContent = expanded ? '收起' : '展开'
     chipToggle.setAttribute('aria-expanded', String(expanded))
     chipSummary.hidden = !expanded || !chipSummary.textContent
+    if (!chipSummary.hidden && current?.phase === 'done') globalThis.CoreadUsage?.view(chipSummary, current.resultId)
     chipAdd.hidden = addingSelection || !expanded || current?.phase !== 'done' || !current.resultId || !onAddToConversation
     chipDelete.hidden = !expanded || current?.phase !== 'done'
     positionNoteBadges()

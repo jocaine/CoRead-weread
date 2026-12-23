@@ -321,6 +321,7 @@ test('抖音绑定跳过存量、新增视频转写后仅提交一次并关闭�
 test('B 站收藏视频没有字幕时取独立音轨转写后提交', async () => {
   const oldChrome = globalThis.chrome, oldFetch = globalThis.fetch
   const store = {}, posts = [], metadata = {}
+  const usageEvents = []
   let listener, offscreen = false, items = []
   const event = { addListener() {}, removeListener() {} }
   const item = { bvid: 'BVfallback', title: '无字幕视频' }
@@ -365,7 +366,11 @@ test('B 站收藏视频没有字幕时取独立音轨转写后提交', async () 
     alarms: { get: async () => null, create: async () => {}, clear: async () => {}, onAlarm: event },
   }
   globalThis.fetch = async (url, init) => {
-    if (url.endsWith('/video-conversations')) return { ok: true, json: async () => ({ videos: [] }) }
+    if (url.endsWith('/video-conversations')) return { ok: true, json: async () => ({ videos: [], usageEpoch: 'test' }) }
+    if (url.endsWith('/usage')) {
+      usageEvents.push(...JSON.parse(init.body))
+      return { ok: true, json: async () => ({}) }
+    }
     if (url.includes('/video-transcript?')) return { ok: true, json: async () => ({ transcript: null }) }
     if (url.endsWith('/video-meta')) {
       const body = JSON.parse(init.body)
@@ -389,6 +394,10 @@ test('B 站收藏视频没有字幕时取独立音轨转写后提交', async () 
     await command({ operation: 'check' })
     assert.equal(posts.length, 1, store.coreadFavoriteBinding.jobs[item.bvid]?.error || '应当提交代读')
     assert.equal(posts[0].bookId, 'video_BVfallback')
+    assert.deepEqual(usageEvents.map(e => e.name), ['discovered', 'eligible'])
+    assert.equal(usageEvents[0].flow, posts[0].usage.flow)
+    assert.equal(posts[0].usage.trigger, 'manual')
+    assert.doesNotMatch(JSON.stringify(usageEvents), /BVfallback|无字幕视频|转写正文/)
     assert.equal(posts[0].guidedReading.scope, 'video')
     assert.equal(posts[0].guidedReading.text, '转写正文')
     assert.equal(posts[0].guidedReading.sourceUrl, 'https://www.bilibili.com/video/BVfallback')

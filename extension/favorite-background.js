@@ -252,7 +252,7 @@ export function installFavoriteBackground(site = 'bilibili') {
         // 合并而不是只换 url：小红书刷新时会带回新的 token/签名地址；没带的时候要保留旧的，
         // 否则每轮都会被列表里的裸地址冲掉，之前点卡片拿到的签名就白拿了。
         if (newerCollection || prior?.status === 'removed' || (prior && pastBoardTail.has(id))) {
-          state.jobs[id] = { ...prior, ...item, status: 'waiting',
+          state.jobs[id] = { ...prior, ...item, status: 'waiting', usage: undefined, initialFavorite: false,
             readdedAt: newerCollection ? item.addedAt : state.checkedAt, retryAt: 0, error: '' }
         } else if (!prior) state.jobs[id] = { ...item, status: 'waiting' }
         else if (!bili) Object.assign(prior, item)
@@ -265,12 +265,41 @@ export function installFavoriteBackground(site = 'bilibili') {
         if (previous && (!queuedAt || (previous.pendingSince || previous.updatedAt) >= queuedAt)) job.status = 'existing'
       }
       state.error = ''
+      // 只在本机已同意统计时给待读收藏分配随机编号，绝不发送收藏的原始编号。
+      const usage = (job) => history.usageEpoch && job?.usage?.epoch === history.usageEpoch
+        ? { mode: 'favorite', surface: site, flow: job.usage.flow, batch: job.initialFavorite ? 'existing' : 'new',
+            trigger: retryNow ? 'manual' : 'scheduled' } : undefined
+      const sendUsage = rows => {
+        for (let i = 0; i < rows.length; i += 100) void host('/usage', rows.slice(i, i + 100)).catch(() => {})
+      }
+      const canAutoRead = async () => retryNow || AUTO.isWithinAutoReadWindow((await readAutoSettings()).schedule)
+      const permitted = await canAutoRead()
+      if (history.usageEpoch) {
+        const events = []
+        const waiting = Object.values(state.jobs).filter(j => j.status === 'waiting')
+        if (!waiting.length && found.complete) events.push({ name: 'no_new', surface: site, mode: 'favorite' })
+        for (const job of waiting) {
+          if (!usage(job)) {
+            job.usage = { epoch: history.usageEpoch, flow: crypto.randomUUID() }
+            events.push({ ...usage(job), name: 'discovered' })
+          }
+          const step = !permitted ? 'waiting_window' : 'eligible'
+          if (!job.usage[step]) {
+            job.usage[step] = true
+            events.push({ ...usage(job), name: step })
+          }
+          if (permitted && history.videos.some(v => v.pending) && !job.usage.queued) {
+            job.usage.queued = true
+            events.push({ ...usage(job), name: 'waiting_queue' })
+          }
+        }
+        sendUsage(events)
+      }
       await save(state)
       // 定时任务：自动检查发现的新收藏只在用户设定的时段内代读；手动点「立即检查」（retryNow）不受限制。
       // 窗口放在检查完之后再判断：检查本身可能跨过窗口开始的那几秒。
-      const canAutoRead = async () => retryNow || AUTO.isWithinAutoReadWindow((await readAutoSettings()).schedule)
       // 时段外只检查、记录新收藏，不代读：不打开笔记页、不调用模型（不花高峰价）。
-      if (!await canAutoRead()) return
+      if (!permitted) return
       if (!Object.values(state.jobs).some(job => job.status === 'waiting')) {
         return !found.complete
           ? (xhs ? '专辑清单尚未确认读全。' : '收藏清单尚未确认读全。')
@@ -299,7 +328,7 @@ export function installFavoriteBackground(site = 'bilibili') {
           // 取正文或转写可能花几分钟，提交前按最新设置再确认一次。
           if (!await canAutoRead()) return
           await host('/chat', { content: (scope === 'note' ? (dy ? '图文代读' : '笔记代读') : '视频代读') + '\n\n' + title,
-            bookId: conversation, bookTitle: title,
+            bookId: conversation, bookTitle: title, usage: usage(job),
             guidedReading: { version: 1, input: '', scope, text: src.text, title,
               // 小红书：结果页「去小红书看这条笔记」要用带签名的地址，裸地址在网页版打不开
               sourceUrl: !bili ? (src.noteUrl || job.url) : 'https://www.bilibili.com/video/' + job.bvid } })
@@ -310,6 +339,7 @@ export function installFavoriteBackground(site = 'bilibili') {
           await save(state)
           return `已提交「${title}」代读。`
         } catch (e) {
+          if (usage(job)) sendUsage([{ ...usage(job), name: 'prepare_failed' }])
           job.error = String(e.message || e)
           job.retryAt = Date.now() + 30 * 60 * 1000
           // 平台明确拦截（安全限制/要求登录/风控）时先停掉自动检查，别让下一轮接着撞。
@@ -380,7 +410,7 @@ export function installFavoriteBackground(site = 'bilibili') {
       const jobs = Object.fromEntries(found.items.map(item => [itemId(item), previous?.id === target.id
         && Object.hasOwn(previous.jobs, itemId(item))
         ? { ...previous.jobs[itemId(item)], ...item }
-        : { ...item, status: msg.includeExisting ? 'waiting' : 'ignored' }]))
+        : { ...item, status: msg.includeExisting ? 'waiting' : 'ignored', initialFavorite: true }]))
       const state = { ...target, title: found.title, jobs, checkedAt: Date.now(), lastAttemptAt: Date.now(), error: '' }
       if (found.ordered) state.boardTailId = found.items.length ? itemId(found.items.at(-1)) : ''
       await save(state)
