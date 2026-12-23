@@ -261,7 +261,13 @@ $agentOut = Join-Path $internal 'agent'
 New-Item -ItemType Directory -Path $agentOut -Force | Out-Null
 Copy-Item (Join-Path $repo 'agent\index.js')     $agentOut
 Copy-Item (Join-Path $repo 'agent\package.json') $agentOut
+Copy-Item (Join-Path $repo 'agent\package-lock.json') $agentOut
 Copy-Item (Join-Path $repo 'agent\lib')          $agentOut -Recurse
+# 命题递归的 LangGraph 编排（2026-12-20）：依赖只装进包内 agent\node_modules，不依赖用户全局 npm。
+# 锁文件保证构建可复现；缺依赖时 agent 启动即 ERR_MODULE_NOT_FOUND，所以由下面 $need 兜底。
+& npm.cmd ci --prefix $agentOut --ignore-scripts --no-audit --no-fund
+if ($LASTEXITCODE -ne 0) { Fail 'agent 编排依赖准备失败（@langchain/langgraph / @langchain/core）' }
+if (-not (Test-Path (Join-Path $agentOut 'node_modules\@langchain\langgraph\package.json'))) { Fail 'agent 依赖缺少 @langchain/langgraph' }
 if (Test-Path (Join-Path $repo 'agent\.env.example')) { Copy-Item (Join-Path $repo 'agent\.env.example') $agentOut }
 
 $embeddingSetup = Join-Path $repo 'agent\scripts\prepare-local-embedding.mjs'
@@ -396,17 +402,17 @@ if ($recvStray.Count) {
     "`n   补进本段的 \$recvList 与拷贝名单，并把文件名加进 zip 校验清单。")
 }
 
-# extension 放在最外层显眼位置。
-# 为什么放外面而不是 internal\：这是用户在装插件时**必须去选中的目录**，
-# 藏进"不要动"的文件夹里说不通。它本身也是纯前端资源，没有可动的风险。
-Copy-Item (Join-Path $repo 'extension') $StageDir -Recurse
-Remove-Item (Join-Path $StageDir 'extension\test') -Recurse -Force -EA SilentlyContinue
+# 未升扩展版本时保留已发行的扩展，供本地加载和更新器查版本。
+# 后台共用文件也从同一份取，防止工作区里开发中的扩展逻辑悄悄进入后台。
+$browserExt = Join-Path $StageDir 'extension'
+& (Join-Path $internal 'node.exe') (Join-Path $repo 'installer\extension-source.cjs') $browserExt
+if ($LASTEXITCODE -ne 0) { Fail '准备扩展失败，请核对 installer\extension-release.json 指向的提交和扩展版本' }
 # 后台也读取这些共用模块；包内后台在 internal 下，相对引用需要同层 extension。
 $sharedExt = Join-Path $internal 'extension'
 New-Item -ItemType Directory -Path $sharedExt -Force | Out-Null
 $sharedNames = @('onward-handoff-model.js', 'guided-reading-model.js', 'reading-source-units.js', 'reader-format.js', 'source-popover-position.js', 'reading-source-preview.js', 'translate-protocol.js')
 foreach ($name in $sharedNames) {
-  Copy-Item (Join-Path $repo ('extension\' + $name)) $sharedExt
+  Copy-Item (Join-Path $browserExt $name) $sharedExt
 }
 # 漏拷的代价（2026-12-20 真踩到）：agent\lib\translate-chat.js 顶部 import 了
 # ../../extension/translate-protocol.js，而名单里没有它 → 便携包里 receiver 启动即
@@ -426,6 +432,16 @@ foreach ($f in @($scanDirs | Where-Object { Test-Path -LiteralPath $_ } | ForEac
 }
 if ($sharedMissing.Count) {
   Fail ('包内后台引用了 internal\extension\ 下不存在的共用模块：' + [Environment]::NewLine + '   ' + (($sharedMissing | Sort-Object -Unique) -join ([Environment]::NewLine + '   ')) + [Environment]::NewLine + '   把对应文件名补进 $sharedNames 与 zip 校验清单，否则 receiver 一启动就 ERR_MODULE_NOT_FOUND。')
+}
+# 用包里的程序跑旧侧栏请求和结果页回读，不能让开发目录的新扩展替旧版通过检查。
+Write-Step '检查扩展与后台能否一起完成代读...'
+$previousStage = $env:COREAD_STAGE_DIR
+try {
+  $env:COREAD_STAGE_DIR = (Resolve-Path -LiteralPath $StageDir).Path
+  & (Join-Path $internal 'node.exe') --test (Join-Path $repo 'agent\test\desktop-extension-compat.test.js')
+  if ($LASTEXITCODE -ne 0) { Fail '随包扩展与后台的代读检查未通过' }
+} finally {
+  $env:COREAD_STAGE_DIR = $previousStage
 }
 # 教程（2026-10-20 起）不再是一套内置的虚拟书，改成一本真 PDF 由用户放进书库，
 # 所以 extension\tutorial\ 那一整套已经删除——这里不再有关于它的任何校验。
@@ -750,6 +766,16 @@ $need = @(
   'internal\agent\index.js',
   'internal\agent\AGENT.md',
   'internal\agent\lib\paths.js',
+  'internal\agent\lib\l3-tasks-graph.js',
+  'internal\agent\lib\main-turn-graph.js',
+  'internal\agent\lib\guided-reading-graph.js',
+  'internal\agent\lib\onward-reading-graph.js',
+  'internal\agent\lib\onward-reading-prompts.js',
+  'internal\agent\lib\langsmith-trace.js',
+  'internal\agent\lib\usage-funnels.js',
+  'internal\agent\node_modules\langsmith\package.json',
+  'internal\agent\node_modules\@langchain\langgraph\package.json',
+  'internal\agent\node_modules\@langchain\core\package.json',
   'internal\extension\onward-handoff-model.js',
   'internal\extension\guided-reading-model.js',
   'internal\extension\source-popover-position.js',
@@ -757,6 +783,7 @@ $need = @(
   'internal\extension\reading-source-units.js',
   'internal\extension\reader-format.js',
   'internal\extension\translate-protocol.js',
+  'extension\manifest.json',
   'extension\reader-appearance.js',
   'extension\reader-ebook.js',
   'extension\reader-format.js',

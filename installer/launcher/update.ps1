@@ -235,6 +235,45 @@ if ($curVer -and ([version]($newVer + '.0') -lt [version]($curVer + '.0'))) {
   Say "  ⚠️ 新包版本比当前低，这是降级。要继续就继续，出问题可用旧包再升回来。"
 }
 
+function Get-ContentHash([string]$file) {
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $stream = $null
+  try {
+    $stream = [System.IO.File]::OpenRead($file)
+    return [BitConverter]::ToString($sha.ComputeHash($stream))
+  } finally {
+    if ($stream) { $stream.Dispose() }
+    $sha.Dispose()
+  }
+}
+
+# 完整包仍带一份扩展供首次安装。已安装的目录逐个文件相同时，保留原目录，
+# 让浏览器可以继续读它。同版本也可能缺文件或损坏，所以不能只看版本号。
+function Test-SameExtension([string]$source, [string]$installed) {
+  if (-not (Test-Path -LiteralPath $installed -PathType Container)) { return $false }
+  try {
+    $expected = @(Get-ChildItem -LiteralPath $source -Recurse -File -Force)
+    $local = @(Get-ChildItem -LiteralPath $installed -Recurse -File -Force)
+    if (-not $expected.Count -or $local.Count -ne $expected.Count) { return $false }
+    foreach ($file in $expected) {
+      $dest = Join-Path $installed $file.FullName.Substring($source.Length + 1)
+      if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { return $false }
+      if ((Get-ContentHash $file.FullName) -ne (Get-ContentHash $dest)) { return $false }
+    }
+    return $true
+  } catch { return $false }
+}
+
+$replaceDirs = $PROG_DIRS
+$extensionChanged = $false
+if (-not $Delta) {
+  $extensionChanged = -not (Test-SameExtension (Join-Path $pkgRoot 'extension') (Join-Path $root 'extension'))
+  if (-not $extensionChanged) {
+    $replaceDirs = @($PROG_DIRS | Where-Object { $_ -ne 'extension' })
+    Step '浏览器扩展文件一致，保留现有目录'
+  }
+}
+
 # ── 5. 停机：复用包里的 stop.bat（不自己再写一份停机哨兵路径）──────────
 function Test-CoReadRunning([string]$r) {
   $hits = 0
@@ -282,15 +321,19 @@ if ($Delta) {
   # 差量模式只动真的会变的文件：要覆盖的目标 + 本地比新清单多出来（会被删掉）的旧程序文件
   foreach ($f in @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Force -EA SilentlyContinue)) {
     $rel = $f.FullName.Substring($tmp.Length + 1).Replace('\', '/')
+    if ($rel -like 'extension/*') { $extensionChanged = $true }
     $dstFull = Join-Path $root ($rel.Replace('/', '\'))
     if (Test-Path -LiteralPath $dstFull) { $toRemove.Add($dstFull) }
   }
-  foreach ($d in $PROG_DIRS) {
+  foreach ($d in $replaceDirs) {
     $full = Join-Path $root $d
     if (-not (Test-Path -LiteralPath $full)) { continue }
     foreach ($f in @(Get-ChildItem -LiteralPath $full -Recurse -File -Force -EA SilentlyContinue)) {
       $rel = $f.FullName.Substring($root.Length + 1).Replace('\', '/')
-      if (-not $targetFiles.ContainsKey($rel)) { $toRemove.Add($f.FullName) }
+      if (-not $targetFiles.ContainsKey($rel)) {
+        $toRemove.Add($f.FullName)
+        if ($d -eq 'extension') { $extensionChanged = $true }
+      }
     }
   }
   foreach ($f in ($PROG_ROOT_FILES + $OBSOLETE_ROOT_FILES)) {
@@ -300,7 +343,7 @@ if ($Delta) {
   }
   $toRemove = @($toRemove | Sort-Object -Unique)
 } else {
-  foreach ($d in $PROG_DIRS) {
+  foreach ($d in $replaceDirs) {
     $full = Join-Path $root $d
     if (Test-Path -LiteralPath $full) {
       foreach ($f in @(Get-ChildItem -LiteralPath $full -Recurse -File -Force -EA SilentlyContinue)) { $toRemove.Add($f.FullName) }
@@ -322,8 +365,8 @@ if ($locked.Count) {
   Write-Host "`n[错误] 有 $($locked.Count) 个文件正被占用，已中止（什么都没删）：" -ForegroundColor Red
   $locked | Select-Object -First 6 | ForEach-Object { Write-Host "   $_" }
   if ($locked.Count -gt 6) { Write-Host "   …另有 $($locked.Count - 6) 个" }
-  Write-Host "`n  最常见的原因：浏览器还开着（它盯着 extension\ 这个目录）。关掉浏览器再跑一遍。"
-  Fail '文件占用检查未通过，请关闭浏览器后重试。'
+  if ($extensionChanged) { Step '如果浏览器正在使用随包扩展，请先关闭浏览器。' }
+  Fail '请关闭占用上述文件的程序后重试。'
 }
 Step "待替换 $($toRemove.Count) 个文件，没有占用"
 
@@ -343,7 +386,7 @@ if ($Delta) {
   # 差量树本身就是「相对路径 → 文件」，直接整树合并过去（robocopy 比逐文件 Copy-Item 快得多）
   Invoke-Robocopy $tmp $root
 } else {
-  foreach ($d in $PROG_DIRS) {
+  foreach ($d in $replaceDirs) {
     $full = Join-Path $root $d
     if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Recurse -Force }
   }
@@ -351,7 +394,7 @@ if ($Delta) {
     $full = Join-Path $root $f
     if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Force }
   }
-  foreach ($d in $PROG_DIRS) {
+  foreach ($d in $replaceDirs) {
     $src = Join-Path $pkgRoot $d
     $dst = Join-Path $root $d
     if (Test-Path -LiteralPath $src) { Invoke-Robocopy $src $dst }
@@ -378,18 +421,6 @@ if (-not (Test-Path -LiteralPath (Join-Path $root 'logs'))) {
   New-Item -ItemType Directory -Path (Join-Path $root 'logs') -Force | Out-Null
 }
 Step '程序文件已替换'
-
-function Get-ContentHash([string]$file) {
-  $sha = [System.Security.Cryptography.SHA256]::Create()
-  $stream = $null
-  try {
-    $stream = [System.IO.File]::OpenRead($file)
-    return [BitConverter]::ToString($sha.ComputeHash($stream))
-  } finally {
-    if ($stream) { $stream.Dispose() }
-    $sha.Dispose()
-  }
-}
 
 # ── 8. 复核：新包里的文件是不是都落地了，版本号对不对 ──────────────────
 Say "`n[5/6] 核对安装文件是否与更新包一致…"
@@ -498,9 +529,12 @@ Say "安装目录：$root"
 Say '个人数据：已保留（阅读记录、聊天、画像与个人模型不参与替换）'
 Say "CoRead 启动：$restartStatus"
 Write-Host '========================================' -ForegroundColor Green
-Write-Host "`n浏览器扩展还需手动生效：" -ForegroundColor Yellow
-Say '  1. 到浏览器的「扩展程序」页，点 CoRead 的「重新加载」。'
-Say '  2. 重新打开阅读器，并刷新原先开着的微信读书等页面。'
-Say '程序文件已经更新完成；上面这两步是让浏览器读入新代码。'
+if ($extensionChanged) {
+  Say '随包的浏览器扩展已更新。从商店安装的扩展由商店更新。'
+  Say '如果手动加载了本目录里的扩展，请到浏览器的「扩展程序」页点 CoRead 的「重新加载」。'
+  Say '然后重新打开阅读器，并刷新原先开着的微信读书等页面。'
+} else {
+  Say '浏览器扩展未改动，无需重新加载。'
+}
 Say "`n核对完结果后，可按任意键关闭窗口。"
 exit 0

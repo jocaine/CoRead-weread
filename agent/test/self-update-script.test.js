@@ -28,7 +28,9 @@ const SELF_UPDATE_PS1 = path.join(ROOT, 'installer', 'launcher', 'self-update.ps
 const PROTOCOL_VBS = path.join(ROOT, 'installer', 'launcher', 'coread-protocol.vbs')
 
 const w = (p, text) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text) }
-const psSync = (args) => spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ...args], { encoding: 'utf8', timeout: 60000 })
+// 从 PowerShell 7 运行测试时别把它的模块目录传给 Windows PowerShell 5.1，否则找不到 Get-FileHash。
+const psEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath'))
+const psSync = (args) => spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ...args], { encoding: 'utf8', timeout: 60000, env: psEnv })
 
 // ── 测试用发布钥匙：只在临时目录里生成，和正式的发布钥匙无关 ─────────────────
 const keyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coread-self-update-keys-'))
@@ -70,7 +72,7 @@ function signManifest(workDir, text) {
 
 function runPs(args, timeoutMs = 120000) {
   return new Promise((resolve) => {
-    const child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ...args], { timeout: timeoutMs })
+    const child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ...args], { timeout: timeoutMs, env: psEnv })
     let stdout = '', stderr = ''
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8')
     child.stdout.on('data', d => { stdout += d })
@@ -263,5 +265,5 @@ test('coread:// 协议交付：处理脚本纯 ASCII 且能被 cscript 编译；
   const tray = fs.readFileSync(path.join(ROOT, 'installer', 'launcher', 'tray.ps1'), 'utf8')
   assert.match(tray, /Register-CoreadProtocol/, '托盘要登记 coread:// 协议')
   assert.match(tray, /打开程序文件夹/, '托盘要有「打开程序文件夹」')
-  assert.match(tray, /检查更新（下载后装回这个文件夹）/, '托盘要有「检查更新」')
+  assert.match(html, /id="check-update"[^>]*>检查 Windows 更新</, '检查更新入口已移到扩展的连接页')
 })

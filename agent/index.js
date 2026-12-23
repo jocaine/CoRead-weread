@@ -38,7 +38,7 @@ import { recordReadingEmbeddingFeedback } from './lib/reading-embedding-feedback
 import { retrievalTurn, retrieveDiscussion } from './lib/retrieval-query.js'
 // 聊天存储（2026-10-02 方案 B）：SQLite 取代 chat_input/chat_output.jsonl + 游标 + 指纹台账。
 // id = 队列游标；status = 已回复/待重试；reply_to = 提问↔回答的直接引用。见 lib/chat-store.js 头部。
-import { openChatStore } from './lib/chat-store.js'
+import { openChatStore, rowToMessage } from './lib/chat-store.js'
 import { withReplyAnnotations as formatReplyAnnotations, replyAnnotationsOf } from './lib/reply-annotations.js'
 // 自由模式多对话（2026-11 用户定调）：每个自由对话 = 一个独立 bookKey（隔离链路复用
 // "按书隔离"），注册表管标题/活跃时间/归档状态；归档时可选择保存记忆、收编进正式拓扑图。
@@ -55,6 +55,9 @@ import { canRetryError, isNetworkError, networkErrorMessage, isFatalConfigError,
 // 额度/鉴权类致命错误后的轻量探测 + 间隔节奏（2026-12 改：不再盲等 10 分钟）
 import { probeQuotaReady } from './lib/quota-probe.js'
 import { createQuotaRecovery } from './lib/quota-recovery.js'
+// LangSmith 开发期追踪（2026-12-21）：默认关闭；data/config/env 里显式启用且给了 key 才挂载，
+// 通过包住全局 fetch 记录真实 /chat/completions 的完整提示词/返回，不改各调用点。
+import { installLangSmithTracing } from './lib/langsmith-trace.js'
 // 引用自带的「划线附近原文」（PDF 阅读器那条路）：微读的书靠 chapters\ 正文取上下文，
 // PDF 没有正文，上下文随标注一起来 —— 认领规则见该模块头部注释。
 import { annotationContextFor, annotationRefFor } from './lib/annotation-context.js'
@@ -75,13 +78,22 @@ import { assembleCallHist } from './lib/l3-driver.js'
 // 纯逻辑（材料渲染、提示词、报告解析、流水线），LLM 调用与图查询都由 say() 注入，
 // 所以能拿假模型跑整条链路（test/l3-tasks.test.js）。
 import { runTasksPipeline } from './lib/l3-tasks.js'
+// L3 编排改走 LangGraph（2026-12-20）：节点/连线/状态在 lib/l3-tasks-graph.js。
+// 旧手写版保留作回退；开关见 data\config\l3-engine（legacy 才切回旧路径）。
+import { createTasksGraphRun } from './lib/l3-tasks-graph.js'
+// 主对话单轮改走 LangGraph（2026-12-20）：查引用 → 判栈 → 回答 → 落库 的顺序显式成图；
+// 命令类消息仍由 processMessage 的旧处理器直接处理。开关见 data\config\main-engine。
+import { createMainTurnRun } from './lib/main-turn-graph.js'
 // 联网搜索（2026-10-27）：R1 的「验：」行拿去查网页，结果与派题**并行**，最后一起交给终稿。
 // 走的是 DeepSeek 自己的 Search 接口（不是 function calling，见 lib/web-search.js 文件头）。
 import { searchVerifyPoints } from './lib/web-search.js'
+import { recentOnwardQuestions } from './lib/onward-reading-prompts.js'
 import { runOnwardReading } from './lib/onward-reading.js'
+import { createOnwardReadingRun } from './lib/onward-reading-graph.js'
 import { publishOnwardProgress } from './lib/onward-source.js'
 import { appendPolishAudit } from './lib/polish-audit.js'
 import { readingRequest, runGuidedReading } from './lib/guided-reading.js'
+import { createGuidedReadingRun } from './lib/guided-reading-graph.js'
 // 代读现场日志（2026-12-11）：同步写 logs\reading.jsonl，不走标准输出（那层是缓冲区，
 // 出事时经常还没有内容）。见文件头注释——它的存在就是"别再靠猜查代读失败"。
 import { appendReadingTrace } from './lib/reading-trace.js'
@@ -113,6 +125,9 @@ import {
   BUILTIN_GRAPH_RESULTS_FILE, PROFILE_FILE, AGREEMENT_FILE,
   HIST_CURSOR_FILE, SESSIONS_DIR, LOGS_DIR, LAYOUT_KIND, layoutSummary,
   L3_DUMP_FILE, L3_DUMP_JSON, L3_DEBUG_FILE, L3_TRACE_DIR,
+  L3_ENGINE_FILE,
+  MAIN_ENGINE_FILE,
+  READING_ENGINE_FILE,
   ensureDirs, migrateRenamedFiles, detectUnmigrated, scriptCommand,
   sessionStopFile, listSessionStopFiles, CONCURRENCY_LOG, AGREEMENT_PREVIEW_DIR,
   PACKAGE_ROOT,
@@ -1175,6 +1190,24 @@ function l3DebugWanted() {
 }
 
 /**
+ * 命题递归走哪套编排：默认 LangGraph 图版；显式写 legacy 才回退到手写版。
+ * 取值顺序：环境变量 COREAD_L3_ENGINE（开发/测试）→ data\config\l3-engine（运行时，现读）。
+ * 不回写任何文件；读不到或写错值一律按 graph 处理。
+ */
+function l3EngineWanted() {
+  return workflowEngineWanted('COREAD_L3_ENGINE', L3_ENGINE_FILE)
+}
+function workflowEngineWanted(envName, file) {
+  let raw = String(process.env[envName] || '').trim().toLowerCase()
+  if (!raw) {
+    try { raw = fs.readFileSync(file, 'utf8').trim().toLowerCase() } catch {}
+  }
+  return raw !== 'legacy' && raw !== 'old' && raw !== 'off'
+}
+function mainEngineWanted() { return workflowEngineWanted('COREAD_MAIN_ENGINE', MAIN_ENGINE_FILE) }
+function readingEngineWanted() { return workflowEngineWanted('COREAD_READING_ENGINE', READING_ENGINE_FILE) }
+
+/**
  * 存本轮输入（A/B 重放用）。只在该轮真的走 L3 时调用，由 l3DebugWanted 把关。
  * 永不抛：抓取失败绝不影响这一轮对话。
  */
@@ -1244,6 +1277,7 @@ async function say(userText, options = {}) {
   let displayContent = ''  // 展示文本（历史遗留的 MEMORIZE 标记会被剥掉，见 stripMemorize）
   let started = false  // 是否已写过流式记录
   let replyRowId = 0   // 本轮回答落库的行 id：hist 的截尾点位要它（apiMessages 发出去前会剥掉）
+  let stream = null    // 下方按路径选定的流式生成器；catch 里要关闭它
 
   try {
     // 本次调用喂 enriched（userText）：历史（hist，原话 storeText）整体保留，
@@ -1422,8 +1456,9 @@ async function say(userText, options = {}) {
         chars: String(rq.text || '').length,
       })
     }
-    const stream = options.guidedReading
-      ? (options.guidedReading.request.scope === 'onward' ? runOnwardReading : runGuidedReading)({ ...tasksDeps, request: options.guidedReading.request, message: options.guidedReading.message,
+    stream = options.guidedReading
+      ? (() => {
+          const readingDeps = { ...tasksDeps, request: options.guidedReading.request, message: options.guidedReading.message,
           // 代读的现场日志（2026-12-11）：标准输出那层是缓冲区，不保证当场落盘——2026-12
           // 一支视频两次分段都没过，原因在标准输出里躺了几个小时、文件却显示 0 字节。
           // 这里把每一步的进度同步写进 logs\reading.jsonl，出问题时有现场可查。
@@ -1445,6 +1480,13 @@ async function say(userText, options = {}) {
           // 读者背景去决定亲读/带过是错的）。那一节是热点节点的 point 原文，留在画像
           // 文件里给普通问答用，代读这条路径剥掉。
           readerProfile: stripTopicsSection(readIfExists(PROFILE_FILE)),
+          // 从这里替我读的默认体验也要承接同书问题。代读仍不改普通对话历史。
+          ...(options.guidedReading.request.scope === 'onward' && key === baseBookId(options.guidedReading.message.bookId)
+            ? { readerQuestions: recentOnwardQuestions({
+                history: histories.get(key), bookKey: key, beforeId: options.replyTo,
+                getMessage: id => rowToMessage(chatStore().getMessage(id)),
+              }) }
+            : {}),
           // 观点归属：视频口播稿常大段照读别人的话，先单独标一次（2026-12-10 用户实报"整段
           // 都是毛的发言却只标了一段"）。塞进分段调用会标半句/标错人，必须独立调用；只对视频开。
           attribution: options.guidedReading.request.scope !== 'onward',
@@ -1466,8 +1508,15 @@ async function say(userText, options = {}) {
             const prepared = await graphVectorSearch.ready(graph.nodes)
             return graphVectorSearch.search(query, prepared)
           },
-        })
-      : path === 'tasks' ? runTasksPipeline(tasksDeps)
+          }
+          // 代读（固定范围 + 自主往后读）默认走 LangGraph 图版；legacy 才回退旧实现。
+          const useGraph = readingEngineWanted()
+          return options.guidedReading.request.scope === 'onward'
+            ? (useGraph ? createOnwardReadingRun(readingDeps).run() : runOnwardReading(readingDeps))
+            : (useGraph ? createGuidedReadingRun(readingDeps).run() : runGuidedReading(readingDeps))
+        })()
+      : path === 'tasks'
+        ? (l3EngineWanted() ? createTasksGraphRun(tasksDeps).run() : runTasksPipeline(tasksDeps))
       : callLLMStreamWithRetry(options.maxTokens || 8192,
         assembleCallHist({ hist, persona, anchored }), { kind: usageKind, conv: key })
     let lastWrite = 0
@@ -1551,6 +1600,11 @@ async function say(userText, options = {}) {
       })
     }
   } catch (e) {
+    // 显式关闭上游生成器。L3 图版的节点由 LangGraph 直接驱动，不会因为消费者不再
+    // 调用 next() 就自动停下；不关的话用户点停止后后台仍会把模型流读到底并继续发事件。
+    // 对已经结束/还没启动的生成器，return() 是空操作；这里吞掉关闭时的次生错误，
+    // 后面仍按原来的中止/失败分支收尾。
+    try { await stream?.return?.() } catch {}
     // 用户停止（2026-02 用户定调"当没问过"）：不写失败气泡、不加 ⚠️、不标作废入库，
     // 只把这一轮留下的痕迹收干净，然后返回中止标记让调用方跳过入栈那一步。
     // 与下面普通失败的区别：失败是"还欠用户一个答案"（入库 + 下轮重试），
@@ -2680,6 +2734,17 @@ function enrichChatMessage(msg) {
 // 2026-10-26：终端 REPL 那条入口已删（托盘模式下 stdin 不是终端，那个 `> ` 提示符从未可用）。
 // 现在进程只做一件事：读库里 status = 'pending' 的提问 → 逐条 say() → 写回答。
 async function main() {
+  const langsmithTrace = installLangSmithTracing()
+  if (langsmithTrace.enabled) {
+    const where = langsmithTrace.addressing === 'agent'
+      ? `Agent ${langsmithTrace.agentId} · 环境 ${langsmithTrace.agentEnvironment}`
+      : `项目 ${langsmithTrace.project}`
+    console.log(`  [LangSmith] 开发期追踪已开启：${where}，地址 ${langsmithTrace.endpoint}`)
+    console.log('  [LangSmith] 注意：完整提示词与模型返回会上传到该地址；排查完请在 data\\config\\env 把 LANGSMITH_TRACING 设为 false 并重启。')
+  } else if (langsmithTrace.requested) {
+    const why = { 'missing-key': '缺少 LANGSMITH_API_KEY', 'incomplete-agent': 'Agent 寻址需要同时配置 LANGSMITH_AGENT_ID 与 LANGSMITH_AGENT_ENVIRONMENT', 'invalid-agent-id': 'LANGSMITH_AGENT_ID 格式不对', 'invalid-agent-environment': 'LANGSMITH_AGENT_ENVIRONMENT 必须是 local / development / staging / production' }[langsmithTrace.reason] || '配置不完整'
+    console.log(`  [LangSmith] 配置了 LANGSMITH_TRACING 但${why}，未启用追踪。`)
+  }
   console.log('📖 CoRead 共读 agent 已启动')
   console.log(`   ${layoutSummary()}`)
   console.log('   回答流程：核查事实清单 → 联网与读取旧讨论 → 直接回复（/l3 debug on|off 控制调试）')
@@ -2892,6 +2957,9 @@ async function main() {
       console.log('\n[侧栏] ' + sr.reply + '\n')
       return
     }
+    // 普通问答：默认交给 LangGraph 编排（查引用 → 判栈 → 回答 → 按结果落库）。
+    // 命令类消息已在上面各自处理并返回；这里开始才是真正的主对话工作流。
+    if (mainEngineWanted()) return processMessageGraph(msg, key, fixedReading, onFirstText)
     // 自由对话（任意自由 key）不改变"正在读的书"：对话结束后，后续无 bookId 的
     // 自由消息仍应归属真实阅读的书，而不是滞留在自由模式
     if (!fixedReading && msg.bookId && key !== currentBookKey && !isFreeKey(key)) {
@@ -3005,6 +3073,89 @@ async function main() {
     // 代读成稿不记成"上一轮 AI 回复"：它不进讨论，下一问的判专题化降级判定没有理由
     // 把一篇成稿当 AI 上一轮说的话（2026-12-08 用户定：代读结果要当原文，不当聊天回答）。
     if (!fixedReading) lastReplyByBook[key] = { content: stripCodeBlocks(reply), selected: selectionFromMsg(msg) }
+  }
+
+  /**
+   * 普通问答的一轮，走 LangGraph 图版（2026-12-20）。
+   * 命令类消息与各命令处理器留在上面的 processMessage 里；这里从“查引用”开始接管普通讨论。
+   * 各节点只调用现有函数，把状态交给下一节点；失败/停止/致命/成功四种收尾各自成节点。
+   */
+  async function processMessageGraph(msg, key, fixedReading, onFirstText) {
+    const turn = createMainTurnRun({
+      resolveCitations: async () => {
+        if (!fixedReading && msg.bookId && key !== currentBookKey && !isFreeKey(key)) currentBookKey = key
+        if (graph.nodes.length) appendAgentState('resolve', key)
+        // 代读由正文提出检索问题；不能把“/代读”当作用户的知识问题去查旧讨论。
+        if (fixedReading) return { candidates: [], l3: '' }
+        return await resolveCitations(msg, key)
+      },
+      isStopped: () => consumeSessionStop(key, msg.timestamp),
+      discardStopped: () => discardStoppedTurn({ conv: msg.conv, questionId: msg.id, turnTs: msg.timestamp }),
+      reportResolveFailure: (error) => {
+        const note = '⚠️ 旧讨论查找准备失败，本轮尚未开始回答。请点击下方“重试”，原问题和引用会保留。'
+        appendChatOutput('assistant', note, key, { replyTo: msg.id, status: 'failed' })
+        markMessage(msg.id, { status: 'failed', error: String(error.message).slice(0, 200) })
+        console.log('  [会意检索] ' + note + ' 原因：' + error.message)
+      },
+      prepareTurn: (citesR) => {
+        let citesFinal = []
+        if (isFreeKey(key) && Array.isArray(msg.refs)) {
+          citesFinal = msg.refs.filter((id) => graph.nodes.some((n) => n.id === id))
+          console.log(`  [自由模式] 引用以窗体为准（${citesFinal.length} 条）${citesFinal.length ? '：' + citesFinal.join('、') : ''}`)
+        }
+        const userMsg = withReplyAnnotations(enrichChatMessage(msg), replyAnnotationsOf(msg))
+        // AI-017：侧栏入库只留"划线原文(引用) + 你的提问"，不含 [正在共读] 章节窗口；自由消息保持原话。
+        const storeText = msg.selectedText
+          ? `【划线】《${msg.bookTitle || ''}》${msg.chapter || ''}\n划线原文：${msg.selectedText}\n我的提问：${withReplyAnnotations(msg.content, replyAnnotationsOf(msg))}`
+          : withReplyAnnotations(msg.content, replyAnnotationsOf(msg))
+        appendAgentState('answer', key, { questionId: msg.id, turnTs: msg.timestamp })
+        const lastR = lastReplyByBook[key]
+        const stackUnit = buildTopicUnit(msg, lastR ? lastR.content : null, lastR ? lastR.selected : undefined)
+        if (citesR.retrievalQuery) stackUnit.questionPreview = citesR.retrievalQuery
+        return { citesFinal, userMsg, storeText, stackUnit }
+      },
+      judgeStack: async (prepared) => {
+        const stackDecision = fixedReading ? null : await judgeStackTurn(key, prepared.stackUnit, prepared.citesFinal)
+        // 继承：同一段讨论继续（pushed）才继承；弹栈、或不入栈都不继承（见 lib/l3-live.js）
+        const inherited = stackDecision && stackDecision.action === 'pushed' ? readLive(key) : []
+        if (inherited.length) console.log(`  [l3] 继承上一轮有效来路 ${inherited.length} 个：${inherited.join('、')}`)
+        const hitsThisRound = [...new Set([...prepared.citesFinal, ...inherited])]
+        return { stackDecision, inherited, hitsThisRound }
+      },
+      answer: async (prepared, stack, citesR) => {
+        const sayOpts = {
+          bookKey: key, storeText: prepared.storeText, assistantSelected: selectionFromMsg(msg), l3: citesR.l3,
+          l3Hits: stack.hitsThisRound, l3Candidates: citesR.candidates, retrievalQuery: citesR.retrievalQuery,
+          retrievalMatches: citesR.retrievalMatches, answerForm: citesR.answerForm,
+          inheritedHits: stack.inherited, citeHits: prepared.citesFinal,
+          relevanceConfirmedIds: citesR.relevanceConfirmedIds,
+          replyTo: msg.id, replyToTs: msg.timestamp, onFirstText,
+          ...(fixedReading ? { guidedReading: { request: fixedReading, message: msg } } : {}),
+        }
+        const reply = await say(prepared.userMsg, sayOpts)
+        return { reply, fatalError: sayOpts.fatalError, aborted: isAbortedReply(reply), sayOpts }
+      },
+      handleFatal: async (prepared, stack, replied) => {
+        const note = fatalErrorMessage(replied.fatalError)
+        if (quota.enter()) appendChatOutput('system', note, key)   // 一次暂停只提示一次
+        console.log('\n[侧栏] ' + note + '\n')
+      },
+      markFailed: async (prepared, stack, replied) => {
+        // 非致命失败（网络/截断/空流）：status=failed → 等待用户手动重试；不再自动重发。
+        quota.recover()
+        markMessage(msg.id, { status: 'failed', error: String(replied.reply).slice(0, 200) })
+      },
+      persistSuccess: async (prepared, stack, replied) => {
+        // 这一轮没撞上致命错误 = 服务可用；若此前因额度暂停，立刻放行队列。
+        quota.recover()
+        markMessage(msg.id, { status: 'ok' })
+        console.log('\n[侧栏] ' + stripCodeBlocks(replied.reply) + '\n')
+        // 代读不判栈、也不许入栈：它不进讨论，不写 lastReplyByBook（2026-12-08 用户定）。
+        if (!fixedReading) await applyStackTurn(key, prepared.stackUnit, replied.reply, stack.stackDecision, replied.sayOpts?.turnUsed)
+        if (!fixedReading) lastReplyByBook[key] = { content: stripCodeBlocks(replied.reply), selected: selectionFromMsg(msg) }
+      },
+    })
+    return await turn.run()
   }
 
   // 两组任务独立派发。普通回复按会话排顺序，代读按提问编号独立运行。

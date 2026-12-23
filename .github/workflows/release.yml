@@ -1,7 +1,7 @@
 # 推 tag 就自动发版：打包便携包 → 上传国内下载源（先 ZIP，再按扩展版本的配套清单，最后 latest.json）→ 建 Release → 传附件
 #
 # 用法：改完 Windows 后台的版本号（receiver/package.json），然后
-#     git commit -am "release: v2.0.4"
+#     git commit -m "release: v2.0.4"  # 只提交已选择的文件，避免捎上尚在开发的页面
 #     git tag v2.0.4
 #     git push origin main --tags
 # 剩下的这里全自动做掉。
@@ -37,6 +37,19 @@ jobs:
     steps:
       - name: 取出代码
         uses: actions/checkout@v4
+
+      # 浅检出只包含本次提交。只发桌面版时，另取一次上架扩展对应的提交，
+      # 不拉取整个仓库历史，也不切换当前工作目录。
+      - name: 准备已发行的浏览器扩展
+        shell: pwsh
+        run: |
+          $stable = [IO.File]::ReadAllText('installer/extension-release.json') | ConvertFrom-Json
+          $browser = [IO.File]::ReadAllText('extension/manifest.json') | ConvertFrom-Json
+          if ($browser.version -eq $stable.version) {
+            if ($stable.commit -notmatch '^[0-9a-f]{40}$') { throw '扩展来源提交无效' }
+            git fetch --no-tags --depth=1 origin $stable.commit
+            if ($LASTEXITCODE -ne 0) { throw '无法获取已发行的扩展' }
+          }
 
       - name: 装 Node（打包程序与本地模型组件）
         uses: actions/setup-node@v4
@@ -81,11 +94,9 @@ jobs:
           # 这里不接管道、不做包装：交回控制台，让脚本的输出原样进日志
           ./installer/pack-portable-zip.ps1 -NodeDir $nodeDir
 
-      # 一次发版打两个包：上面是 Windows 便携包（给用户的，里面带一份可加载的 extension\ 目录），
-      # 这里是给 Chrome / Edge 商店送审用的纯扩展 zip（只含扩展运行文件，约 3 MB；manifest.json 必须在 zip 根，
-      # 不能套顶层文件夹，否则商店不认）。商店包不进 OSS、不进自动更新链，只作为 Release 附件 / 本地 build\out 留档。
-      - name: 打包浏览器商店扩展包
-        run: node installer/pack-store-extension.cjs
+      # 只有扩展本身升版才另出商店包。更新索引仍然照常发布给兼容的旧扩展。
+      - name: 按扩展版本决定是否打包商店附件
+        run: node installer/pack-store-extension.cjs --if-new
 
       - name: 校验 tag 与 Windows 后台版本一致
         shell: pwsh
@@ -100,8 +111,8 @@ jobs:
           }
 
       # 2026-12 起不再上传 Actions artifacts：GitHub 下载 artifact 时总会再套一层 zip，
-      # 用户拿到的是"压缩包里还有一个压缩包"，很容易懵。两个包直接挂到下面的 GitHub Release 附件上，
-      # 下载下来就是原始 zip（便携包里套 CoRead-<版本> 文件夹；商店包平铺，供商店后台上传）。
+      # 用户拿到的是"压缩包里还有一个压缩包"，很容易懵。产物直接挂到下面的 GitHub Release 附件上，
+      # 下载下来就是原始 zip（便携包带顶层目录；扩展升版时才有平铺的商店包）。
 
       # 用户下载走国内源（阿里云 OSS），不再访问 GitHub。这一步必须在建 GitHub Release
       # 之前完成：如果 OSS 上传失败，就不应该出现一个“GitHub 上有新版、用户却下载不到”的状态。

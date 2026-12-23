@@ -21,7 +21,6 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createHash, createPrivateKey, createPublicKey, sign as signWithKey } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { portablePackageName } from '../../extension/desktop-update.js'
 import { RELEASE_PUBLIC_KEY_SPKI_B64 } from '../../extension/release-public-key.js'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -84,14 +83,27 @@ export function buildExtensionRelease(extensionVersion, desktopManifest) {
   return { extensionVersion: version, desktop: desktopManifest }
 }
 
-async function buildManifest() {
-  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'receiver', 'package.json'), 'utf8'))
-  const version = String(pkg.version || '')
-  if (!versionPattern.test(version)) fail('receiver/package.json 里的版本号不是 x.y.z：' + version)
-  const extensionManifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'extension', 'manifest.json'), 'utf8'))
-  const extensionVersion = String(extensionManifest.version || '')
-  if (!versionPattern.test(extensionVersion)) fail('extension/manifest.json 里的版本号不是 x.y.z：' + extensionVersion)
-  const fileName = portablePackageName(version)
+// 只给实际打进包里的扩展发布配套清单，避免打包后工作区升版，误把旧包推给新扩展。
+export function stagedVersions(stageDir, root = repoRoot) {
+  const read = (dir, rel) => {
+    const version = JSON.parse(fs.readFileSync(path.join(dir, rel), 'utf8')).version
+    if (typeof version !== 'string' || !versionPattern.test(version)) fail(rel + ' 里的版本号不是 x.y.z')
+    return version
+  }
+  const version = read(stageDir, 'internal/receiver/package.json')
+  const extensionVersion = read(stageDir, 'extension/manifest.json')
+  if (version !== read(root, 'receiver/package.json') || extensionVersion !== read(root, 'extension/manifest.json')) {
+    fail('打包后的版本与当前发布版本不一致，请重新打包后再发布。')
+  }
+  return { version, extensionVersion }
+}
+
+async function buildManifest(stageDir) {
+  const { version, extensionVersion } = stagedVersions(stageDir)
+  // 文件名由桌面打包脚本决定，发布不执行开发目录里可能尚未送审的页面逻辑。
+  const fileName = 'CoRead-' + version + '-portable.zip'
+  const publicKeySource = dir => fs.readFileSync(path.join(dir, 'extension/release-public-key.js'), 'utf8').replace(/\r\n/g, '\n')
+  if (publicKeySource(stageDir) !== publicKeySource(repoRoot)) fail('随包扩展的发布公钥文件与当前版本不一致，请核对扩展版本。')
   const zipPath = path.join(outDir, fileName)
   if (!fs.existsSync(zipPath)) fail('找不到 ' + zipPath + '，请先打包便携包')
   const stat = fs.statSync(zipPath)
@@ -211,11 +223,11 @@ async function buildAndUploadDelta({ client, bucketUrl, manifest, files, stageDi
 }
 
 async function main() {
-  const { zipPath, extensionVersion, manifest } = await buildManifest()
   const stageDir = process.env.COREAD_STAGE_DIR || path.join(repoRoot, 'installer', 'build', 'portable')
   if (!fs.existsSync(path.join(stageDir, 'internal', 'tray.ps1'))) {
     fail('找不到打包暂存目录（' + stageDir + '，应含 internal\\tray.ps1）。请先跑打包脚本，或设 COREAD_STAGE_DIR。')
   }
+  const { zipPath, extensionVersion, manifest } = await buildManifest(stageDir)
   const files = listProgramFiles(stageDir)
   console.log('准备发布 ' + manifest.file + '（' + (manifest.size / 1e6).toFixed(1) + ' MB）；扩展 ' + extensionVersion + ' → Windows 程序 ' + manifest.version)
   console.log('sha256 ' + manifest.sha256)

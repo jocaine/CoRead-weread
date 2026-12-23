@@ -568,6 +568,7 @@ test('导言复用最后一段调用，收到已写讲解及选用的读者历�
       complete: async ({ kind, messages }) => {
         calls.push(kind)
         if (kind === '代读分段') return segmentJson(source, [{ from: 1, to: 1, claim: '判断标准' }, { from: 2, to: 2, claim: '举例' }], { overall: '作者在讲标准。' })
+        if (kind === '代读全文概括') return { kind: 'pass', title: '全文概括', body: '这里有标准和例子，但缺少检验依据。' }
         const material = materialOf(messages[0].content)
         if (material.claim === '判断标准') {
           assert.equal(material.readerOverview, undefined)
@@ -580,7 +581,7 @@ test('导言复用最后一段调用，收到已写讲解及选用的读者历�
         assert.match(material.readerOverview.reports[0].report, /未记录用户接受/)
         return JSON.stringify({ kind: 'pass', title: '举例', reason: '只是说明', body: '随后用例子说明。', usedDiscussionIds: [], readerIntroduction: intro })
       } })) {}
-    assert.deepEqual(calls, ['代读分段', '代读段落观点', '代读段落观点'], '不新增导言请求，也不因漏填导言重写正文')
+    assert.deepEqual(calls, ['代读分段', '代读段落观点', '代读段落观点', '代读全文概括'], '两段都带过只合写一次，不新增导言请求，也不因漏填导言重写正文')
     const meta = events.find(e => e.type === 'guided-reading').meta
     assert.equal(meta.introduction, intro || '', '漏填读者判断时，不把作者摘要冒充导言')
     assert.equal(events.find(e => e.kind === '代读面向读者的导言').data.status, intro ? 'reported' : 'missing')
@@ -1108,14 +1109,22 @@ test('承接材料只提供前面各段的 claim，不等生成标题，不截�
   const fullClaim = '主张' + '字'.repeat(180)
   const parts = units.map(u => ({ from: u.n, to: u.n, claim: fullClaim }))
   const prompts = []
+  let summaries = 0
   const gen = runGuidedReading({ request: { input: source }, message: {},
     complete: async ({ kind, messages }) => {
       if (kind === '代读分段') return segmentJson(source, parts)
+      if (kind === '代读全文概括') {
+        summaries++
+        return { kind: 'pass', title: '全文概括', body: '各段主张相同。' }
+      }
+      assert.equal(kind, '代读段落观点')
       prompts.push(messages[0].content)
       return JSON.stringify({ kind: 'pass', title: '要点', reason: '可讲清', body: '观点。', usedDiscussionIds: [] })
     },
   })
   for await (const _chunk of gen) { /* 跑完整条流水线 */ }
+  assert.equal(summaries, 1, '全文合写与段落写作是两个独立的输入')
+  assert.equal(prompts.length, 40)
   const before = materialOf(prompts[prompts.length - 1]).before
   assert.deepEqual(before, Array.from({ length: 39 }, () => ({ claim: fullClaim })), '前面39段只保留主张，不带生成结果')
   assert.equal(before[0].claim, fullClaim, 'claim 原样带上，不做任何截断')

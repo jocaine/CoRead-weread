@@ -143,6 +143,7 @@ export const SESSIONS_DIR = path.join(DATA_DIR, 'sessions')
 export const READING_DIR = path.join(DATA_DIR, 'reading')
 export const VIDEO_TRANSCRIPTS_DIR = path.join(READING_DIR, 'video-transcripts')
 export const RUNTIME_DIR = path.join(DATA_DIR, 'runtime')
+export const FUNNEL_STATE_FILE = path.join(RUNTIME_DIR, 'usage-funnels.json')
 export const TOOLBOX_DIR = path.join(DATA_DIR, 'toolbox')
 export const SPEECH_MODEL_DIR = path.join(DATA_DIR, 'speech', 'sensevoice')
 export const SPEECH_CONFIG_FILE = path.join(DATA_DIR, 'speech', 'config.json')
@@ -171,6 +172,14 @@ export const ENV_FILE = path.join(CONFIG_DIR, 'env')
 //   ② 把命题递归的全过程写成 Markdown（RUNTIME_DIR\l3-trace\时间.md），一轮一份、边跑边写。
 // 不看内容只看存在：删掉文件就停止，不用重启。`l3-dump` 是早十几分钟的旧名字，等价。
 export const L3_DEBUG_FILE = path.join(CONFIG_DIR, 'l3-debug')
+// 命题递归的编排引擎（2026-12-20）：一行纯文本，取值 graph / legacy。
+// 不存在或写别的值 = graph（LangGraph 新路径）；写 legacy 则回到手写 runTasksPipeline。
+// 和 l3-debug 一样每轮现读，改完下一轮生效、不用重启。
+export const L3_ENGINE_FILE = path.join(CONFIG_DIR, 'l3-engine')
+// 主对话单轮编排的引擎（2026-12-20）：一行纯文本，取值 graph / legacy；默认 graph。
+export const MAIN_ENGINE_FILE = path.join(CONFIG_DIR, 'main-engine')
+// 代读（固定范围 + 自主往后读）编排的引擎（2026-12-20）：一行纯文本，graph / legacy；默认 graph。
+export const READING_ENGINE_FILE = path.join(CONFIG_DIR, 'reading-engine')
 export const L3_TRACE_DIR = path.join(RUNTIME_DIR, 'l3-trace')
 export const L3_DUMP_FILE = path.join(CONFIG_DIR, 'l3-dump')
 export const L3_DUMP_JSON = path.join(CONFIG_DIR, 'l3-dump.json')

@@ -1,0 +1,15 @@
+{
+  "version": "2.0.8",
+  "commit": "9ab38d8e9426f1c5c8949f8f891d68c62f40ceb5",
+  "crlf": [
+    "graph-view.js",
+    "manifest.json",
+    "page_hook.js",
+    "popup.html",
+    "popup.js",
+    "reader.js",
+    "reading-source-preview.js",
+    "service_worker.js",
+    "sidebar.html"
+  ]
+}

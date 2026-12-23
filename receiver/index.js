@@ -37,6 +37,7 @@ import {
 import { writeFileAtomic } from '../agent/lib/atomic-write.js'
 // 聊天存储（2026-10-02 方案 B）：消息改存 SQLite（agent 与 receiver 共用同一个库，
 // WAL 下可同时读写）。旧 chat_input/chat_output.jsonl 迁移后只作备份，不再读写。
+import { createFunnels } from '../agent/lib/usage-funnels.js'
 import { openChatStore, visibleHistoryRows } from '../agent/lib/chat-store.js'
 import {
   MAX_SPEECH_BYTES, speechStatus, startSpeechDownload, transcribeSpeech, removeLocalSpeechModel,
@@ -259,6 +260,9 @@ function closeChatStore() {
   try { _store.close() } catch (e) { console.error(`⚠️ 关闭聊天库失败：${e.message}`) }
   _store = null
 }
+const funnels = createFunnels()
+setInterval(() => { void funnels.flush().catch(() => {}) }, 10000).unref()
+process.once('exit', () => { try { funnels.persist() } catch {} })
 let chatLastMessageId = (() => { try { return chatStore().lastMessageId() } catch { return 0 } })()
 let chatLastEventId = (() => { try { return chatStore().lastEventId() } catch { return 0 } })()
 let streamOffset = (() => { try { return fs.statSync(STREAM_FILE).size } catch { return 0 } })()
@@ -296,7 +300,11 @@ setInterval(() => {
         streamOffset += Buffer.byteLength(text.slice(0, lastNl + 1), 'utf8')
         for (const line of text.slice(0, lastNl).split('\n')) {
           if (!line.trim()) continue
-          try { pushSSE('message', JSON.parse(line)) } catch {}
+          try {
+            const part = JSON.parse(line)
+            pushSSE('message', part)
+            if (part._stream !== -1 && part.content) funnels.signal('first_text', part.replyToTs)
+          } catch {}
         }
       }
     }
@@ -320,6 +328,7 @@ setInterval(() => {
           console.log(`[video-conversation] 丢弃删除后迟到的结果 ${m.conv}（消息 #${m.id}）`)
           continue
         }
+        funnels.finish(m)
         const elapsedSeconds = readingElapsedSeconds(m)
         if (m.role === 'assistant' && m.status === 'ok' && m.payload?.guidedReading?.scope === '整个视频') {
           desktopVideoCompletions.push({ resultId: m.id, title: String(m.payload.guidedReading.title || '视频代读').slice(0, 120), elapsedSeconds })
@@ -1114,6 +1123,27 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204); res.end(); return
   }
 
+  if (req.url === '/usage') {
+    res.setHeader('Cache-Control', 'no-store')
+    res.setHeader('Content-Type', 'application/json')
+    if (!isExtensionOnly(origin, req) || (!origin && req.headers['sec-fetch-mode'] !== 'cors')) {
+      res.writeHead(403); res.end('{}'); return
+    }
+    try {
+      if (req.method === 'POST') {
+        if (!req.headers['content-type']?.startsWith('application/json')) throw Error()
+        const item = JSON.parse(await readRawBody(req, 32768))
+        if (item.name === 'consent') {
+          if (typeof item.enabled !== 'boolean' || !funnels.consent(item.enabled, item)) res.statusCode = 409
+        } else if (Array.isArray(item)) {
+          for (const event of item.slice(0, 100)) funnels.event(event)
+        } else funnels.event(item)
+      } else if (req.method !== 'GET') res.statusCode = 405
+      res.end(JSON.stringify(funnels.status()))
+    } catch { res.writeHead(400); res.end('{}') }
+    return
+  }
+
   if (req.url.split('?')[0] === '/video-transcript') {
     if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
     res.setHeader('Content-Type', 'application/json; charset=utf-8')
@@ -1792,7 +1822,7 @@ const server = http.createServer(async (req, res) => {
       }
     } catch (e) { videos = [] }
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ videos }))
+    res.end(JSON.stringify({ videos, usageEpoch: isExtensionOnly(origin, req) ? funnels.epoch() : undefined }))
     return
   }
 
@@ -2664,6 +2694,7 @@ const server = http.createServer(async (req, res) => {
     } else if (url === '/chat-retry') {
       if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
       const msg = chatStore().retryFailedReply(Number(data.replyId))
+      if (msg) funnels.signal('retry', Number(data.replyId), msg.timestamp)
       res.writeHead(msg ? 200 : 409, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(msg ? {
         ok: true, timestamp: msg.timestamp, content: msg.content, bookKey: msg.bookKey, replyAnnotations: msg.payload?.replyAnnotations || [],
@@ -2931,6 +2962,9 @@ const server = http.createServer(async (req, res) => {
       // 同一支视频重新发起代读：删掉它的墓碑，否则刚排队的新结果会被当成
       // "删除后迟到的旧结果"直接删掉（见 markDeletedVideo）。
       if (bookId && /^video_/.test(baseBookId(bookId))) deletedVideoKeys.delete(baseBookId(bookId))
+      if (isExtensionOnly(origin, req) && conversationKey && !isFreeKey(conversationKey)) {
+        funnels.accepted(data.usage, queued, conversationKey)
+      }
       if (queued.deletedIds.length) pushSSE('readings-changed', { bookKey: baseBookId(bookId), deletedIds: queued.deletedIds })
 
       // 自由对话活动登记（2026-11 多对话）：刷新该对话的最近活跃时间，并在它还没有
@@ -2997,6 +3031,7 @@ const server = http.createServer(async (req, res) => {
       }
       console.log(`[session-stop] ${conv}（提问 ts=${targetTs}）`)
       // 推给侧栏：侧栏据此做收尾（删提问与半截回答两颗气泡、清命中高亮、回填原文）
+      funnels.signal('stopped', targetTs)
       pushSSE('message-stopped', { bookKey: conv, timestamp: targetTs })
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ ok: true }))

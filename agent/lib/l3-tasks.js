@@ -1084,3 +1084,6 @@ export async function* runTasksPipeline(deps = {}) {
 
   return full
 }
+
+// ── 供 LangGraph 图版（lib/l3-tasks-graph.js）复用的内部件；不改既有行为 ──────
+export { ROLE_DISPATCH, ROLE_FACT_CHECK, ROLE_MERGE, asSystem, readerAssignment }

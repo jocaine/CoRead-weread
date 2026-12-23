@@ -1,6 +1,6 @@
 import { numberedSourceUnits } from '../../extension/reading-source-units.js'
 import { completeReadingWithTools } from './reading-question-tool.js'
-import { collectReadingDiscussionReports } from './reading-discussion-reports.js'
+import { collectReadingDiscussionReports, prepareVideoMaterials } from './reading-discussion-reports.js'
 /**
  * 固定范围代读：逐段读（2026-12-09 用户定调）。
  *
@@ -1027,7 +1027,9 @@ export function validateReadingPoints(value, source) {
   const bounds = [...cuts, units.length + 1]
   const parts = v.points.map((p, i) => {
     const query = text(p?.check?.query)
-    return { from: bounds[i], to: bounds[i + 1] - 1, note: text(p?.note), claim: text(p?.claim), ...(query ? { check: { query } } : {}) }
+    const focus = source.scope === '整个视频' && text(p?.focus)
+    return { from: bounds[i], to: bounds[i + 1] - 1, note: text(p?.note), claim: text(p?.claim),
+      ...(focus ? { focus } : {}), ...(query ? { check: { query } } : {}) }
   })
   // units 保持**句子级**原样返回，不要换成"每段拼成的一个大单元"（2026-12-11 实报）：
   // 结果页（extension/guided-reading-model.js 的 readingBlocks）是按"依次在 sourceText 里
@@ -1049,12 +1051,33 @@ export function validateReadingPoints(value, source) {
  * @param {{source:{title?:string,url?:string,scope?:string,coverage?:string,units:Array<{text:string}>}, citations?:Array<{quote:string,speaker:string,stance:string}>, issue?:string}} opts
  * @returns {string}
  */
-export function segmentPromptOf({ source, citations = [], issue = '', videoDecision = '' }) {
+export function segmentPromptOf({ source, citations = [], issue = '', videoDecision = '', purpose = '' }) {
   const materialMeta = JSON.stringify({ title: source.title, url: source.url, scope: source.scope, coverage: source.coverage || '',
+    ...(videoDecision && purpose ? { intent: purpose } : {}),
     ...(citations.length ? { citations: citations.map(({ quote, speaker, stance }) => ({ quote, speaker, stance })) } : {}) })
-  const numberedText = source.units.map((u, i) => `[${i + 1}] ${u.text}`).join('\n')
-  return `${videoDecision || '先通读指定范围全文，写出全文分布；再按分布把全文分成作者论证的几块。'}
-${videoDecision ? '选择 guided 时，才按下面的分段规则输出。字幕编号只是定位，不能一条字幕切一段。过渡、同组例子、结论和支撑它的相邻推理合在同一大块。写切点前检查每一刀是否真的换了一件事；删掉把同一个论证拆散的切点。' : ''}
+  // 视频保留说话人的自然段。同一段内仍可按句号定位，但不要把每句话都画成独立段落。
+  let end = 0
+  const numberedText = source.units.map((u, i) => {
+    const line = `[${i + 1}] ${u.text}`
+    if (!videoDecision || !source.text) return (i ? '\n' : '') + line
+    const start = source.text.indexOf(u.text, end)
+    const separator = !i ? '' : start < 0 || source.text.slice(end, start).includes('\n') ? '\n\n' : ' '
+    if (start >= 0) end = start + u.text.length
+    return separator + line
+  }).join('')
+  if (videoDecision) return `${videoDecision}
+只输出所选方式对应的一个 JSON 对象。不要抄字幕。作者主张写在 claim，读者想知道的事只决定怎么读。分清 citations 中说话人和作者立场。
+一段交代 {"mode":"report","evidence":[],"limits":[],"reason":"哪一步没回答，或为何一段足够","claim":"核心主张及实际依据"${purpose ? '' : ',"connection":"片中最有用的例子揭示了什么容易混淆的区别？用一句日常问题说出来，便于跨主题查旧讨论"'}}。evidence 放最能回答问题的字幕编号，limits 放会限制或推翻这个答案的字幕编号。
+分段交代 {"mode":"guided","reason":"要亲自跟哪一步，依据在哪几句","overall":"一句白话主旨","structure":"有哪些独立问题","points":[{"cut":1,"claim":"本块主张和依据","note":"本块在全文的作用"${purpose ? ',"focus":"读者对这一件事的具体要求，保留亲自核对或只要结论等限制，别写另一件事"' : ''},"check":null}]}。
+切点跟着内容走。cut 是每块的起始单元号，从 1 开始，严格递增，不超过 ${source.units.length}。换了一件事必须另起一块。同一件事里的不同算法、前提变化、问答、例子和结论必须合在同一块，别拆开读者要对照的内容。外部可以核实的关键事实才填 check 为 {"query":"中性检索词"}。${issue ? `上一版未通过，须修正：${issue}` : ''}
+材料（只读）：${materialMeta}
+编号字幕（空行保留口播段落，方括号里的数字只用于定位原句）：
+${numberedText}
+${purpose ? '本次要求（优先于默认取舍）：' + JSON.stringify(purpose) : '先假设你已用几句白话讲清关键信息。读者还有哪段非看不可，自己跟着做哪一步才会多懂什么？举不出这样的具体位置和收益，一律选 report。只描述一个现象，不能证明动机。'}
+只交一份完整 JSON，必须有 mode 和 reason。report 必须给 claim，guided 必须给 points。分段前再检查一次：一件事只占一块。设定条件、计算、换前提重算是同一件事，必须共用一个 cut。只有开始另一个独立问题才能再切。
+选 report 时，先从全文尤其后半段找 evidence。问实际效果就找当事人得到什么、生活或行为如何变化的具体记录，别只选投入、承诺或作者结论。只要有部分支持也要选，再找 limits。两组各选最强的一到三句，只填整数编号，确实没有就填 []。
+${purpose ? '按本人明确指定的读法执行：要求逐步核对、分开讲或亲自对照，且有材料可查，必须 guided。不能自行改成只要结论。选 guided 时，不同问题即使都很短也要分别给 cut，尤其是一个要对照、另一个只要结论的情况。只需要你代为回答、无需亲自核对时，直接 report。' : ''}`
+  return `先通读指定范围全文，写出全文分布；再按分布把全文分成作者论证的几块。
 
 正文已经按**定位单元**编了号（[1] [2] …）。你只需要决定每一块从哪一号单元开始，**不要抄任何原文**。
 
@@ -1072,10 +1095,10 @@ ${videoDecision ? '选择 guided 时，才按下面的分段规则输出。字�
 2. cut 必须严格递增、不能重复、不能超过 ${source.units.length}。
 3. 材料里的 citations 是程序事先标出的**作者引述/转述/批驳的别人观点**：claim 和 note 要写清是谁的观点、作者是支持还是批驳；不要把被引述的观点写成作者的结论。
 4. overall 用一句**白话**概括全文在讲什么（用于内部定位，面向读者的导言在节点材料齐备后生成），不超过 80 字，可为空字符串；像跟朋友说"这篇其实在讲……"那样，不出现数字、年份、数据，也不写"数据显示"；"过半／翻番／几成／一半"这类定量说法也不要。
-输出一个 JSON 对象：{"overall":"…","structure":"…","points":[{"cut":1,"claim":"…","note":"…","check":null}]${videoDecision ? ',"mode":"guided","reason":"核心主张、直接支撑它的字幕编号及依据、作者实际展开的推理，以及压成一段会损失什么"' : ''}}${issue ? `\n上一版没有通过：${issue}\n请按所选方式重新输出完整 JSON。若需要分段，第一块必须从 1 开始，切点严格递增。` : ''}
+输出一个 JSON 对象：{"overall":"…","structure":"…","points":[{"cut":1,"claim":"…","note":"…","check":null}]}${issue ? `\n上一版没有通过：${issue}\n请按所选方式重新输出完整 JSON。若需要分段，第一块必须从 1 开始，切点严格递增。` : ''}
 材料（标题与事先标出的引述）：${materialMeta}
 指定正文（每一行是一个定位单元，方括号里是编号；切点只能选这些编号）：
-${numberedText}${videoDecision ? '\n提交前先检查判定，再决定是否写切点：核心结论如果是“某类人说某句话是出于某种心理”，依据必须能区分这个解释和其他可能。证明那句话的标准不合理，或举出符合另一套标准的历史人物，仍然只支持另一结论。仅提出心理解释时返回 report，不输出 points。选择 guided 时只给大块起点，同一组例子和过渡句不单独切。' : ''}`
+${numberedText}`
 }
 
 /**
@@ -1300,13 +1323,26 @@ const BITE_RULES = `你正在为这位读者代读一篇文章或一个视频，
 
 const READING_VOICE = '成稿直接对请你代读的人说话，“你”只指这位读者。讲原文主张时用“这条视频的作者想说明……”或“作者认为……”。作者引用、转述或反驳别人的观点时，写清是谁的观点、作者如何回应。不要用“你这段视频想证明……”把作者的主张写成读者的。旧讨论里属于读者的提问可以说“你之前问过……”。转述当时的回答，通常直接讲有用的区分，或自然地说“当时聊到……”；需要明确归属时可以说“当时给你的解释是……”。不要把那时的回答写成读者已经认可的观点。代读给出的评价也不要归给作者或读者。不要在成稿里播报“读者当时问”“用户认为”“助手当时解释”这类角色标签。'
 
-const READING_MEMORY = `旧讨论能推进当前判断才用。无论是带过、亲读还是总体判断，只要正文提到旧讨论，就按示例把旧事接进来：从眼前的问题切入，用记录里的具体人、作品或事件交代当时在问什么，再说明它帮你看清了当前论证的哪一步。需要简写时，把旧场景和联系合在一句里；一句只够重述旧结论，就省去这条旧讨论。类比可以提示要查什么，作者的结论仍须靠当前这件事的证据。
-写法示例，实际成稿使用本次读到的材料：
-视频作者把喊“cos无产”归因于身份焦虑。可是在一场具体争论里，有人可能是在揭穿假人设，有人可能是在划分谁算自己人。你读本雅明评论容格尔的战争文集时，也聊过一个相似的难题：同样爱读前线故事，有人图个消遣，有人想借这套话给自己找个位置。光看他们读了什么，分不出是哪一种。这条视频讲清了为什么外表不能决定阶级。要说喊这个标签的人是出于身份焦虑，还得看他们是在什么场合、冲着谁说的。`
+// 这三种交付都必须看见读者目的。尤其是最后的压缩，不能重新退回作者摘要。
+const VIDEO_READER = `替这位读者省下看视频的时间。把最能改变理解的答案放在开头，像在接着一次具体的对话，不要写内容目录或评审意见。
+读者这次的目的优先。有问题就先直接回答，只有部分答案就划清哪一步还不知道。问的内容不在字幕里，直说缺什么就停，不转而复述其他内容。没写目的时，从真实旧问题或视频最容易让人误会的地方切入；什么都不知道时只讲材料支持的判断，不猜读者职业、偏好或已懂什么。背景只用于决定怎样解释。跨时期、换人物时，讲清谁先做了什么、后来谁改变了做法。一个时期的“没有”不能写成“从未”，部分做到了也不能直接说成没做到。
+只读到了字幕。问题依赖未描述的画面时，说明从字幕无法判断，别声称看过或断言视频没有。分清转述、作者主张和已验证事实。未核实不等于证伪。保留决定答案的具体收支项与比较条件，分清节省了与降到了、先后与因果、样本与一般结论。用日常话说，术语随手解释，不搬数字和名单，不播报流程。字幕中数字错乱或疑似听错时，不猜数值也不替它取约数。只提真正影响本次判断的限制，不例行罗列缺了哪些数据或假设其他情形。`
+
+const VIDEO_MEMORY = `旧问题有用的标准是：能帮他在这里少走哪一步弯路？有本次目的时，只能用直接帮忙回答它的旧事。能解释视频却答不上本次问题的旧事，完全不提。没填目的时，找真实旧提问里还需要分清的具体区别，即使主题不同也可以。若恰好回应了那个困惑，用一句自然的话把当时的事情和现在新增的判断连起来，即使带过也要讲清这层联系。读者明确要求接着旧问题讲时尤其如此。旧提问不是立场，旧回答不是读者已接受的结论，旧例子不能证明这次的事实。usedDiscussionIds 只列在文字里真正发挥作用的报告编号，没用填 []。报告不是逐字原话，转述提问不用引号，不抄目录或内部编号。`
+
+const VIDEO_BITE = `${VIDEO_READER}
+按标题、全文分布和 before 理解本段的作用。before 只列前面的主张，不代表已写过的讲解。sourceUnits 是当前段逐句字幕，优先于分段摘要。判断你说明白之后，读者自己看这段还能多得到什么。视频有值得展开的内容，不等于每段都要展开。
+- 带过（pass）：正文先直接说为什么不必亲读，把具体答案和理由合在一起。通常一两句，交代听完能带走的结论和使它成立的条件，让不回看的人也能懂。不要反复说“不必亲读”。如果只是列名单、重复、推销或缺证据，就把要紧的事点破，不做长篇点评。
+- 亲读（read）：正文以讲解为主。读者确实要跟着对照、推导或辨别原话时，点出具体看哪处、哪个前提变了、怎样改变结论。内容重要、命中旧话题、存在争议、缺失证据都不是亲读理由。说清一句就能解决的交给你带过，不为核对数字把整段推回去。
+若使用 citations，查清说话人及作者是支持、转述还是反驳。verification 与 sources 用来限定结论，只引用给过的来源 [数字编号]。只对需要核对的硬事实，在对应讲解句后放 [原文]，highlights 依次填 sourceUnits 的整数 id，最多三条，不标观点。
+输出 JSON {"kind":"read 或 pass","title":"一个要点的短标题","body":"直接给读者的话","highlights":[],"usedDiscussionIds":[],"readerDecision":{"readingValue":"亲看会增加什么或为何概括足够","readWhere":"值得看的具体位置，没有则空"}}。判断依据只在 readerDecision 简记，不输出思考过程。`
+
+const VIDEO_QUOTES = `${VIDEO_MEMORY}
+discussions 是读过真实问答后整理的报告。优先转述。确需用户原话时先调用 read_user_question 读取报告内的提问，成功后在 body 标一次 [用户原话]，另交 memories:[{"id":"讨论编号","questionId":提问序号}]，id 同时放进 usedDiscussionIds。不引用时不写 memories。另交 discussionDecisions 数组，每个报告给出 id、used、quotedQuestion 和简短 reason 供排查。`
 
 function buildBitePrompt({ bite, budget, overall, structure, sourceTitle, readerProfile, intent, discussionReports = [], discussionNotice = '', verification, sources, citations = [], history, readerOverview, video = false }) {
-  const prefix = BITE_RULES
-    + '\n原文映射输出以本条为准：sourceUnits 是这段原文的逐句编号。highlights 只填 sourceUnits 中的整数 id，正文里用 [原文] 按顺序逐个对上，不再抄原文。最多三条。程序会取出对应原句；[原文] 只是内部定位标记，不向读者显示。页面将对应的讲解整句画成荧光标记，鼠标停在那句话上，在旁边浮出原句及少量前后文，不展开下方原文。'
+  const prefix = (video ? VIDEO_BITE : BITE_RULES
+    + '\n原文映射输出以本条为准：sourceUnits 是这段原文的逐句编号。highlights 只填 sourceUnits 中的整数 id，正文里用 [原文] 按顺序逐个对上，不再抄原文。最多三条。程序会取出对应原句；[原文] 只是内部定位标记，不向读者显示。页面将对应的讲解整句画成荧光标记，鼠标停在那句话上，在旁边浮出原句及少量前后文，不展开下方原文。')
     + `\n读者这次的目的：${intent || '未指定（不要替他假设目标，按内容与论证作用判断）'}`
     + `\n读者背景档案（只读；不是本次发言，也不能证明他已经理解）：${readerProfile || '（无）'}`
     + (overall ? `\n全文主张（分段时归纳的一句，只用来定位，不当结论）：${overall}` : '')
@@ -1319,8 +1355,8 @@ function buildBitePrompt({ bite, budget, overall, structure, sourceTitle, reader
     budget,
     ...(bite.note ? { note: bite.note } : {}),
     claim: bite.claim,
-    text: bite.text,
-    sourceUnits: numberedSourceUnits(bite.text).map(({ id, text }) => ({ id, text })),
+    ...(!video ? { text: bite.text } : {}),
+    sourceUnits: numberedSourceUnits(bite.text).map(({ id, text }) => ({ id, text: video ? videoDraftText(text) : text })),
     ...(citations.length ? { citations } : {}),
     ...(verification.length ? { verification } : {}),
     ...(sources.length ? { sources } : {}),
@@ -1329,8 +1365,10 @@ function buildBitePrompt({ bite, budget, overall, structure, sourceTitle, reader
     ...(readerOverview ? { readerOverview } : {}),
   })
   const overviewTask = readerOverview ? '\n这是最后一段。同一份最终JSON必须另加 readerIntroduction 字符串，作为全文最前面的阅读判断。根据 readerOverview 中已确定的全文各段核心主张和真实节点报告，以及当前段材料，先直接回答“这篇值不值得你花时间”，再只给决定这一判断的一个具体理由或值得停留的位置。默认两句短话、约六十到一百字，这是写作目标，不因超长重写。新增价值很小就直说概括足够；确有值得亲看的论证就指出位置，不能一律劝略过。旧讨论用来衡量新增价值，不要求在导言回忆旧问题，不列“原先问什么、推进什么、没回答什么”的清单，不另讲一遍全文。不要罗列本篇几个机制来代替价值判断。比较本篇与相关旧讨论实际提供的内容：是仅把已有区分变成例子，还是补了过去缺的依据或可用办法？只挑决定读法的那一点说；用户没有确认的理解不能写成他早已掌握。不能只用“对你有用”包装通用摘要；要说明它对读者实际增加了哪一个区分、依据或可用办法，或具体缺在哪里。没有记录不能宣称用户已懂；没有适用历史则按本次目的与原文实际展开评价。当前段body仍按自身模式简短写。readerIntroduction不包含[用户原话]或[原文]占位符。' : ''
-  const videoTask = video ? '\n视频也按 kind 区分正文：pass 以不必亲读的理由为主，理由说清就停；read 以讲解为主，篇幅按理解需要安排。视频有值得展开的内容，不等于每段都要展开。' : ''
-  return `${prefix}${overviewTask}${videoTask}\n${READING_VOICE}${video && discussionReports.length ? `\n${READING_MEMORY}` : ''}\n这一段的材料（只读，不是要求）：${material}`
+  const localTask = video ? '\n只写当前 sourceUnits 里的这一件事。其他段会各自交给读者，不在这里代答、预告、回顾或评价其他段的证据。若这正是读者明确要求亲自对照且这里有原文可看，选 read，指出该回看哪句。只要这件事的结论就选 pass，用一句点明结果及其关键条件就停。'
+    + (intent && bite.focus ? '\n全文问题分给你这段的部分（以读者原要求为准）：' + JSON.stringify(bite.focus) : '')
+    + '\n读者想省时间。只答这一段新增加的一点，讲完就停。pass 目标一句约四十字。read 目标两三句约百字，指到具体字眼，说明这一步为什么改变判断。不要重复讲一遍，别另起一段列注意事项、假设或解释为什么这样写。讲收支时，即使只要结论也必须点明哪笔具体收益抵不抵得过哪笔具体费用。' : ''
+  return `${prefix}${overviewTask}\n${READING_VOICE}${video && discussionReports.length ? `\n${VIDEO_QUOTES}` : ''}${localTask}\n这一段的材料（只读，不是要求）：${material}`
 }
 
 /**
@@ -1340,6 +1378,148 @@ function buildBitePrompt({ bite, budget, overall, structure, sourceTitle, reader
  */
 function historyForPrompt(parts) {
   return parts.map(part => ({ claim: part.claim }))
+}
+
+/** 逐段观点重写时，把上一版未通过的原因接回同一份提示词（旧版与图版共用）。 */
+export function withBiteRetryPrompt(prompt, issueMessage) {
+  return `${prompt}\n上一版没有通过：${issueMessage}\n按上面规则重写这一段，只输出合法 JSON。`
+}
+
+/** 全文概括重写时，把上一版未通过的原因接回同一份提示词（旧版与图版共用）。 */
+export function withSummaryRetryPrompt(prompt, issueMessage) {
+  return `${prompt}\n上一版没有通过：${issueMessage}\n请重写为符合要求的单句 JSON。`
+}
+
+export function videoReportPlan(response, source) {
+  const claim = text(response.claim), reason = text(response.reason)
+  if (!claim || !reason) throw Error('整篇判断需要视频问题和具体依据。')
+  const valid = ids => [...new Set(Array.isArray(ids) ? ids : [])]
+    .filter(n => Number.isInteger(n) && n >= 1 && n <= source.units.length)
+  const evidence = valid(response.evidence), limits = valid(response.limits)
+  return { mode: 'report', reason, units: source.units, evidence, limits,
+    parts: [{ from: 1, to: source.units.length, claim, note: reason, review: [...new Set([...evidence, ...limits])],
+      ...(text(response.connection) ? { connection: text(response.connection) } : {}) }] }
+}
+
+// 读者没提问时，让查找也能看见视频里具体的难点。只作检索线索，不冒充读者说过的话。
+export function readingDiscussionQuery(part, purpose) {
+  return !purpose && part.connection ? [part.connection, part.claim].join('\n') : part.claim
+}
+
+// 只处理讲解副本中的可疑口述数量。两个“十”挤在同一个十位数里、十位后粘了
+// 两个个位、或十位本身重叠时，没有唯一读法。保留原始字幕和定位，不擅自补数。
+export function videoDraftText(value) {
+  return value.replace(/[零〇一二三四五六七八九两十百千万亿]{4,}(?=卢布|平方|立方|美元|欧元|英镑|元|块钱|公里|千米|公斤|千瓦|毫升|厘米|小时|分钟|秒|米|吨|升|度|人|户|个|件|次|倍)/gu, token => {
+    // “二十三四个人”是说话人自己给的约数，保留这层意思。
+    if (/^[一二三四五六七八九两]十(?:一二|二三|三四|四五|五六|六七|七八|八九)[万亿]?$/u.test(token)) return token
+    const unclear = /^([一二三四五六七八九两])(?:十[一二三四五六七八九两]{2}|十[一二三四五六七八九两]十[一二三四五六七八九两]?|\1十[一二三四五六七八九两])[万亿]?$/u
+    return unclear.test(token) ? '【字幕数值不清】' : token
+  })
+}
+
+export function buildVideoReportPrompt({ source, partText, plan, purpose, prepared, partCitationPrompt, readerProfile = '' }) {
+  // 只给成稿者一手材料。先前判断分不分段的理由可能漏掉反例，不能拿来代替字幕。
+  const evidence = new Set(plan?.evidence || []), limits = new Set(plan?.limits || [])
+  // 在原位置提示核对，不重复发送原句。分段时选中的线索仍要回到上下文里判断。
+  const marked = evidence.size || limits.size
+  const transcript = marked ? source.units.map((u, i) => {
+    const prefix = evidence.has(i + 1) ? '【候选依据】' : limits.has(i + 1) ? '【可能的限制】' : ''
+    return prefix + videoDraftText(u.text)
+  }).join('\n') : videoDraftText(partText)
+  const related = prepared.reports.length > 0
+  const prior = related && !purpose
+  const task = purpose
+    ? '只回答 intent。若字幕根本没有回答，只用一句话说明缺什么，立即结束。若问证据，第一句就给所问的人身上实际发生的具体变化，计划和投入不能替代结果。第二句只说明这些证据能证明到哪一步，别加历史评价。只问结论时点明改变结果的条件。'
+    : prior
+      ? '先看 reports。有一条恰好说到同一难点，就把当时的问题简短转述在 bridge.text，由你接着说出这次能帮他分清的一点。body 用一个视频中的具体例子说明这点。没有合适的就只讲视频最容易误会的一点。'
+      : '用第一句直接解开标题的疑问或最容易误会的一点。标题问承诺有没有兑现、措施有没有用，先说当事人实际得到的具体好处或遭遇的损失，再对照最初的承诺，点明哪一部分仍没做到或还不知道。已有部分改善时，开头不能只说成了或没成。若只查到部分人的结果、其余未知，开头就说“能确认……”并交代人数，不能断言只兑现了一部分。计划、投入和表态都代替不了结果。其他问题选一个最能讲清关键区别的实例，不复述作者的讲述顺序，不列举政策、概念或人名。'
+  const output = prior
+    ? '只返回 JSON {"bridge":{"id":"一条旧问题的编号","text":"你之前问过【旧事具体做了什么】……，这里可以分清……。"},"body":"视频里的例子……。"}。bridge 用自己的话点出真实旧事的具体动作和困惑，不能只保留抽象区别，不写视频内容，不加引号或括号，不替读者表态。body 用一句讲片中对应的具体例子，不要用“作者说，未必”之类口吻代作者回答旧问题。没有合适的旧问题填 bridge:null。'
+    : '只返回 JSON {"usedDiscussionIds":[],"body":"给读者的一两句短话"}。'
+  return `${VIDEO_READER}\n${READING_VOICE}${related && !prior ? `\n${VIDEO_MEMORY}` : ''}
+写一段能代替看视频的白话。材料只读：${JSON.stringify({ title: source.title, transcript,
+    ...(readerProfile ? { readerProfile } : {}), ...(related ? { reports: prepared.reports.map(({ id, report }) => ({ id, report })) } : {}),
+    ...(partCitationPrompt?.length ? { citations: partCitationPrompt } : {}), ...(purpose ? { intent: purpose } : {}) })}
+${marked ? '把全部【候选依据】对照起来，选出最能回答问题的具体结果，再核对【可能的限制】和上下文。标记只是线索，不进入正文，不能让一个例外抹掉其他段已经给出的结果。' : ''}${task}
+给赶时间的读者写一两句短话，通常约八十字。开头给有限定的直接回答，讲清就停。读者问了几件事就各答一句。用“作者说”等自然措辞区分转述和已核实事实。不重复、不列目录。遇到算账，每笔都写清具体哪项节省抵得过或抵不过哪项费用，不能只说盈亏和计价方式。
+把行话直接换成谁多得了什么、谁少付了什么。读者没问数额就省掉日期、金额和比例。字幕里听不清的数不能换成近似数，别照抄【字幕数值不清】。问引述真假时，点出谁被说成主张了什么，让没看视频的人也知道指的是哪句话。
+只陈述有依据的人物和时期，不能使用“始终、从未、所有人”之类覆盖全程或全体的断言。有变化就写明“起初如何，后来如何”。
+${output}${purpose ? '\n例外：如果字幕完全没有回答 intent，只输出 {"missing":"缺少的具体信息"}。例如只问营业时间，字幕没讲，就交 {"missing":"营业时间"}。程序会补上“字幕没交代”。不写其他内容。给出了部分证据、转述或口径含混时仍用 body 说明边界。' : ''}${purpose && partCitationPrompt?.some(c => c.check?.status === '未核实') ? '\n若读者问的是引述真假，字幕里的转述就是部分信息，必须填 body。写明是谁转述了哪句话，以及目前能否核实为本人原话。若未问引述则无需谈无关引文。' : ''}`
+}
+
+// 把用户问题与原片证据分开。没有对应旧记录时，不显示模型声称的“往事”。
+export function finishVideoReport(raw, reports, purpose) {
+  const body = text(raw?.body).replace(/\s*\n+\s*/g, ' ')
+  const missing = purpose && text(raw?.missing).replace(/[。？！]+$/u, '')
+  if (!body && missing) return { body: `字幕没交代${missing}。`, usedDiscussionIds: [] }
+  if (!body) throw Error('视频总体判断为空。')
+  if (!purpose && raw.bridge !== undefined) {
+    const message = text(raw.bridge?.text).replace(/\s*\n+\s*/g, ' ')
+    const match = reports.find(r => r.id === raw.bridge?.id)
+    if (!match || !message || message.includes(match.id)) return { body, usedDiscussionIds: [] }
+    return { body: message + (/[。？！]$/u.test(message) ? '' : '。') + body, usedDiscussionIds: [match.id] }
+  }
+  const ids = new Set(Array.isArray(raw.usedDiscussionIds) ? raw.usedDiscussionIds : [])
+  return { body, usedDiscussionIds: reports.filter(r => ids.has(r.id)).map(r => r.id) }
+}
+
+// 只回传段落实际采用过的报告，不把候选目录、问答原件或被拒材料带进压缩。
+export function videoSummaryContext(ordered, materials) {
+  const reports = ordered.flatMap((section, i) =>
+    (materials[i]?.prepared?.reports || []).filter(r => section.usedDiscussionIds?.includes(r.id))
+      .map(({ id, report }) => ({ id, report })))
+  const discussions = [...new Set(reports.map(r => r.id))].map(id => ({ id }))
+  return { reports, discussions }
+}
+
+// 只有一段就没有合写的必要。核对过的用户原话必须留在它对应的原文范围内。
+export function needsReadingSummary(ordered) {
+  return ordered.length > 1 && ordered.every(s => s.kind === 'pass' && !s.userQuotes?.length)
+}
+
+/** 两条执行路径共用收尾，保留首段以外的原话、出处和逐句标记。 */
+export function assembleReadingSections(ordered, { summary, issue, video, log }) {
+  if (needsReadingSummary(ordered)) {
+    if (!summary) {
+      log(`全文概括未通过，保留逐段带过结果：${issue || '未知原因'}`)
+      return ordered
+    }
+    return [{ ...summary, from: ordered[0].from, to: ordered.at(-1).to, kind: 'pass', title: '全文概括',
+      usedDiscussionIds: video ? summary.usedDiscussionIds : [...new Set(ordered.flatMap(s => s.usedDiscussionIds || []))],
+      citations: ordered.flatMap(s => s.citations || []) }]
+  }
+  const sections = []
+  for (const section of ordered) {
+    const previous = sections.at(-1)
+    if (previous?.kind !== 'pass' || section.kind !== 'pass' || previous.to + 1 !== section.from
+        || previous.userQuotes?.length || section.userQuotes?.length) {
+      sections.push({ ...section })
+      continue
+    }
+    previous.to = section.to
+    previous.title = [previous.title, section.title].filter(Boolean).join('、')
+    previous.reason = [previous.reason, section.reason].filter(Boolean).join('；')
+    previous.body = [previous.body, section.body].filter(Boolean).join('')
+    previous.highlights = [...new Set([...(previous.highlights || []), ...(section.highlights || [])])]
+    previous.usedDiscussionIds = [...new Set([...(previous.usedDiscussionIds || []), ...(section.usedDiscussionIds || [])])]
+    previous.citations = [...(previous.citations || []), ...(section.citations || [])]
+  }
+  return sections
+}
+
+/** 全文都判为带过时，把各段压成一张全文概括的提示词（旧版与图版共用）。 */
+export function buildWholeSummaryPrompt({ source, purpose, ordered, reports = [] }) {
+  const allText = source.units.map(unit => unit.text).join('\n')
+  if (source.scope === '整个视频') {
+    return `${VIDEO_READER}${reports.length ? `\n${VIDEO_MEMORY}` : ''}
+各段已讲清，无需亲读。把 previousSummaries 合成给这位读者的一段话，先回答 intent，保留真正接上旧问题的那一步和会改变判断的限制，不重写成泛泛的作者主旨。只转述，不复述整段问答。只在核对硬事实时把 [原文] 放在对应句后，highlights 按顺序填写 sourceUnits 编号。
+返回 JSON {"kind":"pass","title":"全文概括","usedDiscussionIds":[],"body":"两三句白话","highlights":[]}。材料如下：` +
+      JSON.stringify({ title: source.title, intent: purpose, previousSummaries: ordered.map(s => ({ body: s.body, usedDiscussionIds: s.usedDiscussionIds })),
+        reports, sourceUnits: numberedSourceUnits(allText).map(({ id, text }) => ({ id, text: videoDraftText(text) })) })
+      + (reports.length ? '\n先选真正有关的旧问题，在 usedDiscussionIds 里写下它的 id。开头用半句话提到当时那件事，紧跟本片的新证据或新解释。没选旧问题则不提往事。' : '')
+      + '\n只讲最有用的一处区别和一个例子。不列目录，不用复述作者的每一层解释。'
+  }
+  return `${BITE_RULES}\n${READING_VOICE}\n\n现在不是判断某一段要不要亲读。所有分段都已判为可以带过，请把全文压缩成一段简洁但完整的白话概括：用两三句讲清作者在做什么、核心意思是什么、几个关键部分怎样连起来，不重复逐段理由，不列清单。概括里的每个关键意思都尽量在原文中找一句直接依据，在对应意思后放 [原文] 标记，highlights 填对应定位单元编号。全文较长且有多个关键部分时，尽量选 3 到 5 句分布在全文不同位置的原句；只选确实能支撑概括的原句，不为凑数而标。highlights 与正文中的 [原文] 标记必须逐条对应。不得改写或编造原文。输出 JSON {"kind":"pass","title":"全文概括","body":"简洁完整的全文概括。[原文]关键部分。[原文]","highlights":[1,2],"usedDiscussionIds":[]}。材料如下：${JSON.stringify({ title: source.title, intent: purpose, previousSummaries: ordered.map(section => ({ title: section.title, body: section.body })), sourceUnits: numberedSourceUnits(allText).map(({ id, text }) => ({ id, text })) })}`
 }
 
 const escapeAnchor = s => s.replace(/[\\`*_\[\]<>]/g, '\\$&').replace(/\s+/g, ' ')
@@ -1422,21 +1602,32 @@ ${JSON.stringify({ citations: batch.map((c, i) => ({ id: `Q${i + 1}`, speaker: c
   }))
 }
 
-export async function* runGuidedReading(deps) {
-  const { request, message, complete, search, retrieve, nodeOf, checkStop = () => {}, onEvent = () => {}, log = () => {}, readerProfile = '', progress = async () => {}, audit = null, attribution = false } = deps
-  // 进度是纯展示，失败/超时都不许影响代读本身。
-  const notify = async (payload) => { try { await progress(payload) } catch {} }
-  // 诊断记录不参与正文判定；记录失败也不能触发模型重写。
-  const diagnostic = (kind, data) => {
-    try { onEvent({ type: 'reading-step', kind, raw: '', data }) } catch {}
-  }
-  const call = async (kind, prompt, maxTokens = 4096, { parse = true, discussions = [], readQuestions } = {}) => {
+/**
+ * 一次代读调用用的 system（按 kind 决定是否走成品写作档）。
+ * 旧 runGuidedReading 与 LangGraph 图版共用这一份，提示词不各写一套。
+ */
+/** 视频代读先判 report / guided 的提示词（旧版与图版共用）。 */
+export const VIDEO_DECISION_PROMPT = `替读者决定怎样看这支视频。先看 intent（读者本次的问题，可空），再判断字幕给了什么。
+有明确问题时以它为准。只问结果和关键条件，或所问内容在字幕里没有依据，选 report。读者明确要亲自逐步对照、核算或辨别原话，且字幕真有这个过程，选 guided；即使你能概括也要为读者保留原来的对照。
+没写问题时，一段就能替读者讲清的用 report。材料长、分了章节、有很多例子、串联多种理论都不是展开理由。每个例子分别支持一种说法，并不能证明作者把它们串起来得出的结论。只有作者拿出直接支撑核心结论的依据，且读者亲自跟着看关键对照、辨别原话或推导，能比听你讲解多获得一层理解，才选 guided。说清具体看哪几句、亲自看多得到什么。若每段都能由你讲清，直接 report。描述现象不能证明动机，演示功能不能证明优于其他方案，故事说明可能性却不能证明实际成因。只评字幕里的依据，不宣称已独立核实。`
+
+export function guidedReadingSystemFor(kind) {
+  const drafting = kind === '代读段落观点'
+  return (drafting ? SYSTEM.replace('只输出要求的JSON，不输出思考过程。', '需要获取历史提问原文时，先发起提供的工具调用并等待结果；最终答复才只输出要求的JSON，不输出思考过程。') : SYSTEM) + (drafting ? '\n你为这位读者代读。节点报告登记真实历史问答，不能证明用户已接受或理解。引用提问原话时先调用工具。与旧讨论相关不自动等于值得亲读，没有具体额外收益就带过。\n正文必须按kind区分：pass以不必亲读的具体理由为主，先说理由，只补理解理由必需的内容，通常一两句；read以帮助读懂原文的讲解为主，讲清概念、推理转折、证据与限定，不只写推荐理由或阅读指引。两者都不另写reason，不展示检索过程，不复述整段或堆旧讨论。旧AI解释不得写成用户立场。\n用日常白话讲，只把意思和直觉判断讲清。你从不用数字讲话，原文数字留在原文和highlights中，不成串复述。作者没有给出的证据不替他补。' : '')
+}
+
+/**
+ * 造一个 call(kind, prompt, maxTokens, opts)：调模型、必要时走读提问工具、发 reading-step、解析 JSON。
+ * 旧 runGuidedReading 与图版共用；只有「代读段落观点」开深度思考。
+ */
+export function createGuidedReadingCall({ complete, checkStop = () => {}, onEvent = () => {} }) {
+  return async (kind, prompt, maxTokens = 4096, { parse = true, discussions = [], readQuestions } = {}) => {
     checkStop()
     // 只有「写这一段的看法」要开深度思考：它是直接给读者看的成品。分段、核查是机械档，
     // 关思考——要稳定、要快，思考还会吃掉预算。逐段化以后这一步会调用几十次，
     // 开错一档的代价是几十倍的等待和费用。
     const drafting = kind === '代读段落观点'
-    let system = (drafting ? SYSTEM.replace('只输出要求的JSON，不输出思考过程。', '需要获取历史提问原文时，先发起提供的工具调用并等待结果；最终答复才只输出要求的JSON，不输出思考过程。') : SYSTEM) + (drafting ? '\n你为这位读者代读。节点报告登记真实历史问答，不能证明用户已接受或理解。引用提问原话时先调用工具。与旧讨论相关不自动等于值得亲读，没有具体额外收益就带过。\n正文必须按kind区分：pass以不必亲读的具体理由为主，先说理由，只补理解理由必需的内容，通常一两句；read以帮助读懂原文的讲解为主，讲清概念、推理转折、证据与限定，不只写推荐理由或阅读指引。两者都不另写reason，不展示检索过程，不复述整段或堆旧讨论。旧AI解释不得写成用户立场。\n用日常白话讲，只把意思和直觉判断讲清。你从不用数字讲话，原文数字留在原文和highlights中，不成串复述。作者没有给出的证据不替他补。' : '')
+    const system = guidedReadingSystemFor(kind)
     // 视频与选段共用按 kind 区分的写作要求，不能截掉系统要求后改成一律展开。
     const options = { kind, maxTokens, system, temperature: 0, thinking: drafting, contentOnly: true,
       messages: [{ role: 'user', content: prompt }] }
@@ -1450,6 +1641,17 @@ export async function* runGuidedReading(deps) {
     onEvent({ type: 'reading-step', kind, raw: typeof value === 'string' ? value : JSON.stringify(value) })
     return parse ? json(value) : value
   }
+}
+
+export async function* runGuidedReading(deps) {
+  const { request, message, complete, search, retrieve, nodeOf, checkStop = () => {}, onEvent = () => {}, log = () => {}, readerProfile = '', progress = async () => {}, audit = null, attribution = false } = deps
+  // 进度是纯展示，失败/超时都不许影响代读本身。
+  const notify = async (payload) => { try { await progress(payload) } catch {} }
+  // 诊断记录不参与正文判定；记录失败也不能触发模型重写。
+  const diagnostic = (kind, data) => {
+    try { onEvent({ type: 'reading-step', kind, raw: '', data }) } catch {}
+  }
+  const call = createGuidedReadingCall({ complete, checkStop, onEvent })
   let source = await resolveReadingSource(request, message, { chapterText: deps.chapterText, loadUrl: deps.loadUrl, checkStop })
   checkStop()
   if (request.scope === 'video') {
@@ -1513,11 +1715,8 @@ export async function* runGuidedReading(deps) {
   // 列一段"的教训仍然有效，所以配套只给起始编号、并在提示词里要求"块要分得粗"。
   log(`固定范围代读：${source.text.length} 字符，${source.units.length} 个定位单元，逐段读`)
   const video = request.scope === 'video'
-  const videoDecision = video ? `根据标题和整段字幕，先判断作者是否为核心主张交出了可审查的论证。找出核心结论、作者给出的具体依据，以及作者怎么从这些依据推到结论。只有依据直接支撑视频核心结论、推理是作者在视频里展开的，而且分段能保留压成一段会丢掉的论证过程，才选 guided。若标题的重点是某种动机归因，要单独看它的依据，不能把对同一现象的描述或对另一结论的论证当成归因的支撑。
-依据可以是交代了条件与结果的实测、具体观察、能检验主张的案例或对照，也可以是给出可检查的前提并逐步推导的论证。无须学术首创或正式实验。区分作者交出的依据和模型事后能替他补出的解释。有条理地陈述想法、列同主题人物、讲一个与结论相容的例子、引用权威或推荐技巧，本身都不够。自编故事可以说明一种情况如何可能发生，不能拿来证明现实中的成因或普遍规律；如果视频只主张可能性，就按这个范围判断。展示某工具能完成任务，不等于验证它比另一工具更快、更准或更便宜。解释一种现象可能出于某种动机，不等于已经给出依据证明人们确实出于该动机。
-核心主张只有断言，或者给出的依据只支撑旁枝而没有接上核心结论，选 report。有一处成立的内容但一段话已能讲清，也选 report。这里评估字幕里给出的论证，不宣称事实已独立核实。是否需要读者亲自看由后续各段另判。
-只返回一个 JSON 对象。选择 report 时，直接输出 {"mode":"report","reason":"具体说哪项依据或推理缺失，或为何一段足以交代","claim":"核心主张与作者实际做到的部分"}，忽略下方分段任务。` : ''
-  const segmentPrompt = issue => segmentPromptOf({ source, citations, issue, videoDecision })
+  const videoDecision = video ? VIDEO_DECISION_PROMPT : ''
+  const segmentPrompt = issue => segmentPromptOf({ source, citations, issue, videoDecision, purpose })
   let plan
   let segmentIssue
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -1525,10 +1724,7 @@ export async function* runGuidedReading(deps) {
       const response = await call('代读分段', segmentPrompt(segmentIssue?.message), 16384)
       if (video && (!['guided', 'report'].includes(response.mode) || !text(response.reason))) throw Error('视频需要明确给出 mode 和具体判断依据 reason。')
       if (video && response.mode === 'report') {
-        const claim = text(response.claim), reason = text(response.reason)
-        if (!claim || !reason) throw Error('整篇判断需要视频问题和具体依据。')
-        plan = { mode: 'report', reason, units: source.units,
-          parts: [{ from: 1, to: source.units.length, claim, note: reason }] }
+        plan = videoReportPlan(response, source)
       } else {
         plan = validateReadingPoints(response, source)
       }
@@ -1581,6 +1777,7 @@ log(`代读分段：${parts.length} 段（按大块）；含需核事实 ${parts
   const sourcesFor = (partIndex) => [...new Set(verificationFor(partIndex).flatMap(v => v.sourceIds))]
     .map(n => (verifyResult.evidence.items || []).find(s => s.n === n)).filter(Boolean)
   // ③ 各段独立准备材料并同时生成讲解；只用已确定的主张承接前文，最后按原文顺序归位。
+  const groupVideo = video && parts.length > 1 && !deps.prepareDiscussionReports
   const preparePart = async (part, i) => {
     checkStop()
     const number = i + 1
@@ -1589,9 +1786,10 @@ log(`代读分段：${parts.length} 段（按大块）；含需核事实 ${parts
     let retrievalStatus = 'not_configured'
     let retrievalError = ''
     let matches = []
+    const query = readingDiscussionQuery(part, purpose)
     try {
       if (typeof retrieve === 'function') {
-        matches = await retrieve(part.claim)
+        matches = await retrieve(query)
         discussions = pickDiscussions(matches, nodeOf)
         retrievalStatus = 'ok'
       }
@@ -1608,7 +1806,7 @@ log(`代读分段：${parts.length} 段（按大块）；含需核事实 ${parts
       discussions })
     checkStop()
     if (request.scope === 'video' && retrievalStatus === 'ok' && deps.recordReadingFeedback) {
-      await deps.recordReadingFeedback({ query: part.claim, matches, complete })
+      await deps.recordReadingFeedback({ query, matches, complete })
       checkStop()
     }
     // 这一段的原文（逐字）同时交给提示词、校验（highlights 必须在这里面）与"最后一版照收"。
@@ -1619,8 +1817,9 @@ log(`代读分段：${parts.length} 段（按大块）；含需核事实 ${parts
     let partCitations = citations.filter(c => partSkeleton.includes(skeletonOf(c.quote)))
     const partCitationPrompt = partCitations.map(({ quote, speaker, stance, check }) => ({ quote, speaker, stance, ...(check ? { check } : {}) }))
     const partBite = { ...part, text: partText }
+    if (groupVideo) return { discussions, matches, retrievalNotice, partText, partCitations, partCitationPrompt, partBite }
     const prepared = await (deps.prepareDiscussionReports || collectReadingDiscussionReports)({
-      bite: partBite, discussions, matches, nodeOf, complete, intent: purpose, checkStop,
+      bite: partBite, discussions, matches, nodeOf, complete, intent: purpose, video, checkStop,
       diagnostic: (kind, data) => diagnostic(kind, { number, ...data }),
     })
     checkStop()
@@ -1628,9 +1827,9 @@ log(`代读分段：${parts.length} 段（按大块）；含需核事实 ${parts
     if (prepared.notice) retrievalNotice = [...new Set([retrievalNotice, prepared.notice].filter(Boolean))].join('；')
     return { discussions, prepared, retrievalNotice, partText, partCitations, partCitationPrompt, partBite }
   }
-  const materials = await Promise.all(parts.map(preparePart))
+  const staged = await Promise.all(parts.map(preparePart))
+  const materials = groupVideo ? await prepareVideoMaterials(staged, { nodeOf, complete, intent: purpose, checkStop, diagnostic }) : staged
   checkStop()
-  const sections = []
   const reportDiscussionIds = []
   let readerIntroduction = ''
   // 同一处原文只在第一次提到它的段里映射（见 dropRepeatedHighlights）。
@@ -1648,15 +1847,10 @@ log(`代读分段：${parts.length} 段（按大块）；含需核事实 ${parts
     diagnostic('代读旧讨论写作输入', { number, reports: prepared.reports, notice: prepared.notice,
       reportChars: JSON.stringify(prepared.reports).length })
     if (plan.mode === 'report') {
-      const report = await call('代读视频总体判断',
-        '用口语写一段可独立阅读的整体判断。点明作者想证明什么、实际给出的理由支撑到哪里、为什么看这一段就够。依据不足时说清缺的是哪一步，不替作者补证，也不把没有论证说成结论已经被推翻。若用到旧讨论，只用一两句转述。不要小标题、逐段点评或罗列阅读建议。' +
-        `\n${READING_VOICE}${prepared.reports.length ? `\n${READING_MEMORY}` : ''}\n返回 JSON {"body":"一段判断","usedDiscussionIds":["实际转述的讨论编号"]}。材料如下：` +
-        JSON.stringify({ title: source.title, transcript: partText, claim: part.claim, reason: plan.reason,
-          intent: purpose, reports: prepared.reports, citations: partCitationPrompt }))
-      readerIntroduction = text(report.body).replace(/\s*\n+\s*/g, ' ')
-      if (!readerIntroduction) throw Error('视频总体判断为空。')
-      const ids = new Set(Array.isArray(report.usedDiscussionIds) ? report.usedDiscussionIds : [])
-      reportDiscussionIds.push(...prepared.reports.filter(r => ids.has(r.id)).map(r => r.id))
+      const report = await call('代读视频总体判断', buildVideoReportPrompt({ source, partText, part, plan, purpose, prepared, partCitationPrompt, readerProfile }))
+      const final = finishVideoReport(report, prepared.reports, purpose)
+      readerIntroduction = final.body
+      reportDiscussionIds.push(...final.usedDiscussionIds)
       diagnostic('代读总体判断采用', { usedDiscussionIds: reportDiscussionIds })
       await notify({ done: 1, total: 1, title: '总体判断' })
       return null
@@ -1678,7 +1872,7 @@ log(`代读分段：${parts.length} 段（按大块）；含需核事实 ${parts
     for (let attempt = 0; attempt < MAX_BITE_ATTEMPTS; attempt++) {
       try {
         readQuestions = new Set()
-        lastValue = await call('代读段落观点', attempt ? `${prompt}\n上一版没有通过：${issue?.message}\n按上面规则重写这一段，只输出合法 JSON。` : prompt, 8192, { parse: false, discussions, readQuestions })
+        lastValue = await call('代读段落观点', attempt ? withBiteRetryPrompt(prompt, issue?.message) : prompt, 8192, { parse: false, discussions, readQuestions })
         let reported
         try { reported = json(lastValue) } catch {}
         const decisions = Array.isArray(reported?.discussionDecisions) ? reported.discussionDecisions : []
@@ -1739,18 +1933,16 @@ log(`代读分段：${parts.length} 段（按大块）；含需核事实 ${parts
   checkStop()
   // 按原文顺序归位、合并连续的“带过”段，再清理重复映射。相邻亲读段保持独立。
   const ordered = generated.filter(Boolean).map(section => dropRepeatedHighlights(section, usedSourceQuotes))
-  // 每段都判为带过时，分段没有给读者带来亲读与概括之间的取舍；将各段结论再压成一句全文概括，
-  // 同时从全文原句中挑少量依据，让短概括仍能对照原文。
-  if (ordered.length && ordered.every(section => section.kind === 'pass')) {
+  let summary, summaryError
+  if (needsReadingSummary(ordered)) {
     const allText = source.units.map(unit => unit.text).join('\n')
     const wholeBite = { from: 1, to: source.units.length, text: allText }
-    const summaryPrompt = `${BITE_RULES}\n${READING_VOICE}\n\n现在不是判断某一段要不要亲读。所有分段都已判为可以带过，请把全文压缩成一段简洁但完整的白话概括：用两三句讲清作者在做什么、核心意思是什么、几个关键部分怎样连起来，不重复逐段理由，不列清单。概括里的每个关键意思都尽量在原文中找一句直接依据，在对应意思后放 [原文] 标记，highlights 填对应定位单元编号。全文较长且有多个关键部分时，尽量选 3 到 5 句分布在全文不同位置的原句；只选确实能支撑概括的原句，不为凑数而标。highlights 与正文中的 [原文] 标记必须逐条对应。不得改写或编造原文。输出 JSON {"kind":"pass","title":"全文概括","body":"简洁完整的全文概括。[原文]关键部分。[原文]","highlights":[1,2],"usedDiscussionIds":[]}。材料如下：${JSON.stringify({ title: source.title, intent: purpose, previousSummaries: ordered.map(section => ({ title: section.title, body: section.body })), sourceUnits: numberedSourceUnits(allText).map(({ id, text }) => ({ id, text })) })}`
-    let summary
-    let summaryError
+    const { reports, discussions } = video ? videoSummaryContext(ordered, materials) : { discussions: [] }
+    const summaryPrompt = buildWholeSummaryPrompt({ source, purpose, ordered, reports })
     for (let attempt = 0; attempt < MAX_BITE_ATTEMPTS; attempt++) {
       try {
-        const raw = await call('代读全文概括', attempt ? `${summaryPrompt}\n上一版没有通过：${summaryError?.message}\n请重写为符合要求的单句 JSON。` : summaryPrompt, 4096, { parse: false })
-        summary = validateReadingBite(raw, { bite: wholeBite, number: 1, sources: [], discussions: [], readQuestions: new Set() })
+        const raw = await call('代读全文概括', attempt ? withSummaryRetryPrompt(summaryPrompt, summaryError?.message) : summaryPrompt, 4096, { parse: false })
+        summary = validateReadingBite(raw, { bite: wholeBite, number: 1, sources: [], discussions, readQuestions: new Set() })
         summaryError = null
         break
       } catch (e) {
@@ -1759,34 +1951,8 @@ log(`代读分段：${parts.length} 段（按大块）；含需核事实 ${parts
         checkStop()
       }
     }
-    const usedDiscussionIds = [...new Set(ordered.flatMap(section => section.usedDiscussionIds || []))]
-    const citations = ordered.flatMap(section => section.citations || [])
-    if (summary) {
-      sections.push({ ...summary, from: 1, to: source.units.length, kind: 'pass', title: '全文概括', usedDiscussionIds, citations })
-    } else {
-      // 额外概括仍未通过时保留已生成的内容与原文对照，不能因此丢掉整篇结果。
-      sections.push({ ...ordered[0], from: 1, to: source.units.length, title: '全文概括',
-        body: ordered.map(section => section.body).filter(Boolean).join(''),
-        highlights: [...new Set(ordered.flatMap(section => section.highlights || []))],
-        usedDiscussionIds, citations })
-      log(`全文概括未通过，保留逐段带过结果：${summaryError?.message || '未知原因'}`)
-    }
-  } else {
-    for (const section of ordered) {
-      const previous = sections[sections.length - 1]
-      if (previous?.kind === 'pass' && section.kind === 'pass' && previous.to + 1 === section.from) {
-        previous.to = section.to
-        previous.title = [previous.title, section.title].filter(Boolean).join('、')
-        previous.reason = [previous.reason, section.reason].filter(Boolean).join('；')
-        previous.body = [previous.body, section.body].filter(Boolean).join('')
-        previous.highlights = [...new Set([...(previous.highlights || []), ...(section.highlights || [])])]
-        previous.usedDiscussionIds = [...new Set([...(previous.usedDiscussionIds || []), ...(section.usedDiscussionIds || [])])]
-        previous.citations = [...(previous.citations || []), ...(section.citations || [])]
-      } else {
-        sections.push(section)
-      }
-    }
   }
+  const sections = assembleReadingSections(ordered, { summary, issue: summaryError?.message, video, log })
 
   // ④ 组装：段由程序按分段结果连续覆盖全文；页面仍按"亲读/被带过"逐段展示。
   // 缺少读者判断时留空并记日志，不把内部作者摘要冒充导言。
@@ -1816,4 +1982,13 @@ log(`代读分段：${parts.length} 段（按大块）；含需核事实 ${parts
   const rendered = renderReadingResult(result, source, notice)
   yield { accumulated: rendered }
   return rendered
+}
+
+// ── 供 LangGraph 图版复用的私有件（只导出，不改变旧 runGuidedReading 的调用方式）────
+export {
+  text, json, skeletonOf, MAX_BITE_ATTEMPTS,
+  rethrowReadingFailure, deliveryError,
+  attributionPrompt, verifyCitations, verifyReadingClaims,
+  pickDiscussions, biteBudget, buildBitePrompt, historyForPrompt,
+  dropRepeatedHighlights, salvageReadingBite,
 }

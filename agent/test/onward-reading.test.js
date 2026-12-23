@@ -20,10 +20,11 @@ async function read(actions, extra = {}) {
       return kind === '自主代读判断' ? JSON.stringify(actions.shift()) : '调查对象限于在职者。'
     }, onEvent: e => events.push(e), ...extra })
   const result = await stream.next()
-  return { content: result.value.accumulated, prompts, resume: events[0].meta.resume, meta: events[0].meta }
+  const preview = events[0].meta.sourceUnits.filter(u => u.kind === 'preview').map(u => u.text).join('\n')
+  return { content: result.value.accumulated, prompts, preview, resume: events[0].meta.resume, meta: events[0].meta }
 }
 
-test('连续前进、回看后仍能交还到前一句；交代能拿到后面几句做启下，但不复制给读者', async () => {
+test('连续前进、回看后仍能交还到前一句；判断看原文，交代只拿方向，读者能回查原句', async () => {
   const r = await read([{ action: 'next', note: '仅调查在职者' }, { action: 'review', at: 1 }, { action: 'stop', at: 38, reason: '作者开始解释结果。' }])
   assert.equal(r.prompts[1].rows[0][0], 31)
   assert.equal(r.prompts[2].rows[0][0], 1)
@@ -32,8 +33,9 @@ test('连续前进、回看后仍能交还到前一句；交代能拿到后面�
   assert.doesNotMatch(r.meta.coveredSourceText, /研究结果|剧透|前文/, '只保存起点至交还点之前的原文，不混入预览和起点之前的内容')
   assert.equal(r.content, '调查对象限于在职者。')
   // 2026-12-10 用户定：交还要"启下"——告诉读者为什么 AI 不读了、后面有什么。
-  // 交代调用能看到交还点之后的几句（after）和判断给的理由（reason），但不能把后续原文搬进回复。
-  assert.match(r.prompts.at(-1).after, /研究结果|剧透/, '交代能看到后面几句做预告')
+  assert.match(r.preview, /研究结果。\n剧透。/, '完整后文仍在读者的结果里')
+  assert.deepEqual(r.prompts[1].rows.at(-1), [39, '剧透。'])
+  assert.doesNotMatch(JSON.stringify(r.prompts.at(-1)), /研究结果|剧透/)
   assert.equal(r.prompts.at(-1).reason, '作者开始解释结果。')
   assert.doesNotMatch(r.content, /研究结果|剧透|从这句接着读/, '返回给读者的正文不复制后面原文')
 })
@@ -56,7 +58,7 @@ test('允许原地交还，或因本章末尾停止', async () => {
   assert.equal(immediate.prompts.length, 2)
   assert.equal(immediate.content, '调查对象限于在职者。')
   assert.equal(immediate.prompts.at(-1).reason, '样本选择值得亲读。')
-  assert.match(immediate.prompts.at(-1).after, /方法/, '原地交还也能看到后面的几句做预告')
+  assert.match(immediate.preview, /方法/, '原地交还也保留接读位置原文')
   assert.match((await read([{ action: 'next' }, { action: 'next' }])).content, /这一章到这儿就结束了/)
 })
 test('交还那段要按口语写：提示给出语体标准与反例，不能只说"自然"', async () => {
@@ -71,7 +73,7 @@ test('交还那段要按口语写：提示给出语体标准与反例，不能�
       seen.push({ kind, thinking, maxTokens })
       if (kind === '自主代读交代') { summarySystem = system; return '调查只找了在职的人。' }
       judgeSystem = system
-      return JSON.stringify({ action: 'next', note: '只调查在职者' })
+      return JSON.stringify({ action: 'stop', at: 3, reason: '看看访谈是怎么问的。' })
     },
     onEvent: () => {},
   })
@@ -81,9 +83,9 @@ test('交还那段要按口语写：提示给出语体标准与反例，不能�
   assert.match(summarySystem, /不要写成/, '要给一段反例，模型才分得清书面语')
   // 2026-12-10 用户定：给读者看的话只做定性白话，不报数字（判断/交代两步都要管）
   assert.match(summarySystem, /不报数字/, '交代段要明确不报数字')
-  assert.match(summarySystem, /为什么在这里交还/, '要交代为什么在这里把阅读交还')
-  assert.match(summarySystem, /后面有什么/, '要交代后面会读到什么（启下）')
-  assert.match(summarySystem, /after/, '后面有什么只能依据 after 原文')
+  assert.match(summarySystem, /要分辨的事|能分清什么/, '要交代为什么在这里把阅读交还')
+  assert.match(summarySystem, /接着看什么/, '要交代后面会读到什么（启下）')
+  assert.match(summarySystem, /reason 来自紧接着的原文/, '预告只能依据判断时看到的接读处')
   assert.match(judgeSystem, /reason 是给读者看的一句话/, '交还理由也要按白话定性写')
   assert.match(judgeSystem, /为什么在这里把阅读交还/, '交还理由要说清为什么交还')
   assert.match(judgeSystem, /不报数字/)
@@ -128,7 +130,7 @@ test('PDF 从页内起点按需跨页取文，回看不重复取页，交还携�
   await stream.next()
   assert.deepEqual(requests.map(p => [p.page, p.offset]), [[4, 17], [5, 0]])
   assert.equal(prompts[2].rows[0][0], 1)
-  assert.equal(prompts.at(-1).text, '首段方法。')
+  assert.deepEqual(prompts.at(-1).sourceUnits.filter(u => u.kind === 'covered').map(u => u.text), ['首段方法。'])
   assert.deepEqual(events[0].meta.resume.anchors, [{ page: 5, start: 0, end: 20 }])
 })
 
@@ -248,12 +250,12 @@ test('交代在同一次调用返回编号映射，已读和预览分开保存�
       calls.push(kind)
       if (kind === '自主代读判断') return JSON.stringify({ action: 'stop', at: 2, reason: '接着看结果。' })
       const input = JSON.parse(messages[0].content)
-      assert.deepEqual(input.sourceUnits.map(u => [u.id, u.kind]), [[1, 'covered'], [2, 'preview'], [3, 'preview']])
+      assert.deepEqual(input.sourceUnits.map(u => [u.id, u.kind]), [[1, 'covered']])
+      assert.equal(input.preview, true)
       return JSON.stringify({ parts: [
         { text: '前面先交代起点。', kind: 'covered', sourceIds: [1] },
         { text: '这里交给你读。', kind: 'judgment', sourceIds: [] },
-        { text: '后面会讲结果。', kind: 'preview', sourceIds: [2, 3] },
-      ] })
+      ], lead: '后面会讲结果。' })
     },
   })
   const result = await stream.next()
@@ -262,6 +264,8 @@ test('交代在同一次调用返回编号映射，已读和预览分开保存�
   const meta = events[0].meta
   assert.equal(meta.coveredSourceText, '起点。')
   assert.equal(meta.handoff.units[1].text, '结果。', '预览从交还的第一句开始，不漏掉接读句')
+  assert.deepEqual(meta.handoff.parts[2].sourceIds, [2])
+  assert.deepEqual(meta.sourceUnits.map(u => u.kind), ['covered', 'preview', 'preview'])
   assert.equal(meta.handoff.parts[1].kind, 'judgment')
   for (const p of meta.handoff.parts) assert.ok(result.value.accumulated.slice(p.start, p.end))
 })

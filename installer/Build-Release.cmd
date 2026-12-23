@@ -1,5 +1,5 @@
 @echo off
-rem Build BOTH release packages on this machine:
+rem Build Windows first. Build the store ZIP only for a new extension version.
 rem   1) CoRead-<backend version>-portable.zip       (Windows portable package)
 rem   2) CoRead-<extension version>-browser-store.zip (browser store extension)
 rem Output folder: installer\build\out
@@ -14,11 +14,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0pack-portable-zip.
 set "PACK_EXIT=%ERRORLEVEL%"
 if not "%PACK_EXIT%"=="0" goto :build_error
 
-node "%~dp0pack-store-extension.cjs"
+node "%~dp0pack-store-extension.cjs" --if-new
 if errorlevel 1 goto :store_error
 
 echo.
-echo Both packages created. Output folder:
+echo Release build completed. Output folder:
 echo   %~dp0build\out
 echo.
 popd

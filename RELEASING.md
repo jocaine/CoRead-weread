@@ -33,31 +33,39 @@
 
 ---
 
-## 推荐流程：推 tag 自动发版
+## 默认只更新 Windows 后台
+
+| 这次要交付什么 | 怎么发 | 用户会看到什么 |
+|---|---|---|
+| 代读提示词、模型调用、检索等后台改动，旧扩展仍能提交和显示结果 | 只提高 `receiver/package.json` 的版本。保持扩展版本与 `installer/extension-release.json` 一致 | 已装扩展的用户只更新 Windows 程序，商店不用重新送审 |
+| 新输入框、按钮、浏览器权限或旧页面无法显示的内容 | 决定送审时才提高 `extension/manifest.json` 的版本，同时更新配套后台版本 | 另出商店包。新界面要等用户装上新版扩展才会出现 |
+
+便携包保留 `extension\`，供首次手动安装和桌面更新器读版本。扩展版本未变时，打包只取 `installer/extension-release.json` 记录的那次提交，包括后台要用的共用文件。即使开发目录有新页面也不会混进去。取不到该提交、扩展版本倒退或随包代读检查失败时停止打包。
+
+本地双击 `installer\Build-Release.cmd`，产物在 `installer\build\out\`。扩展未升版时跳过商店包，目录里的历史包保留。单独执行 `node installer/pack-store-extension.cjs` 可显式重建同版商店包。
+
+### 推送发版标签
+
+先挑选本次要发布的文件加入提交，包括新增的后台文件。下面用后台从 2.0.20 升到 2.0.22 举例，标签要与实际后台版本一致。
 
 ```powershell
-# 1. 改版本号：扩展是 extension/manifest.json 的 version，Windows 后台是 receiver/package.json 的 version（最后一段必须为偶数，且 tag 要等于 v + 后台版本）
-# 2. 提交
-git commit -am "release: v0.3.1"
-# 3. 打 tag 并推送
-git tag v0.3.1
-git push origin main --tags
-# 4. 完事
+git diff --cached --stat
+git commit -m "release: v2.0.22"
+git tag v2.0.22
+git push origin main v2.0.22
 ```
 
-推上去之后 `.github/workflows/release.yml` 会自动：
-打包便携包 → 打包浏览器商店扩展包 → 校验 tag 与后台版本一致 → 上传国内下载源（先 ZIP，再 `releases/extensions/<扩展版本>.json`，最后覆盖 `latest.json`）→ 建 Release → 上传 zip。
+`.github/workflows/release.yml` 自动校验版本、上传国内下载源并把原始压缩包挂到 GitHub 发布页。Windows 包 `CoRead-<后台版本>-portable.zip` 解压后带一层目录。仅扩展升版时另附 `CoRead-<扩展版本>-browser-store.zip`，内含顶层 `manifest.json`，可直接交商店审核。商店包不参与桌面自动更新。
 
-**一次发版出两个 zip（2026-12 起）**，都在 `installer\build\out\`：
+### 确认新版扩展后
 
-| 文件 | 是什么 | 去向 |
-|---|---|---|
-| `CoRead-<后台版本>-portable.zip` | 给用户的 Windows 便携包（后端 + 一份 `extension\` 目录）。**zip 里套了一层顶层文件夹 `CoRead-<后台版本>\`**：解到 D:\ 得到的是 D:\CoRead-<后台版本>\ 一个文件夹，不是散落一桌的文件 | 上传 OSS；作为 GitHub Release 附件 |
-| `CoRead-<扩展版本>-browser-store.zip` | 给 Chrome / Edge 商店送审的纯扩展包（约 3 MB，`node installer\pack-store-extension.cjs` 生成）。**保持平铺**（manifest.json 必须在 zip 根，套文件夹商店不认），它是直接上传商店用的，不需要解压 | 作为 GitHub Release 附件；不上 OSS、不进自动更新 |
+只在换扩展时做一次。核对仍需接收后台更新的旧版本，保留在 `installer/publish/index.mjs` 的 `LEGACY_COMPATIBLE_EXTENSIONS` 清单中。把实际送审的压缩包解到一个空目录，按当时发版标签记录来源，以下路径和标签仅是示例。
 
-**两个 zip 都直接挂 GitHub Release 附件，不再传 Actions Artifacts（2026-12 起）**：GitHub 下载 artifact 时总会再套一层 zip，用户拿到"压缩包里还有一个压缩包"会懵。Release 页下载下来就是原始 zip。
+```powershell
+node installer/extension-source.cjs --record v2.0.22 test/scratch/approved-extension
+```
 
-**本地拿到这两个包**：Actions 是在 GitHub 的机器上打的，产物**不会自动回到本机**的 `installer\build\out\`。两条路：① GitHub Release 页直接下载两个附件（都是原始 zip，不需要登录）；② 本机双击 `installer\Build-Release.cmd`（等价于 `powershell -ExecutionPolicy Bypass -File installer\pack-portable-zip.ps1` 加 `node installer\pack-store-extension.cjs`，可追加 `-NodeDir <目录>` 等参数），产物落在 `installer\build\out\`。扩展版本号只要求三段数字（`x.y.z`）。
+脚本比对文件清单和内容，自动记录 Windows 换行差异。确认后把 `installer/extension-release.json` 一起提交，后续只升后台即可。它不会改动开发中的页面或上传文件。
 
 **更新器同时认两种 zip 形状**：新包（带顶层 `CoRead-<版本>\` 文件夹）与 2.0.6 及更早的老包（平铺）。但老包里的**旧更新器**只认平铺的 zip——从 2.0.6 及更早版本升到带顶层文件夹的新版时，用户需要手动解压新 zip、得到 `CoRead-<版本>` 文件夹，再把旧目录的 `data\` 整个搬进去（旧程序目录可删）。
 
@@ -77,7 +85,7 @@ https://coread-real.oss-cn-beijing.aliyuncs.com/releases/CoRead-<后台版本>-p
 - 首次配置钥匙：`node installer/publish/signing-keygen.mjs --private-key <仓库外的 pem 路径>`，会写出两个公钥文件（入库），私钥自己离线备份；把私钥全文放进 GitHub Repository Secret `RELEASE_SIGNING_PRIVATE_KEY`。本地发版可传 `--key <pem 路径>`，不要把私钥放进仓库或聊天记录。
 - 私钥推出来的公钥必须与扩展内置公钥一致，否则发布脚本直接拒绝；轮换钥匙要重新提交公钥并发新版，旧安装里的更新器只认旧公钥，需要让用户手动装一次新包。
 - **每个扩展版本配哪个 Windows 程序**：新版扩展（2.0.2 起）拿自己 `extension/manifest.json` 里的 `version`，去读 `releases/extensions/<该版本>.json`。这份配套清单是 `{ "extensionVersion": "...", "desktop": { version, file, size, sha256 } }`，`desktop.version` 就是这次发版的 Windows 后台版本。扩展据此只下载与自己配套的后台版本，不会因为 `latest.json` 更新而被推着升级到不配套的新后台。旧版扩展只认 `latest.json`，所以 `latest.json` 继续保留为“最新 Windows 程序”清单。两个 JSON 清单都以 `Cache-Control: no-store` 上传；ZIP 按版本命名、长缓存，从不覆盖。
-- 同一个扩展版本以后又配了更新的 Windows 程序时，会覆盖它那份 `extensions/<扩展版本>.json`；别的扩展版本各自的清单不动。
+- 同一扩展以后配新版后台时，更新它和上面列出的兼容旧版各自的 `extensions/<扩展版本>.json`。其余版本不动。发布前会核对实际打包目录与仓库里的版本是否一致。
 - 上传脚本：`installer/publish/index.mjs`（CI 里先 `npm ci --prefix installer/publish`）。它只在发版时用，不进用户包。
 - 本地验证清单生成（不上传）：`node installer/publish/index.mjs --dry-run`。
 - 需要的 GitHub Repository Secrets：`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_BUCKET`（`coread-real`）、`OSS_REGION`（`cn-beijing` 或 `oss-cn-beijing`）、`RELEASE_SIGNING_PRIVATE_KEY`（发布签名私钥 PEM）。
@@ -204,7 +212,7 @@ CoRead-<版本>-portable\
 零窗口，托盘因此能完全隐藏启动。2026-10 起删掉了 `01-START-CoRead.bat` 那层包装
 与数字前缀。
 
-脚本里三道闸门会在打包**中途失败**（不是打完才发现）：**`.ps1` 的 UTF-8 BOM 检查**、
+打包会检查随包扩展能否完成视频和从这里代读，还会检查 **`.ps1` 的 UTF-8 BOM**、
 **`.bat`/`.vbs` 纯 ASCII 检查**，以及**敏感数据闸门**
 （`*.db`、`*.jsonl`、`*.env`、含 `sk-` 的配置、`data\` 下任何文件）。
 zip 校验清单里现在包含 `Start-CoRead.vbs`（包根）、`data\README.txt` 与 `data\` 各格，
@@ -233,7 +241,9 @@ zip 校验清单里现在包含 `Start-CoRead.vbs`（包根）、`data\README.tx
 ### 更新脚本（2026-11 起随包分发）
 
 **用户怎么用**：把新下载的 zip 拖到包根 `Update-CoRead.cmd` 上（或双击它、在弹框里选 zip）。
-它调 `internal\update.ps1` 干活：停机 → 解压到 %TEMP% 并校验 → 预检占用 → 替换 → 复核 → 报告。
+它调用 `internal\update.ps1`，先核对来源和内容、解压，再停机、检查文件占用、替换程序并复核。
+
+完整更新会比较随包扩展的文件列表和每个文件的内容，完全一致就保留原目录，同版本缺失或损坏仍会修复。差量更新只发送变化的文件。只有手动加载目录且目录内容已更新时才需要重新加载。商店安装的扩展由商店更新。首次升到这版时运行的仍是用户电脑里的旧更新器，可能还会显示原来的重载提示。
 
 **侧栏也能一键更新（2026-12 起；2.0.16 之后托盘不再放重复入口）**：浏览器侧栏「连接与更新」→「检查 Windows 更新」→「一键更新」。
 扩展先请求本机 receiver 的 `/desktop/self-update`，由它拉起独立进程 `internal\self-update.ps1`：取 `releases/extensions/<本包扩展版本>.json`（与扩展同一份配套清单）与 `.sig` 验签 → 与当前版本比较 →

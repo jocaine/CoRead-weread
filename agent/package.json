@@ -26,5 +26,10 @@
     "check:restore": "node scripts/restore-check.mjs",
     "check:msgs-walk": "node scripts/check-msgs-walk.mjs",
     "clean:chat-errors": "node scripts/clean-chat-errors.mjs"
+  },
+  "dependencies": {
+    "@langchain/core": "1.5.6",
+    "@langchain/langgraph": "1.8.1",
+    "langsmith": "0.16.1"
   }
 }
