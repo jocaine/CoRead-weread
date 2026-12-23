@@ -1,3 +1,4 @@
+import { speechType, providerRequest, providerAudio } from './tts-provider.js'
 import fs from 'node:fs'
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
@@ -313,7 +314,7 @@ export function deepSeekTtsEndpoint(apiBase) {
 }
 
 /** 16 位单声道 PCM 包成 WAV；DeepSeek 语音识别只收 16 位 PCM WAV 或 Ogg Opus。 */
-export function pcmToWav(pcm) {
+export function pcmToWav(pcm, rate = SAMPLE_RATE) {
   const data = Buffer.isBuffer(pcm) ? pcm : Buffer.from(pcm)
   const header = Buffer.alloc(44)
   header.write('RIFF', 0, 'ascii')
@@ -323,8 +324,8 @@ export function pcmToWav(pcm) {
   header.writeUInt32LE(16, 16)
   header.writeUInt16LE(1, 20)
   header.writeUInt16LE(1, 22)
-  header.writeUInt32LE(SAMPLE_RATE, 24)
-  header.writeUInt32LE(SAMPLE_RATE * 2, 28)
+  header.writeUInt32LE(rate, 24)
+  header.writeUInt32LE(rate * 2, 28)
   header.writeUInt16LE(2, 32)
   header.writeUInt16LE(16, 34)
   header.write('data', 36, 'ascii')
@@ -502,7 +503,8 @@ async function fetchDeepSeekTtsResponse(prepared, options = {}) {
       const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal
       response = await fetchImpl(endpoint, {
         method: 'POST',
-        headers: { authorization: 'Bearer ' + apiKey, 'content-type': 'application/json' },
+        headers: prepared.headers || { authorization: 'Bearer ' + apiKey, 'content-type': 'application/json' },
+        redirect: 'error',
         body,
         signal,
       })
@@ -510,7 +512,7 @@ async function fetchDeepSeekTtsResponse(prepared, options = {}) {
       if (options.signal?.aborted) throw error
       const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError'
       last = Error(timedOut ? '语音合成请求超时，请检查网络后重试。'
-        : '连不上 DeepSeek 语音合成服务，请检查网络后重试。')
+        : '连不上语音合成服务，请检查网络后重试。')
       if (attempt < retry.length) { await sleep(retry[attempt]); continue }
       throw last
     }
@@ -518,6 +520,10 @@ async function fetchDeepSeekTtsResponse(prepared, options = {}) {
       const raw = await response.text().catch(() => '')
       let data = null
       try { data = raw ? JSON.parse(raw) : null } catch {}
+      if (prepared.headers) {
+        const detail = String(data?.error?.message || upstreamErrorDetail(data) || '').replaceAll(apiKey, '***').slice(0,300)
+        throw Error('语音服务返回 ' + response.status + ' ' + (/not granted/.test(detail) ? '当前密钥未获该资源授权。' : '') + detail)
+      }
       last = deepSeekTtsError(response.status, upstreamErrorDetail(data))
       if (last.retryable && attempt < retry.length) { await sleep(retry[attempt]); continue }
       throw last
@@ -569,14 +575,39 @@ export async function streamDeepSeekSpeech(text, options = {}) {
   return Readable.fromWeb(response.body)
 }
 
+async function otherSpeech(text, options, config) {
+  if (!text?.trim()) throw Error('没有可朗读的文本。')
+  const p = providerRequest(config,text.trim())
+  const signal = AbortSignal.timeout(options.timeoutMs ?? DEEPSEEK_TTS_STREAM_TIMEOUT_MS)
+  const combined = options.signal ? AbortSignal.any([options.signal,signal]) : signal
+  const r = await fetchDeepSeekTtsResponse({...p,apiKey:config.apiKey},{...options,signal:combined,retryDelays:[]})
+  const body = await providerAudio(r,p,options.fetch || fetch,combined)
+  if (!body) throw Error('语音合成没有返回音频。')
+  return Readable.fromWeb(body)
+}
+
 /** 接收端用这个入口：音色取用户在设置里选的，没传就默认女声。 */
 export async function synthesizeSpeech(text, options = {}) {
+  const config = options.config || resolveTtsConfig().effective
+  if (config.apiBase && speechType(config) !== 'deepseek') {
+    const stream = await otherSpeech(text,options,config)
+    const chunks = []
+    for await (const chunk of stream) chunks.push(chunk)
+    const pcm = Buffer.concat(chunks)
+    if (!pcm.length || pcm.length%2) throw Error('语音数据不完整。')
+    return pcmToWav(pcm,24000)
+  }
   const { ttsVoice } = await readSpeechConfig()
   return synthesizeDeepSeekSpeech(text, { ...options, voice: options.voice || ttsVoice })
 }
 
 /** 接收端流式朗读入口：音色取设置，返回原始 PCM 的 Node 可读流。 */
 export async function streamSpeech(text, options = {}) {
+  const config = options.config || resolveTtsConfig().effective
+  if (config.apiBase && speechType(config) !== 'deepseek') {
+    const stream = await otherSpeech(text,options,config)
+    return stream
+  }
   const { ttsVoice } = await readSpeechConfig()
   return streamDeepSeekSpeech(text, { ...options, voice: options.voice || ttsVoice })
 }

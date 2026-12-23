@@ -1,3 +1,4 @@
+import { validateSpeechOptions } from './tts-provider.js'
 /**
  * 模型 API 配置（2026-10）：插件侧栏「⋯ → 模型 API 配置」写入，agent 与脚本读取。
  *
@@ -250,6 +251,7 @@ export function apiConfigForClient(env = process.env, configFile = API_CONFIG_FI
       custom: {
         apiBase: tts.ttsBase,
         model: tts.ttsModel,
+        ...(tts.effective.speech ? { speech: tts.effective.speech } : {}),
         hasApiKey: !!tts.ttsKey,
         apiKeyMasked: maskApiKey(tts.ttsKey),
       },
@@ -320,6 +322,12 @@ export function updateTtsConfigFromForm(data, { configFile = API_CONFIG_FILE } =
   if (newKey && clearKey) return { ok: false, error: '不能同时填写新的 Key 并勾选清除' }
   const existing = readApiConfigFile(configFile)
   const payload = { ...existing, ttsBase, ttsModel }
+  if (data.speech !== undefined) {
+    const secret = newKey || existing.ttsKey
+    if (secret && secret.length >= 6 && JSON.stringify(data.speech).includes(secret)) return { ok:false, error:'请使用 {{key}} 引用密钥。' }
+    try { payload.ttsSpeech = validateSpeechOptions(data.speech) }
+    catch (e) { return { ok:false, error:e.message } }
+  } else if (ttsBase !== (existing.ttsBase || '')) delete payload.ttsSpeech
   if (newKey) payload.ttsKey = newKey
   else if (clearKey) payload.ttsKey = ''
   else if (hasOwn(existing, 'ttsKey')) payload.ttsKey = String(existing.ttsKey ?? '').trim()
@@ -423,6 +431,7 @@ export function resolveTtsConfig(env = process.env, configFile = API_CONFIG_FILE
   const ttsKey = from('ttsKey', 'COREAD_TTS_API_KEY')
   const ttsModel = from('ttsModel', 'COREAD_TTS_MODEL')
   const effective = { apiBase: ttsBase || chat.apiBase, apiKey: ttsKey || chat.apiKey, model: ttsModel || chat.model }
+  if (file.ttsSpeech) effective.speech = file.ttsSpeech
   return { ttsBase, ttsKey, ttsModel, effective, configured: !!(effective.apiBase && effective.apiKey) }
 }
 
