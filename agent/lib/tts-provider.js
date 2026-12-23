@@ -1,10 +1,10 @@
+import { Readable } from 'node:stream'
 // 请求模板只替换字符串，不执行脚本。密钥只允许出现在发往配置地址的请求头里。
 export function validateSpeechOptions(o) {
   if (!o || !['auto','deepseek','openai','doubao','custom'].includes(o.type)) throw Error('请选择语音接口类型。')
   const { type, voice = '', resource = '', template = '' } = o
   if (![voice, resource, template].every(x => typeof x === 'string') || template.length > 16384) throw Error('语音参数无效或模板过长。')
   if (type === 'custom') parseTemplate(template)
-  if (type === 'doubao' && (!voice.trim() || !resource.trim())) throw Error('请填写豆包音色和资源编号。')
   return { type, voice: voice.trim(), resource: resource.trim(), template }
 }
 
@@ -45,10 +45,10 @@ export function providerRequest(c, text) {
     if (!/\/audio\/speech\/?$/.test(url.pathname)) url.pathname = (url.pathname === '/' ? '/v1' : url.pathname.replace(/\/$/,'')) + '/audio/speech'
     t = {body:{model:'{{model}}',input:'{{text}}',voice:'{{voice}}',response_format:'pcm'}}
   } else if (type === 'doubao') {
-    if (!resource || !voice) throw Error('请在语音合成设置中填写豆包已开通的资源编号和音色编号。')
+    vars.voice ||= 'multi_female_tuanzi_v3_uranus_bigtts'
     if (url.pathname === '/') url.pathname = '/api/v3/text-to-speech/{voice_id}/streaming'
-    t = {headers:{'X-Api-Key':'{{key}}','X-Api-Resource-Id':'{{resource}}'},
-      body:{model:'{{model}}',text:'{{text}}',format:'pcm',sample_rate:24000}}
+    t = {headers:{'X-Api-Key':'{{key}}',...(resource ? {'X-Api-Resource-Id':'{{resource}}'} : {})},
+      response:'events',body:{model_id:'{{model}}',text:'{{text}}',output_format:{format:'pcm',sample_rate:24000}}}
   } else t = parseTemplate(template)
   const endpoint = url.href.replace(/(?:%7B|\{){1,2}voice(?:_id)?(?:%7D|\}){1,2}/gi, () => encodeURIComponent(fill('{{voice}}',vars)))
   for (const [k,v] of Object.entries(t.headers || {Authorization:'Bearer {{key}}'})) {
@@ -58,7 +58,43 @@ export function providerRequest(c, text) {
   return {endpoint, headers, body, response:t.response || 'pcm', field:t.field || 'audio', audio:t.audio || 'pcm'}
 }
 
+async function* doubaoAudio(body) {
+  let pending = ''
+  let received = false
+  for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
+    pending += chunk
+    const lines = pending.split('\n')
+    pending = lines.pop()
+    for (const line of lines) {
+      if (!line.trim()) continue
+      const e = JSON.parse(line)
+      if (e.error) throw Error(e.error.message || '豆包合成失败。')
+      if (e.audio) {
+        const bytes = Buffer.from(e.audio,'base64')
+        if (!bytes.length || bytes.length % 2 || bytes.toString('ascii',0,3)==='ID3') throw Error('豆包音频格式异常。')
+        received = true
+        yield bytes
+      }
+      if (e.is_final && received) return
+    }
+  }
+  if (pending.trim()) {
+    const e = JSON.parse(pending)
+    if (e.error) throw Error(e.error.message || '豆包合成失败。')
+    if (e.is_final && received) return
+  }
+  throw Error(received ? '豆包语音传输中断。' : '豆包没有返回音频。')
+}
+
 export async function providerAudio(r, p, fetchImpl, signal) {
+  if (p.response === 'events') {
+    const chunks = doubaoAudio(r.body)
+    const first = await chunks.next()
+    return Readable.toWeb(Readable.from((async function* () {
+      yield first.value
+      yield* chunks
+    })(),{objectMode:false}))
+  }
   const mime = () => r.headers.get('content-type') || ''
   let data
   if (['url','base64'].includes(p.response)) {

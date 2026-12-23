@@ -22,7 +22,12 @@ test('旧页面试听返回 WAV，连续朗读保留原始声音', async () => {
 })
 test('豆包完整地址和授权提示',async()=>{
   const c={...config,apiBase:'https://voice.cn-beijing.volces.com/api/v3/text-to-speech/{voice_id}/streaming'}
-  assert.throws(()=>providerRequest(c,'你好'),/资源编号/)
+  const req = providerRequest(c,'你好')
+  assert.equal(req.headers['X-Api-Resource-Id'],undefined)
+  assert.equal(JSON.parse(req.body).model_id,'m')
+  const events = '{"event":"ready"}\n{"audio":"AQACAA=="}\n{"is_final":true}'
+  const wav = await synthesizeSpeech('你好',{config:c,fetch:()=>new Response(events)})
+  assert.deepEqual(wav.subarray(44),pcm)
   c.speech={voice:'a/b',resource:'res'}
   const p=providerRequest(c,'你好')
   assert.match(p.endpoint,/a%2Fb\/streaming$/)
