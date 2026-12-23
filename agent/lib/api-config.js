@@ -222,6 +222,7 @@ function validateFormBase(raw, label) {
  * hasApiKey 看生效值（含环境变量回退）；vision/tts 的 custom.hasApiKey 看覆盖项自己的值。
  */
 export function apiConfigForClient(env = process.env, configFile = API_CONFIG_FILE, envFile = ENV_FILE) {
+  const file = readApiConfigFile(configFile)
   const cfg = resolveApiConfig(env, configFile, envFile)
   const vision = resolveVisionConfig(env, configFile, envFile)
   const tts = resolveTtsConfig(env, configFile, envFile)
@@ -233,6 +234,7 @@ export function apiConfigForClient(env = process.env, configFile = API_CONFIG_FI
     hasApiKey: !!cfg.apiKey,
     apiKeyMasked: maskApiKey(cfg.apiKey),
     vision: {
+      followChat: file.visionFollowChat ?? !(vision.visionBase || vision.visionKey || vision.visionModel),
       custom: {
         apiBase: vision.visionBase,
         model: vision.visionModel,
@@ -248,10 +250,12 @@ export function apiConfigForClient(env = process.env, configFile = API_CONFIG_FI
       configured: vision.configured,
     },
     tts: {
+      followChat: file.ttsFollowChat ?? !(tts.ttsBase || tts.ttsKey || tts.ttsModel || file.ttsSpeech),
+      followVoice: file.ttsFollowVoice || '',
       custom: {
         apiBase: tts.ttsBase,
         model: tts.ttsModel,
-        ...(tts.effective.speech ? { speech: tts.effective.speech } : {}),
+        ...(file.ttsSpeech ? { speech: file.ttsSpeech } : {}),
         hasApiKey: !!tts.ttsKey,
         apiKeyMasked: maskApiKey(tts.ttsKey),
       },
@@ -289,6 +293,10 @@ export function updateApiConfigFromForm(data, { env = process.env, configFile = 
 
 /** 更新「翻译与识图」覆盖项（表单版）。visionKey 留空且未 clearVisionKey = 不改动已保存的覆盖 Key。 */
 export function updateVisionConfigFromForm(data, { configFile = API_CONFIG_FILE } = {}) {
+  if (data?.followChat === true) {
+    writeConfigPayload(configFile,{...readApiConfigFile(configFile),visionFollowChat:true})
+    return {ok:true,value:{visionBase:'',visionModel:'',keyAction:'keep'}}
+  }
   let visionBase = String(data?.visionBase ?? '').trim().replace(/\/+$/, '')
   if (visionBase) {
     const base = validateFormBase(visionBase, '翻译与识图的 API 地址')
@@ -301,6 +309,7 @@ export function updateVisionConfigFromForm(data, { configFile = API_CONFIG_FILE 
   if (newKey && clearKey) return { ok: false, error: '不能同时填写新的 Key 并勾选清除' }
   const existing = readApiConfigFile(configFile)
   const payload = { ...existing, visionBase, visionModel }
+  if (data.followChat === false || existing.visionFollowChat) payload.visionFollowChat = false
   if (newKey) payload.visionKey = newKey
   else if (clearKey) payload.visionKey = ''
   else if (hasOwn(existing, 'visionKey')) payload.visionKey = String(existing.visionKey ?? '').trim()
@@ -310,6 +319,12 @@ export function updateVisionConfigFromForm(data, { configFile = API_CONFIG_FILE 
 
 /** 更新「语音合成」覆盖项（表单版）。ttsKey 留空且未 clearTtsKey = 不改动已保存的覆盖 Key。 */
 export function updateTtsConfigFromForm(data, { configFile = API_CONFIG_FILE } = {}) {
+  if (data?.followChat === true) {
+    const payload = {...readApiConfigFile(configFile),ttsFollowChat:true}
+    if (typeof data.speech?.voice === 'string') payload.ttsFollowVoice = data.speech.voice.trim()
+    writeConfigPayload(configFile,payload)
+    return {ok:true,value:{ttsBase:'',ttsModel:'',keyAction:'keep'}}
+  }
   let ttsBase = String(data?.ttsBase ?? '').trim().replace(/\/+$/, '')
   if (ttsBase) {
     const base = validateFormBase(ttsBase, '语音合成的 API 地址')
@@ -322,6 +337,7 @@ export function updateTtsConfigFromForm(data, { configFile = API_CONFIG_FILE } =
   if (newKey && clearKey) return { ok: false, error: '不能同时填写新的 Key 并勾选清除' }
   const existing = readApiConfigFile(configFile)
   const payload = { ...existing, ttsBase, ttsModel }
+  if (data.followChat === false || existing.ttsFollowChat) payload.ttsFollowChat = false
   if (data.speech !== undefined) {
     const secret = newKey || existing.ttsKey
     if (secret && secret.length >= 6 && JSON.stringify(data.speech).includes(secret)) return { ok:false, error:'请使用 {{key}} 引用密钥。' }
@@ -414,6 +430,7 @@ export function resolveVisionConfig(env = process.env, configFile = API_CONFIG_F
     apiKey: visionKey || chat.apiKey,
     model: visionModel || chat.model,
   }
+  if (file.visionFollowChat) Object.assign(effective,{apiBase:chat.apiBase,apiKey:chat.apiKey,model:chat.model})
   return { visionBase, visionKey, visionModel, effective, configured: !!(effective.apiBase && effective.apiKey) }
 }
 
@@ -431,7 +448,10 @@ export function resolveTtsConfig(env = process.env, configFile = API_CONFIG_FILE
   const ttsKey = from('ttsKey', 'COREAD_TTS_API_KEY')
   const ttsModel = from('ttsModel', 'COREAD_TTS_MODEL')
   const effective = { apiBase: ttsBase || chat.apiBase, apiKey: ttsKey || chat.apiKey, model: ttsModel || chat.model }
-  if (file.ttsSpeech) effective.speech = file.ttsSpeech
+  if (file.ttsFollowChat) {
+    Object.assign(effective,{apiBase:chat.apiBase,apiKey:chat.apiKey,model:chat.model})
+    if (file.ttsFollowVoice) effective.speech = {type:'auto',voice:file.ttsFollowVoice}
+  } else if (file.ttsSpeech) effective.speech = file.ttsSpeech
   return { ttsBase, ttsKey, ttsModel, effective, configured: !!(effective.apiBase && effective.apiKey) }
 }
 

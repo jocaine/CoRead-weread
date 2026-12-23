@@ -9,7 +9,7 @@ import path from 'node:path'
 
 import {
   apiConfigForClient,
-  maskApiKey,
+  maskApiKey, resolveTtsConfig, resolveVisionConfig,
   readApiConfigFile,
   updateApiConfigFromForm,
   updateVisionConfigFromForm,
@@ -138,4 +138,26 @@ test('语音合成覆盖项：留空保留原 Key；清除写空；填新值替�
     assert.equal(r.value.keyAction, 'set')
     assert.equal(readApiConfigFile(cfg.file).ttsKey, 'sk-t-new')
   } finally { cfg.cleanup() }
+})
+
+test('跟随对话不删除独立配置，切回时保留密钥与音色',()=>{
+  const cfg=setup({apiBase:'https://chat',apiKey:'chat-secret',model:'chat',
+    ttsBase:'https://tts',ttsKey:'tts-secret',ttsModel:'tts',ttsSpeech:{type:'doubao',voice:'a'},
+    visionBase:'https://vision',visionKey:'vision-secret',visionModel:'vision'})
+  const options={configFile:cfg.file}
+  try {
+    for(const [kind,save,resolve] of [['vision',updateVisionConfigFromForm,resolveVisionConfig],['tts',updateTtsConfigFromForm,resolveTtsConfig]]) {
+      assert.ok(save({followChat:true},options).ok)
+      const read=()=>resolve({},cfg.file,cfg.envFile).effective
+      assert.equal(read().apiKey,'chat-secret')
+      assert.equal(read().model,'chat')
+      assert.equal(read().speech,undefined)
+      const view=apiConfigForClient({},cfg.file,cfg.envFile)[kind]
+      assert.equal(view.followChat,true)
+      assert.equal(view.custom.apiBase,'https://'+kind)
+      assert.ok(save({followChat:false,[kind+'Base']:view.custom.apiBase,[kind+'Model']:view.custom.model},options).ok)
+      assert.equal(read().apiKey,kind+'-secret')
+      if(kind==='tts') assert.equal(read().speech.voice,'a')
+    }
+  } finally {cfg.cleanup()}
 })

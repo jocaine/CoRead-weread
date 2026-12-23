@@ -1167,7 +1167,12 @@ const server = http.createServer(async (req, res) => {
       const { voiceList } = await import('../agent/lib/tts-voices.js')
       const { validateSpeechOptions, speechType } = await import('../agent/lib/tts-provider.js')
       const data = JSON.parse(await readRawBody(req, 128 * 1024))
-      const saved = resolveTtsConfig().effective
+      const saved = data.followChat === true ? resolveApiConfig() : resolveTtsConfig().effective
+      if (data.followChat === true) {
+        data.ttsBase = saved.apiBase
+        data.ttsModel = saved.model
+        data.speech = {type:'auto',voice:data.speech?.voice || ''}
+      }
       const apiBase = String(data.ttsBase || resolveApiConfig().apiBase || '').trim()
       const url = new URL(apiBase)
       if (!['https:', 'http:'].includes(url.protocol)) throw Error('请检查朗读地址。')
