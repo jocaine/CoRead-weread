@@ -1159,6 +1159,39 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
+  if (req.url === '/speech/voices' || req.url === '/speech/preview') {
+    if (!isExtensionOnly(origin, req) || req.method !== 'POST') {
+      res.writeHead(403); res.end('{}'); return
+    }
+    try {
+      const { voiceList } = await import('../agent/lib/tts-voices.js')
+      const { validateSpeechOptions, speechType } = await import('../agent/lib/tts-provider.js')
+      const data = JSON.parse(await readRawBody(req, 128 * 1024))
+      const saved = resolveTtsConfig().effective
+      const apiBase = String(data.ttsBase || resolveApiConfig().apiBase || '').trim()
+      const url = new URL(apiBase)
+      if (!['https:', 'http:'].includes(url.protocol)) throw Error('请检查朗读地址。')
+      const apiKey = data.ttsKey || (!data.clearTtsKey && saved.apiBase && url.origin === new URL(saved.apiBase).origin ? saved.apiKey : '')
+      const config = { apiBase, apiKey, model:data.ttsModel || resolveApiConfig().model, speech:data.speech }
+      res.setHeader('Cache-Control','no-store')
+      if (req.url === '/speech/voices') {
+        res.setHeader('Content-Type','application/json')
+        res.end(JSON.stringify(await voiceList(config,data.refresh)))
+      } else {
+        if (!apiKey) throw Error('请先填写该服务的密钥。')
+        config.speech = validateSpeechOptions(data.speech)
+        const voice = speechType(config) === 'deepseek' ? config.speech.voice : undefined
+        const audio = await synthesizeSpeech('你好，我是 CoRead。一起读一本好书吧。',{config,voice})
+        res.setHeader('Content-Type','audio/wav')
+        res.end(audio)
+      }
+    } catch (e) {
+      res.writeHead(400,{'Content-Type':'application/json'})
+      res.end(JSON.stringify({error:e.message}))
+    }
+    return
+  }
+
   if (req.url === '/speech/tts') {
     if (!isExtensionOnly(origin, req) || req.method !== 'POST') {
       res.writeHead(403); res.end('{}'); return
