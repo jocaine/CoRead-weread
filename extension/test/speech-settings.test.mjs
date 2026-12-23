@@ -96,3 +96,22 @@ test('识别方式没就绪时，打开模型 API 配置的语音识别页并提
   assert.equal(toasts[0].error, true)
   assert.deepEqual(calls, ['http://127.0.0.1:7239/speech/status'])
 })
+
+test('朗读设置保存独立音色与模板，保存完成后再试听', async () => {
+  const elements = {}
+  for (const id of ['tts-type','tts-speaker','tts-resource','tts-template','tts-base','tts-model','tts-err','tts-preview-btn']) {
+    assert.ok(html.includes('id="'+id+'"'))
+    elements[id] = {value:''}
+  }
+  elements['tts-type'].value = 'doubao'
+  elements['tts-speaker'].value = 'voice'
+  const calls = []
+  const start = sidebarSource.indexOf('async function saveTtsConfig(')
+  const end = sidebarSource.indexOf("document.getElementById('tts-save-btn')",start)
+  await vm.runInNewContext(sidebarSource.slice(start,end)+'\nsaveTtsConfig(true)',{
+    RECEIVER:'', document:{getElementById:id=>elements[id]},
+    fetch:async (_,o)=>{calls.push(JSON.parse(o.body).speech.voice);return {ok:true,json:async()=>({ok:true})}},
+    refreshVoiceSettings:async()=>calls.push('refresh'),testTts:async()=>calls.push('play')
+  })
+  assert.deepEqual(calls,['voice','refresh','play'])
+})

@@ -4775,10 +4775,33 @@ color-scheme: light;
             <label class="api-label" for="tts-model">模型</label>
             <input type="text" class="api-input" id="tts-model" dir="ltr" placeholder="沿用对话模型" autocomplete="off" spellcheck="false">
           </div>
+          <div class="api-field">
+            <label class="api-label" for="tts-type">接口类型</label>
+            <select class="api-input" id="tts-type">
+              <option value="auto">自动识别</option><option value="doubao">豆包 3.0</option>
+              <option value="openai">OpenAI 兼容</option><option value="deepseek">DeepSeek</option>
+              <option value="custom">自定义请求</option>
+            </select>
+          </div>
+          <div class="api-field">
+            <label class="api-label" for="tts-speaker">音色编号（可选）</label>
+            <input class="api-input" id="tts-speaker" placeholder="豆包默认团子，OpenAI 默认 alloy">
+            <div class="api-hint">DeepSeek 请在朗读设置中选男声或女声。更换服务时请同时更换密钥。</div>
+          </div>
+          <details id="tts-advanced" class="api-field">
+            <summary class="api-label">高级请求设置</summary>
+            <label class="api-label" for="tts-resource">资源编号（服务商要求时填写）</label>
+            <input class="api-input" id="tts-resource" placeholder="豆包 3.0 通常留空">
+            <label class="api-label" for="tts-template">自定义请求模板</label>
+            <div class="api-hint">选择自定义并填完整地址。密钥只填在密钥栏，模板用 {{key}} 引用。请返回 24000 Hz、16 位单声道原始声音（pcm）或带文件头的声音（wav）。</div>
+            <textarea class="api-input" id="tts-template" rows="9" spellcheck="false"></textarea>
+            <div class="api-hint">response 可填 base64（文字编码的音频）或 url（同一网站的下载地址），用 field 指定字段，如 data.audio。资源编号用 {{resource}} 引用。</div>
+          </details>
           <div class="api-err" id="tts-err"></div>
         </div>
         <div class="api-actions">
           <button class="api-cancel" id="tts-cancel-btn">取消</button>
+          <button class="api-cancel" id="tts-preview-btn">保存并试听</button>
           <button class="api-save" id="tts-save-btn">保存</button>
         </div>
       </section>
@@ -5032,7 +5055,7 @@ color-scheme: light;
           <section class="voice-section">
             <h3 class="voice-section-title">朗读</h3>
             <div class="voice-group">
-              <p class="voice-label" id="tts-voice-label">音色</p>
+              <p class="voice-label" id="tts-voice-label">DeepSeek 音色</p>
               <fieldset id="tts-voice-choice" class="segmented" aria-labelledby="tts-voice-label">
                 <label class="segmented-option"><input type="radio" name="tts-voice" value="stella" checked><span>女声</span></label>
                 <label class="segmented-option"><input type="radio" name="tts-voice" value="tide"><span>男声</span></label>

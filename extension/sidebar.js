@@ -10015,13 +10015,13 @@ function renderTtsSettings(status) {
   const apiStatus = document.getElementById('tts-api-status')
   if (apiStatus) {
     apiStatus.dataset.error = 'false'
-    apiStatus.textContent = status.apiConfigured
-      ? '使用模型 API · 发送到 ' + (voiceHost(status.apiBase) || '当前地址')
+    apiStatus.textContent = status.ttsConfigured
+      ? '使用模型 API · 发送到 ' + (voiceHost(status.ttsApiBase) || '当前地址')
       : '未配置模型 API'
   }
   const apiLink = document.getElementById('tts-open-chat')
   if (apiLink) {
-    apiLink.hidden = status.apiConfigured
+    apiLink.hidden = status.ttsConfigured
     apiLink.disabled = voiceTtsPending
   }
   const test = document.getElementById('tts-test')
@@ -10340,6 +10340,17 @@ function fillTtsForm(cfg) {
   }
   set('tts-base', custom.apiBase)
   set('tts-model', custom.model)
+  const speech = custom.speech || {}
+  set('tts-type', speech.type || 'auto')
+  set('tts-speaker', speech.voice)
+  set('tts-resource', speech.resource)
+  set('tts-template', speech.template || JSON.stringify({
+    headers: { Authorization: 'Bearer {{key}}' },
+    body: { model: '{{model}}', input: '{{text}}', voice: '{{voice}}', response_format: 'pcm' },
+    response: 'pcm'
+  }, null, 2))
+  const advanced = document.getElementById('tts-advanced')
+  if (advanced) advanced.open = speech.type === 'custom'
   const base = document.getElementById('tts-base')
   const model = document.getElementById('tts-model')
   if (base) base.placeholder = cfg?.apiBase ? '沿用对话模型：' + cfg.apiBase : '沿用对话模型的地址'
@@ -10522,22 +10533,39 @@ async function saveSpeechProvider() {
     if (voiceStatus && apiOverlay?.classList.contains('on')) renderVoiceSettings(voiceStatus)
   }
 }
-async function saveTtsConfig() {
+document.getElementById('tts-type')?.addEventListener('change', event => {
+  if (event.target.value === 'custom') document.getElementById('tts-advanced').open = true
+})
+async function saveTtsConfig(preview = false) {
   const err = document.getElementById('tts-err')
   if (err) err.textContent = ''
   const keyInput = (document.getElementById('tts-key')?.value || '').trim()
   const clearKey = document.getElementById('tts-key-clear')?.checked === true
   const payload = { ttsBase: document.getElementById('tts-base')?.value.trim() || '', ttsModel: document.getElementById('tts-model')?.value.trim() || '' }
+  const field = id => document.getElementById(id)?.value.trim() || ''
+  payload.speech = {
+    type: field('tts-type') || 'auto', voice: field('tts-speaker'),
+    resource: field('tts-resource'), template: field('tts-template')
+  }
   if (keyInput) payload.ttsKey = keyInput
   else if (clearKey) payload.clearTtsKey = true
   try {
     const r = await fetch(`${RECEIVER}/api-config/tts`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
     const d = await r.json().catch(() => null)
     if (!r.ok || !d?.ok) throw Error(d?.error || '保存失败')
-    closeApiConfig(); showToast('语音合成模型已保存，立即生效')
+    if (preview === true) {
+      if (err) err.textContent = '已保存，正在合成…'
+      await refreshVoiceSettings()
+      await testTts()
+      if (err) err.textContent = document.getElementById('tts-test-status')?.textContent || ''
+    } else {
+      closeApiConfig()
+      showToast('语音合成模型已保存，立即生效')
+    }
   } catch (e) { if (err) err.textContent = e.message || '保存失败' }
 }
-document.getElementById('tts-save-btn')?.addEventListener('click', saveTtsConfig)
+document.getElementById('tts-save-btn')?.addEventListener('click', () => saveTtsConfig())
+document.getElementById('tts-preview-btn')?.addEventListener('click', () => saveTtsConfig(true))
 document.getElementById('tts-cancel-btn')?.addEventListener('click', closeApiConfig)
 document.getElementById('api-cancel-btn')?.addEventListener('click', closeApiConfig)
 document.getElementById('vision-cancel-btn')?.addEventListener('click', closeApiConfig)
@@ -10557,9 +10585,7 @@ document.getElementById('speech-open-chat')?.addEventListener('click', () => {
   document.getElementById('api-base')?.focus()
 })
 document.getElementById('tts-open-chat')?.addEventListener('click', () => {
-  const chatTab = apiTabButtons[0]
-  if (chatTab) selectApiTab(chatTab)
-  document.getElementById('api-base')?.focus()
+  openApiConfig('api-tts-tab')
 })
 document.getElementById('speech-download')?.addEventListener('click', () => { void downloadSpeechModel() })
 document.getElementById('speech-remove')?.addEventListener('click', () => { void removeSpeechModel() })
