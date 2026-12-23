@@ -626,7 +626,9 @@ function setReplySpeakButton(button, mode) {
   const label = button.querySelector('.reply-speak-label')
   if (label) label.textContent = mode === 'loading' ? '准备中…' : mode === 'playing' ? '停止' : '朗读'
   const active = mode !== 'idle'
+  const wasActive = button.getAttribute('aria-pressed') === 'true'
   button.setAttribute('aria-pressed', String(active))
+  if (active !== wasActive) scheduleReplyJumpAvoidance()
   button.setAttribute('aria-label', active ? '停止朗读' : '朗读这条回答')
   button.title = active ? '点击停止朗读' : '朗读这条回答'
   if (mode !== 'idle') setReplySpeechControl(mode)
@@ -767,7 +769,10 @@ let replyJumpAvoidFrame = 0
 function syncReplyJumpAvoidance() {
   const jump = document.getElementById('jump-fab')
   if (!jump) return
-  const bubble = document.querySelector('.msg-assistant .bubble:hover')
+  // 先按原位测量，避免每次滚动都在避让位置和原位之间来回切换。
+  jump.classList.remove('above-speech','below-speech')
+  const playing = document.querySelector('.reply-speak[aria-pressed="true"]')
+  const bubble = playing?.closest('.bubble') || document.querySelector('.msg-assistant .bubble:hover')
     || document.querySelector('.msg-assistant:focus-within .bubble')
   const actions = bubble?.querySelector(':scope > .reply-actions')
   let overlap = false
@@ -775,6 +780,11 @@ function syncReplyJumpAvoidance() {
     const a = actions.getBoundingClientRect(), j = jump.getBoundingClientRect()
     overlap = a.width > 0 && a.height > 0 && j.width > 0 && j.height > 0
       && a.left < j.right && a.right > j.left && a.top < j.bottom && a.bottom > j.top
+  }
+  if (playing && overlap) {
+    const rect = playing.getBoundingClientRect()
+    jump.classList.add(rect.top + rect.bottom < window.innerHeight ? 'below-speech' : 'above-speech')
+    overlap = false
   }
   jump.classList.toggle('is-yielding-reply', overlap)
 }

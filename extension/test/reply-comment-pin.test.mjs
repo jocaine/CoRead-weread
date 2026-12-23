@@ -1,3 +1,4 @@
+import vm from 'node:vm'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -39,4 +40,25 @@ test('评论输入即时写回注释：直接点角标/发送也不丢；取消�
   assert.match(js, /function cancelEditor\(\)[\s\S]*?editing\.comment = editingBefore[\s\S]*?closeEditor\(\)/)
   assert.match(js, /editing = entry; editingBefore = entry\.comment \|\| ''; commentInput\.value = entry\.comment \|\| ''/)
   assert.match(js, /if \(event\.key === 'Escape'\) \{ event\.preventDefault\(\); cancelEditor\(\) \}/)
+})
+
+test('朗读时提问条保留点击能力，碰到停止按钮才换位置，停止后恢复',()=>{
+  assert.doesNotMatch(html,/body:has\(\.reply-speak\[aria-pressed="true"\]\) #jump-fab/)
+  const classes = new Set()
+  let y = 340, active = true
+  const jump = {
+    classList:{remove:(...names)=>names.forEach(n=>classes.delete(n)),add:n=>classes.add(n),
+      toggle:(n,on)=>on?classes.add(n):classes.delete(n)},
+    getBoundingClientRect:()=>({left:300,right:330,width:30,top:220,bottom:580,height:360})
+  }
+  const button = {closest:()=>({querySelector:()=>button}),
+    getBoundingClientRect:()=>({left:298,right:326,width:28,height:28,top:y,bottom:y+28})}
+  const sync = vm.runInNewContext(sidebarJs.slice(sidebarJs.indexOf('function syncReplyJumpAvoidance()'),
+    sidebarJs.indexOf('function scheduleReplyJumpAvoidance()'))+'\nsyncReplyJumpAvoidance',{
+    window:{innerHeight:800},document:{getElementById:()=>jump,querySelector:q=>active && q.includes('aria-pressed')?button:null}
+  })
+  sync(); assert.deepEqual([...classes],['below-speech'])
+  y=600; sync(); assert.equal(classes.size,0)
+  y=410; sync(); assert.deepEqual([...classes],['above-speech'])
+  active=false; sync(); assert.equal(classes.size,0)
 })

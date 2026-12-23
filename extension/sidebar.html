@@ -1403,7 +1403,7 @@ color-scheme: light;
        正在播放时保持可见。朗读过程中真正的“停止”在底部常驻条里，滚多远都够得到。
        绝对定位在气泡右下角的外侧、紧挨着气泡右边框，脱离文档流：不占正文宽度，也不改变
        消息高度，不会把回复多挤出一行。按钮位置固定，不随滚动上下跳；真正和右侧提问跳转条
-       撞上时只把跳转条暂时收起，指针离开气泡（或朗读/批注结束）就恢复（2026-12-17 用户实报）。 */
+       撞上时，朗读期间让跳转条上下避开停止按钮，普通悬停时暂时收起。 */
     .reply-actions {
       position: absolute;
       left: calc(100% + 6px);
@@ -1424,8 +1424,9 @@ color-scheme: light;
     .msg-assistant:has(.reply-speak[aria-pressed="true"]) .reply-actions { opacity: 1; pointer-events: auto; }
     @media (hover: none) { .reply-actions { opacity: 1; pointer-events: auto; } }
     #jump-fab.is-yielding-reply,
-    body:has(.msg-assistant.reply-comments-open) #jump-fab,
-    body:has(.reply-speak[aria-pressed="true"]) #jump-fab { opacity: 0; pointer-events: none; }
+    body:has(.msg-assistant.reply-comments-open) #jump-fab { opacity: 0; pointer-events: none; }
+    #jump-fab.above-speech { top: 25%; max-height: min(360px, 36vh); }
+    #jump-fab.below-speech { top: 75%; max-height: min(360px, 36vh); }
     .reply-speak {
       display: inline-flex;
       align-items: center;
