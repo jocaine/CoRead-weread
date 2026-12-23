@@ -4,22 +4,21 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 
 import { summarize } from './summary.mjs'
+import { eventsFile } from './event-source.mjs'
 import { createDashboardSessions } from './dashboard-sessions.mjs'
 
 const port = Number(process.env.PORT || 8003)
 // 现有的客户端密钥从现在起只用于写入。读取不走端口，只走受文件权限保护的本机套接字。
 const ingestKey = Buffer.from(String(process.env.COREAD_ANALYTICS_TOKEN || '').trim())
-const dataDir = process.env.COREAD_ANALYTICS_DATA || path.resolve(import.meta.dirname, 'data')
 const socket = process.env.COREAD_DASHBOARD_SOCKET || '/var/lib/coread-analytics/dashboard.sock'
 const sessions = createDashboardSessions()
 const dashboard = htmlPage('./dashboard.html')
 const login = htmlPage('./login.html')
 if (!ingestKey.length) throw Error('Missing ingestion configuration')
-const eventsFile = path.join(dataDir, 'events.ndjson')
 const maxBody = 2 * 1024 * 1024
 const seen = new Set()
 
-fs.mkdirSync(dataDir, { recursive: true })
+fs.mkdirSync(path.dirname(eventsFile), { recursive: true })
 if (fs.existsSync(eventsFile)) for (const line of fs.readFileSync(eventsFile, 'utf8').split('\n')) {
   try { const row = JSON.parse(line); if (row.dedupe) seen.add(row.dedupe) } catch {}
 }

@@ -21,6 +21,9 @@ const newcomerSteps = [
 ]
 const returnDays = { next_day_active: 1, week_return: 7, day_seven_active: 7 }
 
+// 管理电脑的分析命令与看板共用步骤、配对和回访口径。
+export { day, week, beijingDay, dayLabel, rate, features, newcomerSteps, returnDays, newcomers, product }
+
 function stepsWithCounts(steps, counts) {
   return steps.map(([name, label], i) => ({
     name, label, users: counts[i],
@@ -72,6 +75,19 @@ const breakdown = map => [...map.values()].map(({ name, count, people }) =>
   ({ name, count, users: people.size })).sort((a, b) => b.count - a.count)
 const population = records => new Set(records.map(r => r.user)).size
 
+export function recordStep(request, name, at) {
+  request.times.set(name, Math.min(at, request.times.get(name) ?? Infinity))
+  if (['failed', 'stopped', 'retry', 'prepare_failed', 'submit_failed'].includes(name) &&
+    at >= (request.last?.at ?? -Infinity)) request.last = { name, at }
+}
+
+export function resultTimes(times, start) {
+  const generated = times.get('generated')
+  if (!(generated >= start)) return {}
+  const shown = times.get('result_visible')
+  return { generated, shown: shown >= generated && shown <= generated + week ? shown : undefined }
+}
+
 // 以时间而非网络到达顺序为准。同一毫秒内写入的不同步骤也能匹配。
 function product([mode, key, title, firstLabel], bucket, now) {
   const auto = mode === 'favorite'
@@ -90,8 +106,8 @@ function product([mode, key, title, firstLabel], bucket, now) {
     if (!auto) manual.push(request)
     starts.push(request)
     if (times.get('accepted') >= at) progress.saved++
-    const done = times.get('generated')
-    if (!(done >= at)) {
+    const { generated: done, shown: visible } = resultTimes(times, at)
+    if (done == null) {
       // 只看最近一次尝试。重试成功后不再把先前报错的那次算为失败。
       const outcome = request.last
       if (outcome && outcome.at >= at && outcome.name === 'stopped') progress.stopped++
@@ -100,8 +116,7 @@ function product([mode, key, title, firstLabel], bucket, now) {
       continue
     }
     generated.push(request)
-    const visible = times.get('result_visible')
-    if (!(visible >= done && visible <= done + week)) {
+    if (visible == null) {
       progress.notShown++
       if (now >= done + week) progress.notShownAfterWeek++
       continue
@@ -176,9 +191,7 @@ export function summarize(rows, now = Date.now()) {
       increment(surfaces, typeof p.surface === 'string' ? p.surface : 'unknown', user)
       increment(versions, /^\d{1,6}(\.\d{1,6}){1,3}$/.test(p.app_version) ? p.app_version : 'unknown', user)
     }
-    request.times.set(name, Math.min(at, request.times.get(name) ?? Infinity))
-    if (['failed', 'stopped', 'retry', 'prepare_failed', 'submit_failed'].includes(name) &&
-      at >= (request.last?.at ?? -Infinity)) request.last = { name, at }
+    recordStep(request, name, at)
   }
 
   const productFunnels = features.map(def => product(def, buckets.get(def[0]), now))

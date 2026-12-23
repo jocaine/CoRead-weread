@@ -1,7 +1,7 @@
 // 在 Linux 上用独立目录、随机密钥和本机端口验收，绝不访问运营数据。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -153,4 +153,24 @@ test('上传与读取分离，读取不需要客户端密钥，网页直接加�
   assert.equal((await web('summary', 'GET', cookie)).status, 401)
   assert.match((await web('dashboard', 'GET', cookie)).body, /登录统计看板/)
   assert.equal((await read('/analytics/summary')).status, 200)
+
+  await t.test('写入临时服务后用只读程序跨周对比，网页和上报地址都没有新增查询入口', () => {
+    // 这个子测试用同一份临时数据，验证查询程序读取的正是服务实际写入的位置。
+    const result = spawnSync(process.execPath, [
+      '--permission', '--allow-fs-read=./reports', '--allow-fs-read=./summary.mjs',
+      '--allow-fs-read=./event-source.mjs', '--allow-fs-read=' + join(temp, 'events.ndjson'), 'reports/read.mjs',
+    ], { cwd: import.meta.dirname, env: { COREAD_ANALYTICS_DATA: temp }, encoding: 'utf8',
+      input: JSON.stringify({ mode: 'question', version: '1.2.3', days: '7', 'include-today': true, compare: 'previous' }) })
+    assert.equal(result.status, 0, result.stderr)
+    const report = JSON.parse(result.stdout)
+    assert.equal(report.coverage.events, data.totalEvents)
+    assert.equal(report.current.totals.manualActions, 1)
+    assert.equal(report.current.features[0].progress.missingFlow, 1)
+    assert.equal(report.baseline.observations.events, 0)
+    assert.equal(report.delta, null)
+    assert.doesNotMatch(result.stdout, /user_unique_id|event_id|flow_id/)
+    assert.ok(!result.stdout.includes(JSON.parse(body).user.user_unique_id))
+  })
+  assert.equal((await web('reports', 'GET', cookie)).status, 404)
+  assert.equal((await write('/reports', { headers })).status, 404)
 })
