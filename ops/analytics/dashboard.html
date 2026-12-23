@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>CoRead · 增长看板</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #16233b;
+      --muted: #6b7890;
+      --subtle: #9aa6bb;
+      --line: #e7ebf2;
+      --panel: #ffffff;
+      --canvas: #f4f7fb;
+      --brand: #4e6bff;
+      --brand-deep: #3850d8;
+      --teal: #19a98b;
+      --amber: #efaa46;
+      --violet: #8959d9;
+      --shadow: 0 14px 40px rgba(39, 55, 94, .07);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; color: var(--ink); background: var(--canvas); font: 14px/1.55 Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }
+    button { font: inherit; }
+    button { cursor: pointer; }
+    .app { min-height: 100vh; display: grid; grid-template-columns: 238px 1fr; }
+    .sidebar { padding: 24px 16px; background: #18243e; color: #dfe7ff; display: flex; flex-direction: column; gap: 34px; }
+    .brand { display: flex; align-items: center; gap: 11px; padding: 0 10px; }
+    .brand-mark { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 11px; color: #fff; background: linear-gradient(145deg, #6e87ff, #3c58e4); box-shadow: 0 8px 16px rgba(47, 76, 218, .34); font-weight: 800; }
+    .brand strong { display: block; color: #fff; font-size: 16px; letter-spacing: .02em; }
+    .brand small { display: block; margin-top: 1px; color: #8e9ec3; font-size: 11px; }
+    .nav-title { margin: 0 10px 9px; color: #7f90b7; font-size: 11px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+    .nav { display: grid; gap: 5px; }
+    .nav button { border: 0; border-radius: 10px; padding: 11px 12px; color: #adbad7; background: transparent; text-align: left; display: flex; align-items: center; gap: 10px; transition: .18s ease; }
+    .nav button:hover { color: #fff; background: rgba(255,255,255,.07); }
+    .nav button.active { color: #fff; background: rgba(110,135,255,.21); box-shadow: inset 3px 0 0 #7f95ff; }
+    .nav-icon { width: 20px; color: currentColor; text-align: center; font-size: 15px; }
+    .sidebar-note { margin-top: auto; padding: 14px; border: 1px solid rgba(154, 171, 217, .18); border-radius: 12px; color: #aab7d4; background: rgba(255,255,255,.04); font-size: 12px; }
+    .sidebar-note b { display: block; margin-bottom: 5px; color: #eef2ff; font-size: 12px; }
+    .main { min-width: 0; padding: 28px 38px 46px; }
+    .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-bottom: 26px; }
+    .eyebrow { margin-bottom: 5px; color: var(--brand); font-size: 12px; font-weight: 750; letter-spacing: .12em; }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: clamp(25px, 3vw, 33px); line-height: 1.18; letter-spacing: -.035em; }
+    .subtitle { margin-top: 8px; color: var(--muted); }
+    .toolbar { display: flex; align-items: center; justify-content: flex-end; gap: 9px; flex-wrap: wrap; }
+    .status { display: inline-flex; align-items: center; gap: 7px; padding: 8px 11px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); background: #fff; white-space: nowrap; font-size: 12px; }
+    .status-dot { width: 7px; height: 7px; border-radius: 999px; background: #c7ceda; }
+    .status.ok .status-dot { background: var(--teal); box-shadow: 0 0 0 4px rgba(25,169,139,.12); }
+    .status.error .status-dot { background: #dd5f6d; box-shadow: 0 0 0 4px rgba(221,95,109,.12); }
+    .btn:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+    .btn:disabled { cursor: progress; opacity: .7; }
+
+    .btn { border: 0; border-radius: 8px; padding: 9px 13px; color: #fff; background: var(--brand); font-weight: 700; transition: .18s ease; }
+    .btn:hover { background: var(--brand-deep); transform: translateY(-1px); }
+    .btn:disabled { opacity: .65; cursor: wait; transform: none; }
+    .btn-quiet { border: 1px solid var(--line); color: var(--muted); background: #fff; }
+    .btn-quiet:hover { color: var(--ink); background: #f8faff; }
+    .metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .metric { position: relative; overflow: hidden; padding: 19px 20px; border: 1px solid var(--line); border-radius: 15px; background: var(--panel); box-shadow: var(--shadow); }
+    .metric::after { content: ""; position: absolute; width: 86px; height: 86px; border-radius: 50%; right: -30px; bottom: -44px; background: var(--tint, rgba(78,107,255,.08)); }
+    .metric-label { position: relative; z-index: 1; color: var(--muted); font-size: 12px; font-weight: 650; }
+    .metric-value { position: relative; z-index: 1; margin-top: 6px; font-size: 29px; font-weight: 760; letter-spacing: -.04em; }
+    .metric-help { position: relative; z-index: 1; margin-top: 3px; color: var(--subtle); font-size: 11px; }
+    .dashboard-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(310px, .85fr); gap: 18px; align-items: start; }
+    .panel { border: 1px solid var(--line); border-radius: 16px; background: var(--panel); box-shadow: var(--shadow); }
+    .panel-head { padding: 20px 21px 0; display: flex; justify-content: space-between; gap: 14px; align-items: flex-start; }
+    .panel h2 { font-size: 16px; letter-spacing: -.02em; }
+    .panel-caption { margin-top: 4px; color: var(--muted); font-size: 12px; }
+    .panel-body { padding: 18px 21px 21px; }
+    .funnel { display: grid; gap: 13px; }
+    .funnel-tabs { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 18px; }
+    .funnel-tab { border: 1px solid var(--line); border-radius: 999px; padding: 8px 12px; color: var(--muted); background: #fff; font-size: 12px; font-weight: 650; transition: .18s ease; }
+    .funnel-tab:hover { color: var(--ink); border-color: #c6d0e4; background: #f8faff; }
+    .funnel-tab.active { border-color: rgba(78,107,255,.35); color: var(--brand-deep); background: rgba(78,107,255,.09); box-shadow: inset 0 0 0 1px rgba(78,107,255,.08); }
+    .funnel-row { display: grid; grid-template-columns: 126px minmax(80px, 1fr) 76px; gap: 13px; align-items: center; }
+    .funnel-label { color: var(--ink); font-size: 12px; font-weight: 650; }
+    .funnel-label small { display: block; margin-top: 2px; color: var(--subtle); font-size: 10px; font-weight: 500; }
+    .track { height: 11px; overflow: hidden; border-radius: 999px; background: #edf0f6; }
+    .fill { height: 100%; min-width: 3px; border-radius: inherit; background: linear-gradient(90deg, #536eff, #7e91ff); transition: width .45s ease; }
+    .funnel-number { text-align: right; font-size: 13px; font-weight: 750; font-variant-numeric: tabular-nums; }
+    .funnel-number span { display: block; margin-top: 2px; color: var(--subtle); font-size: 10px; font-weight: 500; }
+    .retention { display: grid; gap: 11px; }
+    .retention-row { padding: 12px 13px; border: 1px solid #edf0f5; border-radius: 11px; background: #fbfcfe; }
+    .retention-row-top { display: flex; justify-content: space-between; gap: 12px; color: var(--ink); font-size: 12px; font-weight: 650; }
+    .retention-row-top b { font-variant-numeric: tabular-nums; }
+    .mini-track { height: 6px; margin-top: 9px; overflow: hidden; border-radius: 999px; background: #eceff5; }
+    .mini-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #1cae92, #62d6bd); }
+    .feature-panel { margin-top: 18px; }
+    .feature-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .feature-box { padding: 14px; border-radius: 12px; background: #f8faff; }
+    .feature-box:nth-child(2) { background: #fbf8ff; }
+    .feature-box-label { color: var(--muted); font-size: 12px; }
+    .feature-box-value { margin-top: 4px; font-size: 22px; font-weight: 750; font-variant-numeric: tabular-nums; }
+    .feature-box-bar { height: 7px; margin-top: 11px; overflow: hidden; border-radius: 999px; background: #e9edf7; }
+    .feature-box-bar span { display: block; height: 100%; width: 0; border-radius: inherit; background: var(--brand); transition: width .45s ease; }
+    .feature-box:nth-child(2) .feature-box-bar span { background: var(--violet); }
+    .trend-panel { margin-top: 18px; }
+    .chart-legend { display: flex; align-items: center; gap: 15px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .legend-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--brand); }
+    .legend-dot.amber { background: var(--amber); }
+    .legend-dot.teal { background: var(--teal); }
+    .trend-chart { margin-top: 12px; overflow: hidden; border: 1px solid #edf0f5; border-radius: 12px; background: linear-gradient(180deg, #fbfcff, #fff); }
+    .trend-chart svg { display: block; width: 100%; height: auto; }
+    .trend-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+    .trend-summary-item { padding: 11px 12px; border-radius: 10px; background: #f8faff; }
+    .trend-summary-item span { display: block; color: var(--muted); font-size: 11px; }
+    .trend-summary-item b { display: block; margin-top: 3px; font-size: 16px; font-variant-numeric: tabular-nums; }
+    .insights-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin-top: 18px; }
+    .insight-list { display: grid; gap: 10px; }
+    .insight-row { display: grid; grid-template-columns: minmax(0, 1fr) 44px; gap: 10px; align-items: center; }
+    .insight-name { overflow: hidden; color: var(--ink); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+    .insight-name small { display: block; margin-top: 2px; color: var(--subtle); font-size: 10px; }
+    .insight-count { text-align: right; color: var(--ink); font-size: 12px; font-weight: 750; font-variant-numeric: tabular-nums; }
+    .insight-bar { height: 5px; margin-top: 5px; overflow: hidden; border-radius: 999px; background: #edf0f6; }
+    .insight-bar span { display: block; height: 100%; min-width: 2px; border-radius: inherit; background: var(--brand); }
+    .quality-grid { display: grid; gap: 11px; }
+    .quality-row { display: grid; grid-template-columns: 98px minmax(0, 1fr) 42px; gap: 10px; align-items: center; color: var(--muted); font-size: 12px; }
+    .quality-row b { color: var(--ink); text-align: right; font-variant-numeric: tabular-nums; }
+    .quality-track { height: 8px; overflow: hidden; border-radius: 999px; background: #edf0f6; }
+    .quality-track span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--teal), #68d8c1); }
+    .quality-row:nth-child(2) .quality-track span { background: linear-gradient(90deg, var(--amber), #f6cd87); }
+    .quality-row:nth-child(3) .quality-track span { background: linear-gradient(90deg, #d96072, #eea0ab); }
+    .distribution-panel { margin-top: 18px; }
+    .distribution-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 26px; }
+    .distribution-title { margin-bottom: 12px; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+    .empty { display: none; margin-top: 15px; padding: 12px 14px; border: 1px dashed #cdd6e7; border-radius: 11px; color: var(--muted); background: #fbfcff; font-size: 12px; }
+    .empty.show { display: block; }
+    .footnote { margin-top: 18px; color: var(--subtle); text-align: right; font-size: 11px; }
+    .error { margin-top: 15px; padding: 11px 13px; border: 1px solid #f0cbd0; border-radius: 10px; color: #a53f4e; background: #fff5f6; font-size: 12px; }
+    @media (max-width: 1050px) { .app { grid-template-columns: 76px 1fr; } .sidebar { padding: 22px 11px; } .brand { justify-content: center; padding: 0; } .brand-copy, .nav-title, .nav button span:not(.nav-icon), .sidebar-note { display: none; } .nav button { justify-content: center; padding: 12px; } .main { padding: 25px 25px 40px; } }
+    @media (max-width: 820px) { .topbar { display: block; } .toolbar { justify-content: flex-start; margin-top: 17px; } .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .dashboard-grid, .insights-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 560px) { .app { display: block; } .sidebar { padding: 13px 16px; flex-direction: row; align-items: center; gap: 16px; } .brand-copy { display: block; } .nav-title, .sidebar-note { display: none; } .nav { display: flex; } .nav button { padding: 8px 9px; } .nav button span:not(.nav-icon) { display: none; } .main { padding: 22px 15px 34px; } .metric-grid { gap: 10px; } .metric { padding: 15px; } .metric-value { font-size: 24px; } .funnel-row { grid-template-columns: 103px minmax(50px, 1fr) 55px; gap: 8px; } .panel-head, .panel-body { padding-left: 15px; padding-right: 15px; } .chart-legend { gap: 8px; font-size: 10px; } .trend-summary { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand"><div class="brand-mark">C</div><div class="brand-copy"><strong>CoRead</strong><small>增长分析中心</small></div></div>
+      <div><p class="nav-title">Workspace</p><nav class="nav"><button class="active" type="button" data-target="overview"><span class="nav-icon">◈</span><span>概览</span></button><button type="button" data-target="growth"><span class="nav-icon">⌁</span><span>用户增长</span></button><button type="button" data-target="trend"><span class="nav-icon">∿</span><span>趋势分析</span></button><button type="button" data-target="feature"><span class="nav-icon">↗</span><span>功能使用</span></button></nav></div>
+      <div class="sidebar-note"><b>数据口径</b>按用户去重统计关键行为，适合观察新人转化和回访趋势。</div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <div><div class="eyebrow">PRODUCT ANALYTICS</div><h1>共读产品增长概览</h1><p class="subtitle">把用户从首次打开到持续使用的关键路径放在一张图里。</p></div>
+        <div class="toolbar"><div id="status" role="status" class="status"><i class="status-dot"></i><span>正在连接</span></div><button id="load" class="btn" type="button">刷新数据</button></div>
+      </header>
+      <section id="overview" class="metric-grid" aria-label="核心指标">
+        <article class="metric" style="--tint: rgba(78,107,255,.11)"><div class="metric-label">去重用户</div><div id="m-users" class="metric-value">—</div><div class="metric-help">完成过至少一次关键行为</div></article>
+        <article class="metric" style="--tint: rgba(25,169,139,.11)"><div class="metric-label">累计事件</div><div id="m-events" class="metric-value">—</div><div class="metric-help">已接收的行为记录</div></article>
+        <article class="metric" style="--tint: rgba(239,170,70,.13)"><div class="metric-label">新人完成首步</div><div id="m-newcomer" class="metric-value">—</div><div class="metric-help">从首次启动进入有效操作</div></article>
+        <article class="metric" style="--tint: rgba(137,89,217,.11)"><div class="metric-label">再次提交</div><div id="m-repeat" class="metric-value">—</div><div class="metric-help">用户再次使用核心功能</div></article>
+      </section>
+      <section class="dashboard-grid">
+        <article id="growth" class="panel"><div class="panel-head"><div><h2>核心流程漏斗</h2><p id="funnel-caption" class="panel-caption">切换不同功能，查看每一步的用户转化和流失。</p></div><span class="status"><i class="status-dot" style="background:var(--brand)"></i><span>用户数</span></span></div><div class="panel-body"><div id="funnel-tabs" class="funnel-tabs" role="tablist" aria-label="功能漏斗类型"></div><div id="funnel" class="funnel" aria-live="polite"></div><div id="empty-funnel" class="empty">还没有这条流程的数据。接入埋点后，用户完成行为会自动出现在这里。</div></div></article>
+        <article class="panel"><div class="panel-head"><div><h2>用户回访</h2><p class="panel-caption">观察用户完成首次使用后的持续活跃。</p></div></div><div class="panel-body"><div id="retention" class="retention" aria-live="polite"></div><div id="empty-retention" class="empty">暂时没有回访数据。</div></div></article>
+      </section>
+      <article id="trend" class="panel trend-panel"><div class="panel-head"><div><h2>近 14 日使用趋势</h2><p class="panel-caption">通过每日活跃用户、 新人用户和获得价值用户，观察版本迭代后的变化。</p></div><div class="chart-legend"><span class="legend-item"><i class="legend-dot"></i>活跃用户</span><span class="legend-item"><i class="legend-dot amber"></i>新人</span><span class="legend-item"><i class="legend-dot teal"></i>获得价值</span></div></div><div class="panel-body"><div id="trend-chart" class="trend-chart" aria-live="polite"></div><div id="trend-summary" class="trend-summary"></div><div id="empty-trend" class="empty">暂时没有趋势数据。持续收集几天后，这里会显示版本迭代前后的变化。</div></div></article>
+      <section class="insights-grid">
+        <article class="panel"><div class="panel-head"><div><h2>事件贡献排行</h2><p class="panel-caption">哪些行为产生了最多数据。</p></div></div><div class="panel-body"><div id="event-list" class="insight-list" aria-live="polite"></div><div id="empty-events" class="empty">暂时没有事件记录。</div></div></article>
+        <article class="panel"><div class="panel-head"><div><h2>入口与功能偏好</h2><p class="panel-caption">用户从哪里进入，主要使用哪种能力。</p></div></div><div class="panel-body"><div id="mode-list" class="insight-list" aria-live="polite"></div><div id="empty-modes" class="empty">暂时没有功能偏好数据。</div></div></article>
+        <article class="panel"><div class="panel-head"><div><h2>生成质量</h2><p class="panel-caption">提交后是否顺利生成和展示结果。</p></div></div><div class="panel-body"><div id="quality-list" class="quality-grid" aria-live="polite"></div><div id="empty-quality" class="empty">暂时没有生成质量数据。</div></div></article>
+      </section>
+      <article class="panel distribution-panel"><div class="panel-head"><div><h2>版本与入口分布</h2><p class="panel-caption">帮助判断问题来自哪个版本，以及用户从哪里进入功能。</p></div></div><div class="panel-body distribution-grid"><div><div class="distribution-title">应用版本</div><div id="version-list" class="insight-list" aria-live="polite"></div><div id="empty-versions" class="empty">暂时没有版本数据。</div></div><div><div class="distribution-title">入口位置</div><div id="surface-list" class="insight-list" aria-live="polite"></div><div id="empty-surfaces" class="empty">暂时没有入口数据。</div></div></div></article>
+      <article id="feature" class="panel feature-panel"><div class="panel-head"><div><h2>功能使用节奏</h2><p class="panel-caption">对比用户第一次和再次提交核心功能的次数。</p></div><span id="sync-time" class="panel-caption">尚未同步</span></div><div class="panel-body"><div class="feature-summary"><div class="feature-box"><div class="feature-box-label">首次提交</div><div id="f-first" class="feature-box-value">—</div><div class="feature-box-bar"><span id="bar-first"></span></div></div><div class="feature-box"><div class="feature-box-label">再次提交</div><div id="f-repeat" class="feature-box-value">—</div><div class="feature-box-bar"><span id="bar-repeat"></span></div></div></div><div id="error" class="error" hidden role="alert"></div></div></article>
+      <div class="footnote">只读看板 · 数据仅包含已开启使用统计的设备。</div>
+    </main>
+  </div>
+  <script>
+    const $ = (selector) => document.querySelector(selector);
+    const labels = { newcomer_start: ['打开共读', '进入产品'], newcomer_action: ['完成首个操作', '建立初次互动'], newcomer_accepted: ['接受内容', '继续使用建议'], newcomer_generated: ['生成回答', '获得结果'], newcomer_value: ['获得价值', '完成一次有效阅读'], next_day_active: '次日回访', week_return: '一周回访', day_seven_active: '7 日活跃' };
+    const funnelTemplates = [
+      { key: 'newcomer', title: '新人使用', subtitle: '按用户去重，展示首次使用路径的自然流失。', steps: [['newcomer_start', '打开共读'], ['newcomer_action', '完成首个操作'], ['newcomer_accepted', '接受内容'], ['newcomer_generated', '生成回答'], ['newcomer_value', '获得价值']] },
+      { key: 'book_qa', title: '书籍问答', subtitle: '从提交问题到看到回答，再到继续追问。' },
+      { key: 'auto_guided_reading', title: '自动带读', subtitle: '从绑定入口到带读结果展示。' },
+      { key: 'paragraph_guided_reading', title: '段落带读', subtitle: '从选中段落到完成一次带读。' },
+      { key: 'onward_guided_reading', title: '从这里开始带读', subtitle: '从当前位置开始阅读，到结果展示。' },
+      { key: 'chapter_guided_reading', title: '章节带读', subtitle: '从章节入口到带读结果展示。' },
+    ];
+    let activeFunnelKey = 'newcomer';
+    let latestData = null;
+    const number = (value) => Number(value || 0).toLocaleString('zh-CN');
+    const setStatus = (text, state) => { $('#status').className = 'status ' + (state || ''); $('#status span').textContent = text; };
+    const renderFunnel = (items) => {
+      const max = Math.max(1, ...(items || []).map((item) => Number(item.users || 0)));
+      $('#funnel').innerHTML = (items || []).map((item, index) => { const count = Number(item.users || 0); const percent = max ? Math.round(count / max * 100) : 0; const overall = Number(item.overallConversion ?? percent); const drop = Number(item.dropOff || 0); const label = item.label ? [item.label, ''] : (labels[item.name] || [item.name, '']); return '<div class="funnel-row"><div class="funnel-label">' + label[0] + '<small>' + label[1] + '</small></div><div class="track"><div class="fill" style="width:' + Math.max(count ? 3 : 0, percent) + '%"></div></div><div class="funnel-number">' + number(count) + '<span>' + (index === 0 ? '100% 起点' : overall + '% 起点 · 流失 ' + number(drop)) + '</span></div></div>'; }).join('');
+      $('#empty-funnel').classList.toggle('show', !items || !items.some((item) => Number(item.users || 0) > 0));
+    };
+    const defaultSteps = (template) => (template.steps || [['submitted', '提交请求'], ['accepted', '接受任务'], ['generated', '生成结果'], ['result_visible', '看到结果']]).map((step) => ({ name: step[0], label: step[1], users: 0, overallConversion: 0, dropOff: 0 }));
+    const funnelOptions = (data) => funnelTemplates.map((template) => { if (template.key === 'newcomer') return { ...template, steps: data.newcomerFunnel || defaultSteps(template) }; const actual = (data.productFunnels || []).find((item) => item.key === template.key); return actual || { ...template, steps: defaultSteps(template) }; });
+    const showFunnel = (key) => { const item = funnelOptions(latestData || {}).find((entry) => entry.key === key) || funnelOptions(latestData || {})[0]; activeFunnelKey = item.key; $('#funnel-caption').textContent = item.subtitle; renderFunnel(item.steps); document.querySelectorAll('.funnel-tab').forEach((button) => { const active = button.dataset.key === item.key; button.classList.toggle('active', active); button.setAttribute('aria-selected', active ? 'true' : 'false'); }); };
+    const renderFunnelTabs = (data) => { latestData = data; const options = funnelOptions(data); $('#funnel-tabs').innerHTML = options.map((item) => '<button class="funnel-tab" type="button" role="tab" data-key="' + item.key + '" aria-selected="false">' + item.title + '</button>').join(''); document.querySelectorAll('.funnel-tab').forEach((button) => button.addEventListener('click', () => showFunnel(button.dataset.key))); showFunnel(options.some((item) => item.key === activeFunnelKey) ? activeFunnelKey : 'newcomer'); };
+    const renderRetention = (items, users) => {
+      const base = Math.max(1, Number(users || 0));
+      $('#retention').innerHTML = (items || []).map((item) => { const count = Number(item.users || 0); const percent = Math.round(count / base * 100); return '<div class="retention-row"><div class="retention-row-top"><span>' + (labels[item.name] || item.name) + '</span><b>' + number(count) + ' <small style="color:var(--subtle);font-weight:500">' + percent + '%</small></b></div><div class="mini-track"><div class="mini-fill" style="width:' + Math.max(count ? 3 : 0, percent) + '%"></div></div></div>'; }).join('');
+      $('#empty-retention').classList.toggle('show', !items || !items.some((item) => Number(item.users || 0) > 0));
+    };
+    const modeLabels = { question: '书籍问答', selection: '段落带读', chapter: '章节带读', onward: '从这里开始带读', favorite: '自动带读' };
+    const surfaceLabels = { sidebar: '侧边栏', reader: '阅读页', toolbox: '工具箱', shortcut: '快捷入口', bilibili: '哔哩哔哩', douyin: '抖音', xiaohongshu: '小红书' };
+    const eventLabels = { submitted: '提交请求', accepted: '接受任务', generated: '生成回答', result_visible: '看到结果', first_text: '首段文字', followup: '继续追问', failed: '生成失败', stopped: '停止生成', newcomer_start: '新人启动', newcomer_value: '新人获得价值' };
+    const escapeText = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    const renderList = (target, items, labelMap, emptyTarget) => {
+      const rows = items || [], max = Math.max(1, ...rows.map((item) => Number(item.count || 0)));
+      $(target).innerHTML = rows.slice(0, 6).map((item) => { const name = labelMap[item.name] || labelMap[item.event] || String(item.name || item.event || '').replace(/^coread_/, ''); const count = Number(item.count || 0); const suffix = item.users != null ? ' · ' + number(item.users) + ' 位用户' : ''; return '<div class="insight-row"><div><div class="insight-name">' + escapeText(name) + '<small>' + suffix + '</small></div><div class="insight-bar"><span style="width:' + Math.max(count ? 3 : 0, Math.round(count / max * 100)) + '%"></span></div></div><div class="insight-count">' + number(count) + '</div></div>'; }).join('');
+      $(emptyTarget).classList.toggle('show', !rows.length || !rows.some((item) => Number(item.count || 0) > 0));
+    };
+    const renderQuality = (quality) => {
+      const q = quality || {}, max = Math.max(1, Number(q.submitted || 0));
+      const rows = [['提交请求', q.submitted, 100], ['成功生成', q.generated, Math.min(100, Number(q.generationRate || 0))], ['生成失败', q.failed, Math.min(100, Number(q.failureRate || 0))]];
+      $('#quality-list').innerHTML = rows.map((row) => '<div class="quality-row"><span>' + row[0] + '</span><div class="quality-track"><span style="width:' + Math.max(row[1] ? 3 : 0, row[2]) + '%"></span></div><b>' + number(row[1]) + '</b></div>').join('');
+      $('#empty-quality').classList.toggle('show', !q.submitted && !q.generated && !q.failed);
+    };
+    const renderTrend = (items) => {
+      const rows = items || [], width = 900, height = 258, left = 38, right = 18, top = 20, bottom = 34, chartWidth = width - left - right, chartHeight = height - top - bottom;
+      const max = Math.max(1, ...rows.flatMap((item) => [Number(item.activeUsers || 0), Number(item.newcomers || 0), Number(item.valueUsers || 0)]));
+      const x = (index) => left + (rows.length <= 1 ? chartWidth / 2 : index * chartWidth / (rows.length - 1));
+      const y = (value) => top + chartHeight - Number(value || 0) / max * chartHeight;
+      const path = (key) => rows.map((item, index) => (index ? 'L' : 'M') + x(index).toFixed(1) + ' ' + y(item[key]).toFixed(1)).join(' ');
+      const grid = [0, .25, .5, .75, 1].map((ratio) => '<line x1="' + left + '" y1="' + y(max * ratio).toFixed(1) + '" x2="' + (width - right) + '" y2="' + y(max * ratio).toFixed(1) + '" stroke="#edf0f5"/><text x="' + (left - 8) + '" y="' + (y(max * ratio) + 4).toFixed(1) + '" text-anchor="end" fill="#9aa6bb" font-size="10">' + Math.round(max * ratio) + '</text>').join('');
+      const labelsSvg = rows.map((item, index) => index % 2 === 0 ? '<text x="' + x(index).toFixed(1) + '" y="' + (height - 10) + '" text-anchor="middle" fill="#9aa6bb" font-size="10">' + String(item.date || '').slice(5) + '</text>' : '').join('');
+      const dots = (key, color) => rows.map((item, index) => '<circle cx="' + x(index).toFixed(1) + '" cy="' + y(item[key]).toFixed(1) + '" r="3" fill="#fff" stroke="' + color + '" stroke-width="2"><title>' + item.date + ' · ' + number(item[key]) + '</title></circle>').join('');
+      $('#trend-chart').innerHTML = '<svg viewBox="0 0 ' + width + ' ' + height + '" role="img" aria-label="近 14 日用户趋势折线图">' + grid + '<path d="' + path('activeUsers') + '" fill="none" stroke="#536eff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="' + path('newcomers') + '" fill="none" stroke="#efaa46" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="' + path('valueUsers') + '" fill="none" stroke="#19a98b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' + dots('activeUsers', '#536eff') + dots('newcomers', '#efaa46') + dots('valueUsers', '#19a98b') + labelsSvg + '</svg>';
+      const recent = rows.slice(-7), previous = rows.slice(-14, -7), total = (list, key) => list.reduce((sum, item) => sum + Number(item[key] || 0), 0), recentEvents = total(recent, 'events'), previousEvents = total(previous, 'events'), eventChange = previousEvents ? Math.round((recentEvents - previousEvents) / previousEvents * 100) : 0;
+      $('#trend-summary').innerHTML = '<div class="trend-summary-item"><span>近 7 日事件量</span><b>' + number(recentEvents) + (previousEvents ? ' <small style="color:' + (eventChange >= 0 ? 'var(--teal)' : '#d96072') + ';font-size:11px">' + (eventChange >= 0 ? '↑' : '↓') + Math.abs(eventChange) + '%</small>' : '') + '</b></div><div class="trend-summary-item"><span>近 7 日活跃用户</span><b>' + number(total(recent, 'activeUsers')) + '</b></div><div class="trend-summary-item"><span>近 7 日获得价值</span><b>' + number(total(recent, 'valueUsers')) + '</b></div>';
+      $('#empty-trend').classList.toggle('show', !rows.some((item) => Number(item.events || 0) > 0));
+    };
+    const render = (data) => {
+      const eventTotal = Object.values(data.events || {}).reduce((sum, value) => sum + Number(value || 0), 0);
+      const first = Number(data.featureUse && data.featureUse.first || 0), repeat = Number(data.featureUse && data.featureUse.repeat || 0), featureTotal = Math.max(1, first + repeat);
+      $('#m-users').textContent = number(data.users); $('#m-events').textContent = number(eventTotal); $('#m-newcomer').textContent = number(data.newcomerFunnel && data.newcomerFunnel[0] && data.newcomerFunnel[0].users); $('#m-repeat').textContent = number(repeat);
+      $('#f-first').textContent = number(first); $('#f-repeat').textContent = number(repeat); $('#bar-first').style.width = Math.round(first / featureTotal * 100) + '%'; $('#bar-repeat').style.width = Math.round(repeat / featureTotal * 100) + '%';
+      renderFunnelTabs(data); renderRetention(data.retention, data.users); renderTrend(data.trend); renderList('#event-list', data.eventBreakdown, eventLabels, '#empty-events'); renderList('#mode-list', data.modes, modeLabels, '#empty-modes'); renderList('#version-list', data.versions, {}, '#empty-versions'); renderList('#surface-list', data.surfaces, surfaceLabels, '#empty-surfaces'); renderQuality(data.quality); $('#sync-time').textContent = '同步于 ' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    };
+    async function loadSummary() {
+      if ($('#load').disabled) return;
+      $('#load').disabled = true; $('#error').hidden = true; setStatus('正在读取', '');
+      try {
+        const response = await fetch('/analytics/summary', { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(15000) });
+        if (response.status === 401) throw new Error('请重新登录后刷新页面。');
+        if (response.status === 429) throw new Error('操作太频繁，请稍后刷新。');
+        if (!response.ok) throw new Error('暂时无法读取统计，请稍后刷新。');
+        const data = await response.json();
+        if (!data.ok) throw new Error('没有收到统计数据，请稍后刷新。');
+        render(data); setStatus('数据服务在线', 'ok');
+      } catch (error) {
+        $('#error').hidden = false;
+        const local = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+        $('#error').textContent = error.name === 'Error' ? error.message : local
+          ? '本机连接已断开，请重新打开桌面的看板直连快捷方式。' : '未能连接统计服务，请检查网络后刷新。';
+        setStatus('连接失败', 'error');
+      } finally { $('#load').disabled = false; }
+    }
+    $('#load').addEventListener('click', loadSummary);
+    document.querySelectorAll('.nav button[data-target]').forEach((button) => button.addEventListener('click', () => { document.querySelectorAll('.nav button').forEach((item) => item.classList.remove('active')); button.classList.add('active'); document.getElementById(button.dataset.target).scrollIntoView({ behavior: 'smooth', block: 'start' }); }));
+    void loadSummary();
+  </script>
+</body>
+</html>
