@@ -7,6 +7,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import {
+  buildTranslateContent, TRANSLATE_SYSTEM_PROMPT, TRANSLATE_SYSTEM_PROMPT_OCR,
+} from '../../extension/translate-protocol.js'
 
 import {
   classifyNodeFetchError,
@@ -26,6 +29,45 @@ const VISION_CONFIG = {
   apiBase: 'https://chat.example/v1', apiKey: 'chat-key', model: 'chat-model',
   visionBase: 'https://vision.example/v1', visionKey: 'vision-key', visionModel: 'vision-model',
 }
+
+test('已发行扩展的翻译请求按原额度选规则，重试不换档，图像和自定义任务原样通过', async t => {
+  const cfg = tempConfig(VISION_CONFIG)
+  t.after(cfg.cleanup)
+  const content = buildTranslateContent({ text: 'Not yet.', bookTitle: 'Letters' })
+  async function sent(extra) {
+    let payload
+    const result = await runTranslateChat({ content, system: TRANSLATE_SYSTEM_PROMPT, ...extra }, {
+      env: {}, configFile: cfg.file, envFile: cfg.envFile,
+      fetchImpl: async (_, init) => {
+        payload = JSON.parse(init.body)
+        return new Response('{}')
+      },
+    })
+    assert.equal(result.ok, true)
+    assert.deepEqual(payload.messages.at(-1).content, extra.content ?? content)
+    return payload.messages[0].content
+  }
+  const fast = await sent({ maxTokens: 8192, noThinking: true })
+  const precise = await sent({ maxTokens: 16384, noThinking: false })
+  assert.notEqual(fast, TRANSLATE_SYSTEM_PROMPT)
+  assert.notEqual(precise, fast)
+  assert.match(precise, /审校/)
+  assert.equal(await sent({ maxTokens: 8192, noThinking: false, jsonMode: false }), fast)
+  const retry = '\n上一次没有按格式返回。这次只输出那一个 JSON 对象，不要任何解释、前缀或代码块。'
+  for (const [maxTokens, prompt] of [[8192, fast], [16384, precise]]) {
+    assert.match(prompt, /"translation"/)
+    assert.doesNotMatch(prompt, /截图/)
+    assert.equal(await sent({ maxTokens, system: TRANSLATE_SYSTEM_PROMPT + retry }), prompt + retry)
+    const scan = await sent({ maxTokens, system: TRANSLATE_SYSTEM_PROMPT_OCR })
+    assert.match(scan, /截图/)
+    assert.equal(await sent({ maxTokens, system: TRANSLATE_SYSTEM_PROMPT_OCR + retry }), scan + retry)
+  }
+  const custom = TRANSLATE_SYSTEM_PROMPT + '\n其他要求'
+  assert.equal(await sent({ system: custom }), custom)
+  assert.equal(await sent({ maxTokens: 4096 }), TRANSLATE_SYSTEM_PROMPT)
+  const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }
+  assert.equal(await sent({ content: [...content, image] }), TRANSLATE_SYSTEM_PROMPT)
+})
 
 test('validateTranslateChatInput 只收已知形状的 content，并裁剪 maxTokens', () => {
   assert.equal(validateTranslateChatInput(null).ok, false)

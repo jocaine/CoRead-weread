@@ -13,6 +13,7 @@
  */
 import { resolveApiConfig, resolveVisionConfig, API_CONFIG_FILE, ENV_FILE } from './api-config.js'
 import { buildChatBody, chatCompletionsUrl } from '../../extension/translate-protocol.js'
+import { translationSystem } from './translate-prompt.js'
 
 /** 单次上游请求的时限。扩展侧另有更长的接收时限，避免它先于这里放弃。 */
 export const TRANSLATE_UPSTREAM_TIMEOUT_MS = 60_000
@@ -118,7 +119,7 @@ export async function runTranslateChat(data, deps = {}) {
     return { ok: false, error: { code: 'NOT_CONFIGURED', message: '尚未配置模型 API。请在侧栏「⋯ → 模型 API 配置」的「翻译与识图」页填写地址与 Key' } }
   }
   const target = chatCompletionsUrl(effective.apiBase)
-  const payload = buildChatBody({ model: effective.model, ...v.value })
+  const payload = buildChatBody({ model: effective.model, ...v.value, system: translationSystem(v.value) })
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
