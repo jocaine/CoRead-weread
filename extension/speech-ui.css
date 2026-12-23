@@ -310,3 +310,19 @@
 .tts-service-line { justify-content:space-between; }
 .tts-service-line span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .tts-service-line .voice-link { flex:none; margin:0; }
+
+#api-config .model-source { margin: 0 0 14px; font-size: 13px; }
+#api-config .model-source span { min-height:34px; padding:0 3px; }
+#api-config .tts-row > span:last-child { text-align:right; color:var(--co-text-2); overflow-wrap:anywhere; padding-block:10px; }
+#api-config .tts-row .api-key-clear { grid-column:1/-1; justify-self:end; margin:0 0 10px; }
+#api-config .api-panel { border-radius:17px; }
+#api-config .api-actions { gap:10px; }
+#api-config .api-actions button { border-radius:10px; min-height:36px; }
+#api-config .api-cancel { color:var(--co-accent-text); background:transparent; }
+#api-config .api-cancel:hover { background:var(--co-surface); }
+#api-config .api-err:empty { display:none; }
+#api-config .api-input { border-radius:10px; }
+#api-config .tts-row .api-input { padding-right:2px; }
+#api-config .api-body { padding-top:16px; }
+#api-vision-page .api-actions { padding-top:8px; }
+#tts-advanced[hidden] { display:none; }

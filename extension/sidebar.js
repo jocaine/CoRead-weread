@@ -10302,7 +10302,38 @@ function fillApiForm(cfg) {
 }
 
 /** 翻译与识图页签只显示「自己填的覆盖项」；空着 = 沿用对话模型。 */
+function renderModelSource(id) {
+  const follow = document.getElementById(id+'-follow').checked
+  document.getElementById(id+'-linked').hidden = !follow
+  document.getElementById(id+'-separate').hidden = follow
+  if (id === 'tts') voiceField('advanced').hidden = follow
+}
+function fillModelSource(id,cfg) {
+  const follow = document.getElementById(id+'-follow')
+  const enabled = typeof cfg?.[id]?.followChat === 'boolean'
+  follow.disabled = !enabled
+  follow.title = enabled ? '' : '请更新并重启本机程序'
+  document.getElementById(id+'-independent').checked = !cfg?.[id]?.followChat
+  follow.checked = !!cfg?.[id]?.followChat
+  document.getElementById(id+'-linked-host').textContent = voiceHost(cfg?.apiBase) || '尚未配置'
+  document.getElementById(id+'-linked-model').textContent = cfg?.model || '尚未配置'
+  renderModelSource(id)
+}
+for (const id of ['tts','vision']) {
+  document.getElementById(id+'-source')?.addEventListener('change',()=>{
+    renderModelSource(id)
+    if (id !== 'tts') return
+    const field = voiceField('speaker')
+    const follow = voiceField('follow').checked
+    field.dataset[follow ? 'independent' : 'follow'] = field.value
+    field.value = field.dataset[follow ? 'follow' : 'independent'] || ''
+    voiceField('picker').open = false
+    voiceField('search').value = ''
+    scheduleVoices()
+  })
+}
 function fillVisionForm(cfg) {
+  fillModelSource('vision',cfg)
   const custom = cfg?.vision?.custom || {}
   const set = (id, value) => {
     const el = document.getElementById(id)
@@ -10321,6 +10352,7 @@ function fillVisionForm(cfg) {
   })
 }
 function fillTtsForm(cfg) {
+  fillModelSource('tts',cfg)
   const custom = cfg?.tts?.custom || {}
   const set = (id, value) => {
     const el = document.getElementById(id)
@@ -10330,7 +10362,9 @@ function fillTtsForm(cfg) {
   set('tts-model', custom.model)
   const speech = custom.speech || {}
   set('tts-type', speech.type || 'auto')
-  set('tts-speaker', speech.voice)
+  voiceField('speaker').dataset.independent = speech.voice || ''
+  voiceField('speaker').dataset.follow = cfg?.tts?.followVoice || ''
+  set('tts-speaker', cfg?.tts?.followChat ? cfg.tts.followVoice : speech.voice)
   set('tts-resource', speech.resource)
   set('tts-template', speech.template || JSON.stringify({
     headers: { Authorization: 'Bearer {{key}}' },
@@ -10473,6 +10507,7 @@ async function saveVisionConfig() {
     visionBase: (document.getElementById('vision-base')?.value || '').trim(),
     visionModel: (document.getElementById('vision-model')?.value || '').trim(),
   }
+  payload.followChat = document.getElementById('vision-follow')?.checked === true
   if (keyInput) payload.visionKey = keyInput
   else if (clearKey) payload.clearVisionKey = true
   const fail = (msg) => { if (errEl) errEl.textContent = msg }
@@ -10483,7 +10518,7 @@ async function saveVisionConfig() {
     const r = await fetch(`${RECEIVER}/api-config/vision`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(payload.followChat ? {followChat:true} : payload),
     })
     const d = await r.json().catch(() => null)
     if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || '保存失败')
@@ -10582,10 +10617,11 @@ async function applyToolboxVoice(id) {
       const c = saved.custom
       const speech = {...(c.speech || {type:'auto'}),voice:id}
       const r = await fetch(RECEIVER + '/api-config/tts',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({ttsBase:c.apiBase,ttsModel:c.model,speech})})
+        body:JSON.stringify(saved.followChat ? {followChat:true,speech:{type:'auto',voice:id}} : {ttsBase:c.apiBase,ttsModel:c.model,speech})})
       const data = await r.json()
-      if (!r.ok || !data.ok || data.tts?.custom?.speech?.voice !== id) throw Error(data.error || '请更新本机程序后再试。')
-      saved.custom = data.tts.custom
+      if (!r.ok || !data.ok || (!saved.followChat && data.tts?.custom?.speech?.voice !== id)) throw Error(data.error || '请更新本机程序后再试。')
+      if (saved.followChat) saved.followVoice = id
+      else saved.custom = data.tts.custom
     }
     if (saved !== toolboxVoiceConfig) return
     stopReplySpeech()
@@ -10732,6 +10768,9 @@ voiceField('refresh')?.addEventListener('click',()=>scheduleVoices(true))
 voiceField('stop')?.addEventListener('click',()=>{voicePreviewGeneration++; stopTtsPreview(); voiceField('sample-status').textContent = ''})
 
 function ttsFormPayload() {
+  if (document.getElementById('tts-follow')?.checked) {
+    return {followChat:true,speech:{type:'auto',voice:document.getElementById('tts-speaker').value.trim()}}
+  }
   const keyInput = (document.getElementById('tts-key')?.value || '').trim()
   const clearKey = document.getElementById('tts-key-clear')?.checked === true
   const payload = { ttsBase: document.getElementById('tts-base')?.value.trim() || '', ttsModel: document.getElementById('tts-model')?.value.trim() || '' }
@@ -10740,6 +10779,7 @@ function ttsFormPayload() {
     type: field('tts-type') || 'auto', voice: field('tts-speaker'),
     resource: field('tts-resource'), template: field('tts-template')
   }
+  payload.followChat = false
   if (keyInput) payload.ttsKey = keyInput
   else if (clearKey) payload.clearTtsKey = true
   return payload
@@ -10754,7 +10794,7 @@ async function saveTtsConfig(preview = false) {
     const r = await fetch(`${RECEIVER}/api-config/tts`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
     const d = await r.json().catch(() => null)
     if (!r.ok || !d?.ok) throw Error(d?.error || '保存失败')
-    if ((savedType === 'deepseek' || payload.speech.type === 'deepseek') && ['','stella','tide'].includes(payload.speech.voice)) {
+    if ((savedType === 'deepseek' || payload.speech.type === 'deepseek') && (!payload.followChat || payload.speech.voice) && ['','stella','tide'].includes(payload.speech.voice)) {
       await voiceRequest('tts-voice',{voice:payload.speech.voice || 'stella'})
     }
     if (preview === true) {

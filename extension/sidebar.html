@@ -4762,6 +4762,19 @@ color-scheme: light;
       </section>
       <section id="api-tts-page" role="tabpanel" aria-labelledby="api-tts-tab" hidden>
         <div class="api-body">
+          <fieldset class="segmented model-source" id="tts-source" aria-label="朗读服务来源">
+            <label class="segmented-option"><input type="radio" name="tts-source" id="tts-follow" value="chat"><span>跟随对话模型</span></label>
+            <label class="segmented-option"><input type="radio" name="tts-source" id="tts-independent" value="custom" checked><span>单独设置</span></label>
+          </fieldset>
+          <div id="tts-linked" hidden>
+            <div class="tts-group">
+              <div class="tts-row"><span>服务</span><span id="tts-linked-host"></span></div>
+              <div class="tts-row"><span>模型</span><span id="tts-linked-model"></span></div>
+            </div>
+            <p class="tts-caption">地址、密钥和模型随对话设置更新。已保存的独立配置会保留。</p>
+          </div>
+          <div id="tts-separate">
+
           <div class="tts-group">
             <div class="tts-row"><label class="api-label" for="tts-type">服务</label>
             <select class="api-input" id="tts-type">
@@ -4777,7 +4790,8 @@ color-scheme: light;
             <div class="tts-row"><label class="api-label" for="tts-model">模型</label>
             <input type="text" class="api-input" id="tts-model" dir="ltr" placeholder="沿用对话模型" autocomplete="off" spellcheck="false"></div>
           </div>
-          <p class="tts-caption">留空沿用对话设置。更换服务时请更新密钥。</p>
+            <p class="tts-caption">地址和模型留空时沿用对话设置。密钥留空保留原值，换服务时请填写新密钥。</p>
+          </div>
           <div id="tts-model-picker">
             <details id="tts-picker">
               <summary><span>音色</span><span id="tts-picker-title">默认</span></summary>
@@ -4819,22 +4833,38 @@ color-scheme: light;
            三项都留空 = 沿用对话模型；填哪项覆盖哪项，语义与旧覆盖项完全一致。 -->
       <section id="api-vision-page" role="tabpanel" aria-labelledby="api-vision-tab" hidden>
         <div class="api-body">
-          <div class="api-hint">留空就沿用对话模型。</div>
-          <div class="api-field">
-            <label class="api-label" for="vision-base">API 地址</label>
+          <fieldset class="segmented model-source" id="vision-source" aria-label="翻译与识图服务来源">
+            <label class="segmented-option"><input type="radio" name="vision-source" id="vision-follow" value="chat"><span>跟随对话模型</span></label>
+            <label class="segmented-option"><input type="radio" name="vision-source" id="vision-independent" value="custom" checked><span>单独设置</span></label>
+          </fieldset>
+          <div id="vision-linked" hidden>
+            <div class="tts-group">
+              <div class="tts-row"><span>服务</span><span id="vision-linked-host"></span></div>
+              <div class="tts-row"><span>模型</span><span id="vision-linked-model"></span></div>
+            </div>
+            <p class="tts-caption">地址、密钥和模型随对话设置更新。已保存的独立配置会保留。</p>
+          </div>
+          <div id="vision-separate">
+<div class="tts-group">
+
+          <div class="tts-row">
+            <label class="api-label" for="vision-base">地址</label>
             <input type="text" class="api-input" id="vision-base" dir="ltr"
                    placeholder="沿用对话模型的地址" autocomplete="off" spellcheck="false">
           </div>
-          <div class="api-field">
-            <label class="api-label" for="vision-key">API Key</label>
+          <div class="tts-row">
+            <label class="api-label" for="vision-key">密钥</label>
             <input type="password" class="api-input" id="vision-key" dir="ltr"
                    placeholder="沿用对话模型的 Key" autocomplete="off" spellcheck="false">
             <label class="api-key-clear" id="vision-key-clear-wrap" hidden><input type="checkbox" id="vision-key-clear">清除自定义 Key</label>
           </div>
-          <div class="api-field">
+          <div class="tts-row">
             <label class="api-label" for="vision-model">模型</label>
             <input type="text" class="api-input" id="vision-model" dir="ltr"
                    placeholder="沿用对话模型" autocomplete="off" spellcheck="false">
+          </div>
+</div>
+            <p class="tts-caption">地址和模型留空时沿用对话设置。密钥留空保留原值，换服务时请填写新密钥。</p>
           </div>
           <div class="api-err" id="vision-err"></div>
         </div>

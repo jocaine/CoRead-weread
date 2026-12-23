@@ -177,3 +177,17 @@ test('工具箱与模型页共用音色选择，切换豆包音色保留模型�
   assert.equal(fields.speaker.value,'demo')
   assert.equal(fields.picker.open,false)
 })
+
+test('跟随对话时不提交独立服务的地址、密钥、模板或音色',()=>{
+  const el = { 'tts-follow':{checked:true},'tts-speaker':{value:'tide'},'tts-key':{value:'private'},
+    'tts-base':{value:'https://voice.example'},'tts-template':{value:'private-template'} }
+  const start = sidebarSource.indexOf('function ttsFormPayload(')
+  const end = sidebarSource.indexOf('async function saveTtsConfig(',start)
+  const payload = vm.runInNewContext(sidebarSource.slice(start,end)+'\nttsFormPayload()',
+    {document:{getElementById:id=>el[id]}})
+  assert.deepEqual(JSON.parse(JSON.stringify(payload)),{followChat:true,speech:{type:'auto',voice:'tide'}})
+  for (const id of ['vision','tts']) {
+    assert.ok(html.includes('id="'+id+'-follow"'))
+    assert.ok(html.includes('id="'+id+'-independent"'))
+  }
+})
