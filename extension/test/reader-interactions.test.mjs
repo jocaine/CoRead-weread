@@ -13,6 +13,46 @@ function declaration(source, name) {
   return source.slice(source.slice(start - 6, start) === 'async ' ? start - 6 : start, end)
 }
 
+test('书中插图保留图片内容，但不能用鼠标拖出页面', () => {
+  const ebook = readFileSync(new URL('../reader-ebook.js', import.meta.url), 'utf8')
+  const document = {
+    createElement: tag => ({ tag, children: [], append(child) { this.children.push(child) } }),
+  }
+  const source = { body: { childNodes: [{
+    nodeType: 1, localName: 'img', childNodes: [],
+    getAttribute: key => key === 'src' ? 'blob:illustration' : null,
+  }] } }
+  const [img] = vm.runInNewContext(
+    declaration(ebook, 'cleanEbookDocument') + '\ncleanEbookDocument(source).children',
+    { document, source, TAGS: new Set(['img']) })
+  assert.equal(img.src, 'blob:illustration')
+  assert.equal(img.draggable, false)
+})
+
+test('松手时图片不能触发换书，拖入电子书仍能打开', () => {
+  const handlers = {}, opened = []
+  let highlighted = false
+  const document = {
+    body: { classList: { toggle: (_, on) => { highlighted = on } } },
+    addEventListener: (name, fn) => { handlers[name] = fn },
+  }
+  const start = reader.indexOf('const setDragOver =')
+  const end = reader.indexOf('\n})', reader.indexOf("document.addEventListener('drop'", start))
+  vm.runInNewContext(reader.slice(start, end + 3), { document, openFile: file => opened.push(file) })
+  function drop(file) {
+    let prevented = false
+    highlighted = true
+    handlers.drop({ dataTransfer: { files: [file] }, preventDefault() { prevented = true } })
+    assert.equal(prevented, true)
+    assert.equal(highlighted, false)
+  }
+  drop({ name: 'illustration.png', type: 'image/png' })
+  assert.deepEqual(opened, [])
+  const books = [{ name: 'a.pdf', type: 'application/pdf' }, { name: 'b.epub', type: 'application/epub+zip' }, { name: 'c.mobi', type: '' }]
+  books.forEach(drop)
+  assert.deepEqual(opened, books)
+})
+
 test('引用点击按实际文字矩形命中，空白和其他引用不被连带命中', () => {
   const ref = { selectedText: '第一段', anchors: [{ page: 1 }] }
   const old = { selectedText: '旧引用', anchors: [] }

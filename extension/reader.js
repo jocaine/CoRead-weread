@@ -6244,8 +6244,9 @@ document.addEventListener('dragleave', (e) => { if (!e.relatedTarget) setDragOve
 document.addEventListener('drop', (e) => {
   e.preventDefault()
   setDragOver(false)
-  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]
-  if (f) openFile(f)
+  const f = e.dataTransfer?.files?.[0]
+  // 图片不能触发换书。电子书的类型有时为空，仍交给原来的内容识别。
+  if (f && !f.type.startsWith('image/')) openFile(f)
 })
 
 // 深链一出现就同步置位，不等 setTimeout：侧栏的轮询可能比这里先到。

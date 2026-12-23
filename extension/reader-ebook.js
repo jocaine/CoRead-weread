@@ -82,6 +82,8 @@ export function cleanEbookDocument(source) {
       el.tabIndex = 0
     }
     if (tag === 'img') {
+      // 浏览器会把拖动的插图当作文件交给阅读器，误触发换书。
+      el.draggable = false
       const src = node.getAttribute('src') || ''
       if (!src.startsWith('blob:')) { el.alt = node.getAttribute('alt') || ''; parent.append(el); return }
       el.src = src
