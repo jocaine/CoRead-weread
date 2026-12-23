@@ -4,15 +4,16 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 
 import { summarize } from './summary.mjs'
+import { createDashboardSessions } from './dashboard-sessions.mjs'
 
 const port = Number(process.env.PORT || 8003)
 // 现有的客户端密钥从现在起只用于写入。读取不走端口，只走受文件权限保护的本机套接字。
 const ingestKey = Buffer.from(String(process.env.COREAD_ANALYTICS_TOKEN || '').trim())
 const dataDir = process.env.COREAD_ANALYTICS_DATA || path.resolve(import.meta.dirname, 'data')
 const socket = process.env.COREAD_DASHBOARD_SOCKET || '/var/lib/coread-analytics/dashboard.sock'
-const dashboard = fs.readFileSync(new URL('./dashboard.html', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
-const inlineScript = dashboard.match(/<script>([\s\S]*?)<\/script>/)[1]
-const scriptHash = crypto.createHash('sha256').update(inlineScript).digest('base64')
+const sessions = createDashboardSessions()
+const dashboard = htmlPage('./dashboard.html')
+const login = htmlPage('./login.html')
 if (!ingestKey.length) throw Error('Missing ingestion configuration')
 const eventsFile = path.join(dataDir, 'events.ndjson')
 const maxBody = 2 * 1024 * 1024
@@ -26,6 +27,21 @@ if (fs.existsSync(eventsFile)) for (const line of fs.readFileSync(eventsFile, 'u
 function json(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
   res.end(JSON.stringify(body))
+}
+function htmlPage(file) {
+  const html = fs.readFileSync(new URL(file, import.meta.url), 'utf8').replaceAll('\r\n', '\n')
+  const inlineScript = html.match(/<script>([\s\S]*?)<\/script>/)[1]
+  const scriptHash = crypto.createHash('sha256').update(inlineScript).digest('base64')
+  return res => {
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; script-src 'sha256-" + scriptHash +
+        "'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    })
+    res.end(html)
+  }
 }
 function sameSecret(got) {
   const bytes = Buffer.from(got || '')
@@ -97,32 +113,42 @@ const ingest = http.createServer(async (req, res) => {
   }
 })
 
-// 网页入口由 Nginx 先验证密码，SSH 入口由服务器验证登录身份。两边都只读。
-// 不依靠请求头判断对方是否通过了验证，也不接收从外网转发来的任意 Host。
+// 只有本机受保护的套接字接受这三种来源。公网入口由 Nginx 固定 Host，丢弃原始请求头。
+// 只有通过密码验证的 POST 才能到 analytics.signin，普通网页每次读取都要检查登录状态。
 const readOnly = http.createServer((req, res) => {
   const host = req.headers.host || ''
   const route = req.url?.split('?')[0]
-  if (host !== 'analytics.internal' && !/^(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/.test(host)) {
+  const direct = /^(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/.test(host)
+  if (!direct && host !== 'analytics.web' && host !== 'analytics.signin') {
     return json(res, 403, { ok: false })
   }
-  if (req.headers['sec-fetch-site'] === 'cross-site' && req.headers['sec-fetch-mode'] !== 'navigate') {
+  const site = req.headers['sec-fetch-site']
+  if (site === 'cross-site' && req.headers['sec-fetch-mode'] !== 'navigate') {
     return json(res, 403, { ok: false })
+  }
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
+  res.setHeader('Referrer-Policy', 'same-origin')
+  res.setHeader('X-Frame-Options', 'DENY')
+  if (host === 'analytics.signin') {
+    if (route !== '/analytics/session' || req.method !== 'POST' || !req.headers['x-coread-user'] ||
+        (site && site !== 'same-origin')) return json(res, 403, { ok: false })
+    sessions.signIn(req, res)
+    return json(res, 200, { ok: true })
+  }
+  if (host === 'analytics.web' && route === '/analytics/logout' && req.method === 'POST') {
+    if (!req.headers.origin || req.headers.origin !== req.headers['x-coread-origin'] ||
+        (site && site !== 'same-origin')) return json(res, 403, { ok: false })
+    sessions.signOut(req, res)
+    return json(res, 200, { ok: true })
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { ok: false })
-  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
-  res.setHeader('Referrer-Policy', 'no-referrer')
-  res.setHeader('X-Frame-Options', 'DENY')
+  const authenticated = direct || sessions.active(req)
   if (route === '/analytics/dashboard' || route === '/analytics/dashboard/') {
-    res.writeHead(200, {
-      'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'private, no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'none'; script-src 'sha256-" + scriptHash +
-        "'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-    })
-    return res.end(dashboard)
+    return authenticated ? dashboard(res) : login(res)
   }
   if (route === '/analytics/summary') {
+    if (!authenticated) return json(res, 401, { ok: false, error: 'login_required' })
+    if (req.method === 'HEAD') return json(res, 200, { ok: true })
     try { return json(res, 200, { ok: true, ...summarize(readRows()) }) }
     catch { return json(res, 500, { ok: false, error: 'read_failed' }) }
   }

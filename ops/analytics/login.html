@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>登录统计看板 · CoRead</title>
+  <style>
+    * { box-sizing: border-box }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      min-height: 100svh;
+      display: grid;
+      place-items: center;
+      padding: 28px 18px;
+      color: #17273f;
+      background: radial-gradient(ellipse at 50% 5%, #e6edff, transparent 63%), #f5f7fb;
+      font: 14px/1.6 "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    }
+    main {
+      width: min(100%, 424px);
+      padding: 38px 40px 32px;
+      background: white;
+      border: 1px solid #e0e6f0;
+      border-radius: 20px;
+      box-shadow: 0 16px 48px -16px #163c8226, 0 2px 6px #163c8205;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-size: 21px; font-weight: 720; letter-spacing: -.6px }
+    h1 { margin: 28px 0 4px; font-size: 26px; line-height: 1.4; letter-spacing: -.6px }
+    p { margin: 0; color: #586a81 }
+    form { margin-top: 26px }
+    label { display: block; margin: 18px 0 7px; font-weight: 600 }
+    input, button { font: inherit; border-radius: 9px }
+    input {
+      display: block;
+      width: 100%;
+      height: 46px;
+      padding: 0 13px;
+      color: inherit;
+      background: white;
+      font-size: 16px;
+      border: 1px solid #cbd5e3;
+    }
+    input::placeholder { color: #7a8aa0; font-size: 14px }
+    input:focus { outline: 0; border-color: #3059cf; box-shadow: 0 0 0 3px #e9efff }
+    .secret { position: relative }
+    #password { padding-right: 64px }
+    button { border: 0; cursor: pointer; font-weight: 600 }
+    button:focus-visible { outline: 3px solid #83a2fa; outline-offset: 3px }
+    #reveal { position: absolute; inset: 5px 5px 5px auto; padding: 0 10px; color: #3059cf; background: transparent; font-size: 13px }
+    #reveal:hover { background: #eef3ff }
+    #submit { width: 100%; height: 46px; margin: 24px 0 0; font-size: 15px; color: white; background: #3059cf }
+    #submit:hover { background: #2247b7 }
+    #submit:disabled { opacity: .7; cursor: wait }
+    #error:not(:empty), noscript { display: block; margin-top: 14px; color: #a22d23; font-size: 13px }
+    .note { margin-top: 20px; font-size: 13px; text-align: center }
+    @media (max-width: 460px) {
+      main { padding: 28px 23px 24px; border-radius: 16px }
+      h1 { margin-top: 23px; font-size: 24px }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="brand">
+      <svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true">
+        <rect width="36" height="36" rx="10" fill="#3059cf"/>
+        <path d="M6.5 9.5q6-1 10 2.4v15q-4-3.4-10-2.4Z" fill="#fff"/>
+        <path d="M29.5 9.5q-6-1-10 2.4v15q4-3.4 10-2.4Z" fill="#bcd2ff"/>
+        <path d="M22 14.5q2.2-1.4 5.2-1.5m-5.2 5q2.2-1.4 5.2-1.5" stroke="white" stroke-width="1.5" stroke-linecap="round"/>
+      </svg>
+      CoRead
+    </div>
+    <h1>登录统计看板</h1>
+    <p>请使用看板管理员账号登录。</p>
+    <form method="post" action="/analytics/session">
+      <label for="username">账号</label>
+      <input id="username" name="username" autocomplete="username" required maxlength="128"
+        autocapitalize="none" spellcheck="false" placeholder="输入管理员账号">
+      <label for="password">密码</label>
+      <div class="secret">
+        <input id="password" name="password" type="password" autocomplete="current-password"
+          required maxlength="512" placeholder="输入看板密码">
+        <button id="reveal" type="button" aria-controls="password" aria-label="显示密码">显示</button>
+      </div>
+      <div id="error" role="alert"></div>
+      <noscript>请允许此网站运行 JavaScript（网页脚本），然后刷新页面登录。</noscript>
+      <button id="submit" type="submit" disabled>登录看板</button>
+    </form>
+    <p class="note">登录有效期为 12 小时。公用电脑用完请退出。</p>
+  </main>
+  <script>
+    const form = document.querySelector('form');
+    const username = document.querySelector('#username');
+    const password = document.querySelector('#password');
+    const reveal = document.querySelector('#reveal');
+    const submit = document.querySelector('#submit');
+    const error = document.querySelector('#error');
+    reveal.onclick = () => {
+      const show = password.type === 'password';
+      password.type = show ? 'text' : 'password';
+      reveal.textContent = show ? '隐藏' : '显示';
+      reveal.setAttribute('aria-label', reveal.textContent + '密码');
+    };
+    form.addEventListener('input', () => { error.textContent = ''; });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      const name = username.value.trim();
+      if (!name || name.includes(':')) {
+        error.textContent = '请检查管理员账号。';
+        username.focus();
+        return;
+      }
+      if (password.type === 'text') reveal.click();
+      submit.disabled = true;
+      submit.textContent = '正在登录…';
+      error.textContent = '';
+      try {
+        // 仅在提交时交给本站验证，密码不写入网址、网页存储或统计数据。
+        const bytes = new TextEncoder().encode(name + ':' + password.value);
+        const response = await fetch('/analytics/session', {
+          method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+          headers: { Authorization: 'Basic ' + btoa(String.fromCharCode(...bytes)) },
+          signal: AbortSignal.timeout(15000),
+        });
+        if (response.status === 401 || response.status === 403) {
+          error.textContent = '账号或密码不正确，请重新输入。';
+          password.select();
+          return;
+        }
+        if (response.status === 429) {
+          error.textContent = '尝试次数过多，请等 1 分钟后再登录。';
+          return;
+        }
+        if (!response.ok) throw new Error();
+        const check = await fetch('/analytics/summary', {
+          method: 'HEAD', credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(10000),
+        });
+        if (check.status === 401) {
+          error.textContent = '登录状态未能保存，请允许此网站使用 Cookie（浏览器保存的登录凭证）后重试。';
+          return;
+        }
+        if (!check.ok) throw new Error();
+        // 登录页和看板共用地址。有 #chapter 等定位时也要重新从服务器取页面。
+        location.reload();
+      } catch {
+        error.textContent = '暂时无法登录，请检查网络后重试。';
+      } finally {
+        submit.disabled = false;
+        submit.textContent = '登录看板';
+      }
+    });
+    submit.disabled = false;
+  </script>
+</body>
+</html>
