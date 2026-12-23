@@ -106,12 +106,52 @@ test('朗读设置保存独立音色与模板，保存完成后再试听', async
   elements['tts-type'].value = 'doubao'
   elements['tts-speaker'].value = 'voice'
   const calls = []
-  const start = sidebarSource.indexOf('async function saveTtsConfig(')
+  const start = sidebarSource.indexOf('function ttsFormPayload(')
   const end = sidebarSource.indexOf("document.getElementById('tts-save-btn')",start)
   await vm.runInNewContext(sidebarSource.slice(start,end)+'\nsaveTtsConfig(true)',{
-    RECEIVER:'', document:{getElementById:id=>elements[id]},
+    RECEIVER:'', voiceListType:'doubao', document:{getElementById:id=>elements[id]},
     fetch:async (_,o)=>{calls.push(JSON.parse(o.body).speech.voice);return {ok:true,json:async()=>({ok:true})}},
     refreshVoiceSettings:async()=>calls.push('refresh'),testTts:async()=>calls.push('play')
   })
   assert.deepEqual(calls,['voice','refresh','play'])
+})
+
+test('音色搜索支持名称、场景和方言组合筛选',()=>{
+  const source = sidebarSource.slice(sidebarSource.indexOf('function matchesVoice('),sidebarSource.indexOf('function renderVoiceList('))
+  const matches = vm.runInNewContext(source+'\nmatchesVoice')
+  const v = {name:'团子',scene:'通用场景',gender:'女声',dialect:false}
+  assert.ok(matches(v,'团','女声'))
+  assert.ok(matches(v,'通用',''))
+  assert.equal(matches(v,'','男声'),false)
+  assert.equal(matches(v,'','方言'),false)
+  assert.ok(matches({...v,dialect:true},'','方言'))
+})
+
+test('切换服务后忽略旧清单，听官方样例不保存也不发合成请求',async()=>{
+  const source=sidebarSource.slice(sidebarSource.indexOf('let voiceListGeneration'),sidebarSource.indexOf('function ttsFormPayload('))
+  const el=()=>({value:'',children:[],append(...nodes){this.children.push(...nodes)},replaceChildren(){this.children=[]},
+    get childElementCount(){return this.children.length},setAttribute(){},addEventListener(){}})
+  const fields={}
+  const getElementById=id=>fields[id]??=el()
+  const requests=[], sounds=[]
+  const ctx=vm.createContext({
+    document:{getElementById,createElement:el}, URL,RECEIVER:'',stopTtsPreview(){},stopReplySpeech(){},
+    ttsFormPayload:()=>({speech:{type:'auto'}}),setTimeout:fn=>fn(),clearTimeout(){},
+    fetch:url=>new Promise(resolve=>requests.push({url,resolve})),
+    Audio:class {constructor(url){sounds.push(url)} play(){}}
+  })
+  vm.runInContext(source+'\nscheduleVoices();scheduleVoices()',ctx)
+  const respond=async(i,id)=>{
+    requests[i].resolve({ok:true,json:async()=>({type:'doubao',voices:[{id,name:id,sample:'https://portal.volccdn.com/sample.wav'}]})})
+    await new Promise(resolve=>setImmediate(resolve))
+  }
+  await respond(1,'new')
+  await respond(0,'old')
+  const [choose,play]=fields['tts-list'].children[0].children
+  await play.onclick()
+  assert.equal(sounds.length,1)
+  assert.equal(requests.length,2)
+  assert.equal(fields['tts-speaker'].value,'')
+  choose.onclick()
+  assert.equal(fields['tts-speaker'].value,'new')
 })

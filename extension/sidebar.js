@@ -9804,7 +9804,11 @@ async function selectApiTab(tab) {
   if (tab.id === 'api-embedding-tab') refreshEmbeddingStatus()
   if (tab.id === 'api-speech-tab') refreshVoiceSettings()
   if (tab.id === 'api-vision-tab') document.getElementById('vision-err').textContent = ''
-  if (tab.id === 'api-tts-tab') document.getElementById('tts-err').textContent = ''
+  voicePreviewGeneration++
+  if (tab.id === 'api-tts-tab') {
+    document.getElementById('tts-err').textContent = ''
+    scheduleVoices()
+  }
   const reveal = () => ensureApiTabVisible(tab)
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(reveal)
   else reveal()
@@ -10266,6 +10270,7 @@ function openApiConfig(tabId = 'api-chat-tab') {
 }
 
 function closeApiConfig() {
+  voicePreviewGeneration++
   apiPresets?.closeMenus()   // 下拉还开着就把弹窗关了时，别让它留到下一次打开
   clearTimeout(voiceStatusTimer)
   stopTtsPreview()
@@ -10351,6 +10356,10 @@ function fillTtsForm(cfg) {
   }, null, 2))
   const advanced = document.getElementById('tts-advanced')
   if (advanced) advanced.open = speech.type === 'custom'
+  voiceField('filter').value = ''
+  voiceField('search').value = ''
+  voiceField('sample-status').textContent = ''
+  if (!document.getElementById('api-tts-page').hidden) scheduleVoices()
   const base = document.getElementById('tts-base')
   const model = document.getElementById('tts-model')
   if (base) base.placeholder = cfg?.apiBase ? '沿用对话模型：' + cfg.apiBase : '沿用对话模型的地址'
@@ -10536,9 +10545,126 @@ async function saveSpeechProvider() {
 document.getElementById('tts-type')?.addEventListener('change', event => {
   if (event.target.value === 'custom') document.getElementById('tts-advanced').open = true
 })
-async function saveTtsConfig(preview = false) {
-  const err = document.getElementById('tts-err')
-  if (err) err.textContent = ''
+let voiceListGeneration = 0
+let voicePreviewGeneration = 0
+let voiceListTimer
+let availableVoices = []
+let voiceListType = ''
+const voiceField = id => document.getElementById('tts-' + id)
+
+function matchesVoice(v, query, filter) {
+  return (!filter || (filter === '方言' ? v.dialect : v.gender === filter)) &&
+    [v.name,v.id,v.language,v.scene].join(' ').toLowerCase().includes(query.trim().toLowerCase())
+}
+
+function renderVoiceList() {
+  const list = voiceField('list')
+  const speaker = voiceField('speaker')
+  const selected = availableVoices.find(v=>v.id === speaker.value)
+  voiceField('picker-title').textContent = selected ? '音色 · ' + selected.name :
+    speaker.value ? '音色 · 手动指定' : '选择音色 · 使用默认值'
+  list.replaceChildren()
+  for (const v of availableVoices) {
+    if (!matchesVoice(v,voiceField('search').value,voiceField('filter').value)) continue
+    const row = document.createElement('div')
+    const choose = document.createElement('button')
+    choose.type = 'button'
+    choose.title = v.id
+    choose.setAttribute('aria-pressed',String(selected === v))
+    choose.textContent = (selected === v ? '✓ ' : '') + [v.name,v.language].filter(Boolean).join(' · ')
+    choose.onclick = () => {
+      const top = list.scrollTop
+      speaker.value = v.id
+      renderVoiceList()
+      list.scrollTop = top
+    }
+    const play = document.createElement('button')
+    play.type = 'button'
+    play.textContent = v.sample ? '试听' : '合成试听'
+    play.setAttribute('aria-label',play.textContent + ' ' + v.name)
+    play.onclick = () => previewVoice(v)
+    row.append(choose,play)
+    list.append(row)
+  }
+  if (!list.childElementCount) list.textContent = '没有匹配的音色，可手填编号。'
+}
+
+async function previewVoice(v) {
+  const generation = ++voicePreviewGeneration
+  stopTtsPreview()
+  stopReplySpeech()
+  const status = voiceField('sample-status')
+  status.textContent = '加载中…'
+  try {
+    if (v.sample) {
+      if (new URL(v.sample).origin !== 'https://portal.volccdn.com') throw Error('样例来源无效')
+      const audio = new Audio(v.sample)
+      voiceTtsAudio = audio
+      audio.onended = () => { status.textContent = ''; stopTtsPreview() }
+      audio.onerror = () => { status.textContent = '样例不可用，可选中后保存并试听。' }
+      await audio.play()
+    } else {
+      const payload = ttsFormPayload()
+      payload.speech.voice = v.id
+      const r = await fetch(RECEIVER + '/speech/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
+      if (!r.ok) throw Error((await r.json()).error || '试听失败')
+      const blob = await r.blob()
+      if (generation !== voicePreviewGeneration) return
+      await playTtsBlob(blob)
+    }
+    if (generation === voicePreviewGeneration) status.textContent = '已试听 · ' + v.name
+  } catch (e) {
+    if (generation === voicePreviewGeneration) status.textContent = v.sample ? '样例无法播放，可选中后保存并试听。' : e.message
+  }
+}
+
+function scheduleVoices(refresh = false) {
+  const generation = ++voiceListGeneration
+  voicePreviewGeneration++
+  stopTtsPreview()
+  voiceField('sample-status').textContent = ''
+  voiceField('filter').value = ''
+  clearTimeout(voiceListTimer)
+  availableVoices = []
+  voiceListType = ''
+  renderVoiceList()
+  const note = voiceField('catalog')
+  note.textContent = '正在获取音色…'
+  voiceListTimer = setTimeout(async () => {
+    try {
+      const payload = ttsFormPayload()
+      if (payload.speech.type !== 'custom') delete payload.ttsKey
+      const r = await fetch(RECEIVER + '/speech/voices',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...payload,refresh})})
+      const data = await r.json()
+      if (generation !== voiceListGeneration) return
+      if (!r.ok) throw Error(data.error || '请更新并重启本机程序。')
+      voiceListType = data.type
+      availableVoices = data.voices
+      if (data.type === 'deepseek' && !voiceField('speaker').matches(':focus')) {
+        const current = await voiceRequest('status').catch(()=>null)
+        if (generation !== voiceListGeneration) return
+        if (current?.ttsVoice && voiceField('speaker').value === payload.speech.voice) voiceField('speaker').value = current.ttsVoice
+      }
+      const name = {doubao:'豆包 3.0',openai:'OpenAI',deepseek:'DeepSeek',custom:'自定义'}[data.type]
+      note.textContent = name + ' · ' + data.source + ' · ' + data.voices.length + ' 个。' +
+        (data.type === 'doubao' ? '官方样例不代表账号权限。' : '合成试听可能计费。')
+      voiceField('filter').hidden = !availableVoices.some(v=>v.gender)
+      if (voiceField('filter').hidden) voiceField('filter').value = ''
+      renderVoiceList()
+    } catch(e) {
+      if (generation === voiceListGeneration) note.textContent = '可手填音色编号。' + e.message
+    }
+  },refresh ? 0 : 350)
+}
+for (const id of ['base','type','model','template']) voiceField(id)?.addEventListener('input',()=>scheduleVoices())
+voiceField('key')?.addEventListener('change',()=>{
+  if (voiceField('type').value === 'custom') scheduleVoices()
+})
+for (const id of ['search','filter','speaker']) voiceField(id)?.addEventListener('input',renderVoiceList)
+voiceField('refresh')?.addEventListener('click',()=>scheduleVoices(true))
+voiceField('stop')?.addEventListener('click',()=>{voicePreviewGeneration++; stopTtsPreview(); voiceField('sample-status').textContent = ''})
+
+function ttsFormPayload() {
   const keyInput = (document.getElementById('tts-key')?.value || '').trim()
   const clearKey = document.getElementById('tts-key-clear')?.checked === true
   const payload = { ttsBase: document.getElementById('tts-base')?.value.trim() || '', ttsModel: document.getElementById('tts-model')?.value.trim() || '' }
@@ -10549,10 +10675,21 @@ async function saveTtsConfig(preview = false) {
   }
   if (keyInput) payload.ttsKey = keyInput
   else if (clearKey) payload.clearTtsKey = true
+  return payload
+}
+
+async function saveTtsConfig(preview = false) {
+  const err = document.getElementById('tts-err')
+  if (err) err.textContent = ''
+  const payload = ttsFormPayload()
+  const savedType = voiceListType
   try {
     const r = await fetch(`${RECEIVER}/api-config/tts`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
     const d = await r.json().catch(() => null)
     if (!r.ok || !d?.ok) throw Error(d?.error || '保存失败')
+    if ((savedType === 'deepseek' || payload.speech.type === 'deepseek') && ['','stella','tide'].includes(payload.speech.voice)) {
+      await voiceRequest('tts-voice',{voice:payload.speech.voice || 'stella'})
+    }
     if (preview === true) {
       if (err) err.textContent = '已保存，正在合成…'
       await refreshVoiceSettings()

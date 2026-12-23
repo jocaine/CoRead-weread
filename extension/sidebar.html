@@ -3463,6 +3463,13 @@ color-scheme: light;
     @media (pointer: coarse) { .api-tab { min-height: 44px; } .api-close { min-width: 44px; min-height: 44px; } }
     .api-tab[aria-selected="true"] { color: var(--co-accent-text); border-bottom-color: var(--co-accent-text); font-weight: 600; }
     .api-tab:focus-visible, .api-embedding-refresh:focus-visible { outline: 2px solid var(--co-accent-text); outline-offset: 2px; }
+    #tts-picker summary { cursor:pointer; color:var(--co-accent-text); font-size:14px; padding:6px 0 }
+    #tts-picker .voice-tools, #tts-list > div { display:flex; align-items:center; gap:6px; margin:4px 0 }
+    #tts-search { min-width:0 }
+    #tts-picker button, #tts-filter { background:var(--co-surface); color:var(--co-text-1); border:0; border-radius:6px; padding:7px; cursor:pointer; font-size:12px }
+    #tts-list { max-height:180px; overflow:auto; font-size:12px; overscroll-behavior:contain }
+    #tts-list button:first-child { flex:1; text-align:left; overflow-wrap:anywhere }
+    #tts-picker button:hover, #tts-picker button[aria-pressed=true] { color:var(--co-accent-text); background:var(--co-canvas); outline:1px solid currentColor; outline-offset:-1px }
     .api-body { padding: 12px 16px 0; }
     .api-embedding { padding: 12px 16px 16px; color: var(--co-text-2); font-size: 12px; line-height: var(--lh-read); }
     .api-embedding-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -4784,9 +4791,22 @@ color-scheme: light;
             </select>
           </div>
           <div class="api-field">
+            <details id="tts-picker">
+              <summary id="tts-picker-title">选择音色</summary>
+              <div class="voice-tools">
+                <input class="api-input" type="search" id="tts-search" aria-label="搜索音色" placeholder="搜索名称、语言或场景">
+                <select id="tts-filter" aria-label="筛选音色"><option value="">全部</option><option>女声</option><option>男声</option><option>方言</option></select>
+              </div>
+              <div class="api-hint" id="tts-catalog" role="status"></div>
+              <div id="tts-list"></div>
+              <div class="voice-tools">
+                <button type="button" id="tts-refresh">刷新</button><button type="button" id="tts-stop">停止</button>
+                <span class="api-hint" id="tts-sample-status" role="status"></span>
+              </div>
+            </details>
             <label class="api-label" for="tts-speaker">音色编号（可选）</label>
             <input class="api-input" id="tts-speaker" placeholder="豆包默认团子，OpenAI 默认 alloy">
-            <div class="api-hint">DeepSeek 请在朗读设置中选男声或女声。更换服务时请同时更换密钥。</div>
+            <div class="api-hint">点击名称选用，清空编号恢复默认。更换服务时请同时更换密钥。</div>
           </div>
           <details id="tts-advanced" class="api-field">
             <summary class="api-label">高级请求设置</summary>
@@ -4795,7 +4815,7 @@ color-scheme: light;
             <label class="api-label" for="tts-template">自定义请求模板</label>
             <div class="api-hint">选择自定义并填完整地址。密钥只填在密钥栏，模板用 {{key}} 引用。请返回 24000 Hz、16 位单声道原始声音（pcm）或带文件头的声音（wav）。</div>
             <textarea class="api-input" id="tts-template" rows="9" spellcheck="false"></textarea>
-            <div class="api-hint">response 可填 base64（文字编码的音频）或 url（同一网站的下载地址），用 field 指定字段，如 data.audio。资源编号用 {{resource}} 引用。</div>
+            <div class="api-hint">response 可填 base64（文字编码的音频）或 url（同一网站的下载地址），用 field 指定字段，如 data.audio。资源编号用 {{resource}} 引用。可添加 voicesPath 指定同一网站的音色查询路径。</div>
           </details>
           <div class="api-err" id="tts-err"></div>
         </div>
