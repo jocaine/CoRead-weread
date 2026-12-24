@@ -19,6 +19,7 @@ import {
   saveFreeClosedStacks,
   stashFreeClosedStack,
   closedStacksOf,
+  stacksForArchive,
   dropFreeClosedStacks,
 } from '../lib/free-closed-stacks.js'
 
@@ -53,6 +54,19 @@ test('暂存：key / entries 不合法 → 0 段，且不落盘', () => {
   assert.equal(stashFreeClosedStack(KEY, [], { file: f }), 0, '空栈')
   assert.equal(stashFreeClosedStack(KEY, null, { file: f }), 0, 'null')
   assert.equal(fs.existsSync(f), false, '一次都不该建文件')
+})
+
+test('归档保留之前各段的收口时间，当前段才用归档时间', () => {
+  const f = tmpFile()
+  stashFreeClosedStack(KEY, seg('早先一段'), { file: f, now: 100 })
+  stashFreeClosedStack(KEY, seg('第二段'), { file: f, now: 200 })
+  const stashed = closedStacksOf(KEY, f)
+  const current = seg('未收口的一段')
+  const all = stacksForArchive(stashed, current, 300)
+  assert.deepEqual(all.map(s => s.ts), [100, 200, 300])
+  assert.deepEqual(all.at(-1).entries, current)
+  assert.deepEqual(stacksForArchive(stashed, [], 400).map(s => s.ts), [100, 200])
+  assert.deepEqual(stacksForArchive([], [], 400), [])
 })
 
 test('取：没有该 key → []；脏数据（entries 空/非数组）被滤掉', () => {

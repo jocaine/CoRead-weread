@@ -80,7 +80,7 @@ export function cloneGraph(graph) {
 /**
  * 固化一条收口讨论：统一检索描述 → 新建节点（节点不可变）。
  * @param {object} graph 会意图（{nodes, edges}）
- * @param {object} discussion { question（收口时归纳，必填）, book?, chapter?, excerpts? }
+ * @param {object} discussion { question（收口时归纳，必填）, book?, chapter?, excerpts?, closedAt? }
  * @param {object} deps { callLLM 必填, log?, attempts?, descriptionMaxTokens? }
  * @returns {Promise<{nodeId: string, point: string}>}
  * @throws 缺 question / 未注入 callLLM → TypeError；判定重试耗尽 → Error
@@ -110,7 +110,10 @@ export async function consolidateDiscussion(graph, discussion, deps = {}) {
 
   // 3. 新建节点（节点不可变：每次固化都新建，不判同、不并入）
   const newId = nextNodeId()
-  const node = addNode(graph, { id: newId, point, aliases: descriptions, discussion: { ...discussion, excerpts: indexedExcerpts } })
+  const node = addNode(graph, {
+    id: newId, point, aliases: descriptions, closedAt: discussion.closedAt,
+    discussion: { ...discussion, excerpts: indexedExcerpts },
+  })
   node.descriptions = descriptions
   node.descriptionVersion = DESCRIPTION_VERSION
   log(`  ✓ 新建节点：${newId}（${point}）`)

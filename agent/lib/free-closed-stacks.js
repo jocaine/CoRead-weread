@@ -65,6 +65,11 @@ export function closedStacksOf(key, file = FREE_CLOSED_STACKS_FILE) {
     : []
 }
 
+/** 已收口的段沿用各自的时间，只有仍在进行的最后一段在归档时收口。 */
+export function stacksForArchive(stashed, current, now = Date.now()) {
+  return current.length ? [...stashed, { ts: now, entries: current }] : stashed
+}
+
 /** 清掉某场对话的暂存（归档/删除时调用）。返回是否真的清了东西。 */
 export function dropFreeClosedStacks(key, file = FREE_CLOSED_STACKS_FILE) {
   const k = String(key || '')

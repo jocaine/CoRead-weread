@@ -25,6 +25,7 @@ test('固化：直建节点（derivePoint → deriveAliases → 新建，讨论�
   ])
   const r = await consolidateDiscussion(g, {
     question: '为什么列宁最初分化哥萨克的策略没有奏效？',
+    closedAt: 1786173499706,
     book: '《静静的顿河》',
     bookId: 'ee442b83643425f356d563865k0123456789abcdef',
     chapter: '五',
@@ -37,6 +38,9 @@ test('固化：直建节点（derivePoint → deriveAliases → 新建，讨论�
   assert.deepEqual(n.descriptions, n.aliases)
   assert.deepEqual(n.aliases, ['列宁分化哥萨克的策略为什么没奏效', '用阶级的眼睛看哥萨克，套错了对象'])
   assert.equal(n.discussions.length, 1)
+  assert.equal(n.closedAt, 1786173499706, '采用讨论的收口时间，不用整理完毕的时间')
+  assert.equal(Object.hasOwn(n.discussions[0], 'closedAt'), false, '只记在节点上')
+  assert.deepEqual(n.discussions[0].excerpts[0], { q: '为什么没奏效', a: '身份社会错用了手术刀' })
   assert.equal(n.discussions[0].question, '为什么列宁最初分化哥萨克的策略没有奏效？')
   assert.equal(n.discussions[0].excerpts[0].a, '身份社会错用了手术刀', 'excerpts 无损入库')
   assert.equal(n.discussions[0].bookId, 'ee442b83643425f356d563865', '固化时书号随讨论进节点（k 会话后缀剥掉）')
@@ -50,6 +54,7 @@ test('固化：直建节点（不判同）——同样 point 的第二次讨论�
     const r = await consolidateDiscussion(g, { question: `第 ${i + 1} 次讨论列宁策略？`, excerpts: [{ q: 'Q', a: 'A' }] }, { callLLM: llm })
     assert.equal(g.nodes.length, i + 1, '每次固化都新建节点')
     assert.equal(findNode(g, r.nodeId).discussions.length, 1, '讨论不追加进旧节点')
+    assert.equal(Object.hasOwn(findNode(g, r.nodeId), 'closedAt'), false, '没有收口记录时不拿建图时间代填')
   }
   assert.equal(g.nodes.length, 2)
 })

@@ -5,6 +5,7 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { parseMessage } from '../lib/chat-input.js'
 import { openChatStore } from '../lib/chat-store.js'
+import { isFreeKey, LEGACY_FREE_KEY } from '../lib/free-conversation.js'
 import { normalizeReplyAnnotations, withReplyAnnotations, replyAnnotationsOf, plainReadingText } from '../lib/reply-annotations.js'
 import { normalizeReadingAnchors } from '../../extension/guided-reading-model.js'
 
@@ -112,12 +113,14 @@ test('实际 /chat 处理段：仅注释也能发送，正文保持空字符串�
         chatStore: () => store, normalizeReplyAnnotations, baseBookId: id => id,
         // /chat 现在也会把 PDF 代读的覆盖锚点随提问落库（2026-12）；这一支要跟生产环境同名
         normalizeReadingAnchors, lastChatTimestamp: 0, deletedVideoKeys: new Map(), pushSSE() {},
-        isFreeKey: () => false, origin: 'chrome-extension://test', console: { log() {} },
+        isFreeKey, LEGACY_FREE_KEY, origin: 'chrome-extension://test', console: { log() {} },
+        req: {}, isExtensionOnly: () => true, funnels: { accepted() {} },
       })
       return result
     }
     const response = send({ content: '', bookId: 'bookA', replyAnnotations: [makeAnnotation('a')] })
     assert.equal(response.status, 200)
+    assert.equal(store.listPending()[0].timestamp, response.body.timestamp, '只发批注也保留这次提问的时间')
     assert.equal(store.listPending()[0].content, '')
     assert.equal(store.listPending()[0].payload.replyAnnotations[0].id, 'a')
     const invalid = send({ content: '问题', bookId: 'bookB', replyAnnotations: [makeAnnotation('b')] })

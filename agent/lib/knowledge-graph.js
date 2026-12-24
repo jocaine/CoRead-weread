@@ -44,7 +44,7 @@ export const MAX_ATTEMPTS = 3
 
 /**
  * 新建一张空图。
- * @returns {{nodes: Array, edges: Array}} 图 = { nodes: [{id, point, discussions[], createdAt, updatedAt}],
+ * @returns {{nodes: Array, edges: Array}} 图 = { nodes: [{id, point, discussions[], closedAt?, createdAt, updatedAt}],
  *   edges: [{from, to, kind}] }（结构见 topic-library-design.md §5.3）
  */
 export function createGraph() {
@@ -61,7 +61,7 @@ export function createGraph() {
  * 2026-08-29 用户定调）；
  * 节点创建时生成一次。
  * @param {object} graph
- * @param {object} node { id, point, aliases?, discussion? }——新建时 point 必填
+ * @param {object} node { id, point, aliases?, discussion?, closedAt? }——新建时 point 必填
  * @returns {object} 新建的节点
  * @throws id 已存在 → TypeError（节点不可变，不聚合、不并入）
  */
@@ -81,6 +81,8 @@ export function addNode(graph, node) {
     point,
     aliases: cleanAliases(node.aliases),
     discussions: node.discussion ? [normalizeDiscussion(node.discussion)] : [],
+    // 一节点一个收口时间。建图可能晚于讨论收口；旧数据缺时间时不拿建图时间代填。
+    ...(Number.isSafeInteger(node.closedAt) && node.closedAt > 0 ? { closedAt: node.closedAt } : {}),
     createdAt: now,
     updatedAt: now,
   }

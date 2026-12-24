@@ -45,7 +45,7 @@ import { withReplyAnnotations as formatReplyAnnotations, replyAnnotationsOf } fr
 import { isFreeKey, LEGACY_FREE_KEY } from './lib/free-conversation.js'
 // 会话归属（2026-12-19）：视频代读会话不算书——收口出的节点恒不带书名，与自由对话的节点同池。
 import { isBooklessConversation, isVideoConversationKey } from './lib/conversation-ownership.js'
-import { stashFreeClosedStack, closedStacksOf, dropFreeClosedStacks } from './lib/free-closed-stacks.js'  // 自由对话中途弹栈的旧讨论暂存（2026-11 修）
+import { stashFreeClosedStack, closedStacksOf, stacksForArchive, dropFreeClosedStacks } from './lib/free-closed-stacks.js'  // 自由对话中途弹栈的旧讨论暂存（2026-11 修）
 // agent 身份应答（2026-11）：单实例管道兼职"问话"通道，托盘拨一次就知道"有没有 agent、
 // 是不是它那一份"。协议与托盘侧的 Get-AgentPipeInfo 是一份跨语言契约，见该模块头部。
 import { AGENT_PIPE_NAME, serveHello } from './lib/agent-identity.js'
@@ -2005,6 +2005,7 @@ async function consolidateClosed(closed, opts = {}) {
           book,
           bookId,
           chapter,
+          closedAt: closed.ts,
           excerpts: groupExcerpts(seg.entries),
         }
         try {
@@ -2163,7 +2164,7 @@ async function applyStackTurn(bookKey, unit, reply, decision, turnUsed) {
       if (!isFree) {
         keptClosed = (await consolidateClosed(closed, { isFree: false, targetGraph: graph, bookKey })).keptClosed
       } else {
-        const n = stashFreeClosedStack(bookKey, closed.entries)
+        const n = stashFreeClosedStack(bookKey, closed.entries, { now: closed.ts })
         console.log(`  [会意栈]${freeTag} 旧讨论弹栈（${closed.entries.length} 轮）：暂存待归档收口（该对话已攒 ${n} 段）`)
       }
     }
@@ -2235,7 +2236,7 @@ async function archiveFreeConversation(key, opts = {}) {
   //    不同问题的两场讨论）。
   const stack = topicStacks[key] || []
   const stashed = closedStacksOf(key)
-  const workStacks = [...stashed.map((s) => s.entries), ...(stack.length ? [stack] : [])]
+  const workStacks = stacksForArchive(stashed, stack)
   const nodesBefore = graph.nodes.length
   const edgeKeysBefore = new Set(graph.edges.map((e) => `${e.from}|${e.to}|${e.kind || 'user'}`))
   if (wantGraph) {
@@ -2245,9 +2246,9 @@ async function archiveFreeConversation(key, opts = {}) {
       try {
         let kept = 0
         let segFailedTotal = 0
-        for (const entries of workStacks) {
+        for (const closed of workStacks) {
           const { keptClosed, sameFailed } = await consolidateClosed(
-            { ts: Date.now(), entries },
+            closed,
             { isFree: false, targetGraph: graph, logTag: '[自由·归档]', bookKey: key },
           )
           if (keptClosed && keptClosed.length) kept++
@@ -2306,15 +2307,15 @@ async function archiveVideoConversation(key, { throughId } = {}) {
   if (!isVideoConversationKey(key)) return { nodeCount: 0, edgeCount: 0, removed: null }
   const stack = topicStacks[key] || []
   const stashed = closedStacksOf(key)
-  const workStacks = [...stashed.map((s) => s.entries), ...(stack.length ? [stack] : [])]
+  const workStacks = stacksForArchive(stashed, stack)
   const nodesBefore = graph.nodes.length
   const edgeKeysBefore = new Set(graph.edges.map((e) => `${e.from}|${e.to}|${e.kind || 'user'}`))
   let kept = 0
   let segFailedTotal = 0
-  for (const entries of workStacks) {
+  for (const closed of workStacks) {
     try {
       const { keptClosed, sameFailed } = await consolidateClosed(
-        { ts: Date.now(), entries },
+        closed,
         { isFree: false, targetGraph: graph, logTag: '[视频·归档]', bookKey: key },
       )
       if (keptClosed && keptClosed.length) kept++
