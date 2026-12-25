@@ -3155,59 +3155,80 @@ color-scheme: light;
     .nv-item:has(.nv-recommendation) {
       display: grid;
       grid-template-columns: auto minmax(0, 1fr);
-      row-gap: 8px;
+      row-gap: 4px;
     }
+    /* 评分与代读各占一个点击区。评语另起一行，展开时按钮不会跟着下移。 */
     .nv-recommendation {
       grid-column: 1 / -1;
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
-      align-items: start;
-      gap: 3px 8px;
+      column-gap: 8px;
       min-width: 0;
+      cursor: default;
       font-size: 12px;
-      line-height: 1.35;
+      line-height: var(--lh-ui);
     }
-    .nv-recommendation-details { min-width: 0; }
-    .nv-recommendation-summary {
+    .nv-recommendation-summary, .nv-deep {
       display: flex;
       align-items: center;
       min-width: 0;
-      gap: 6px;
-      cursor: pointer;
-      list-style: none;
-      -webkit-tap-highlight-color: transparent;
+      min-height: 32px;
+      padding: 0;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      font: inherit;
+      white-space: nowrap;
+      user-select: none;
     }
-    .nv-recommendation-summary::-webkit-details-marker { display: none; }
-    .nv-recommendation-summary::after {
-      content: '展开评语';
-      flex: 0 0 auto;
-      color: var(--co-text-4);
-      font-size: 11px;
+    .nv-recommendation button:enabled { cursor: pointer; }
+    .nv-recommendation button:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    .nv-recommendation button:enabled:active { opacity: .6; }
+    .nv-recommendation-summary { color: var(--co-text-1); font-variant-numeric: tabular-nums; }
+    .nv-recommendation-score { font-size: 15px; font-weight: 600; }
+    .nv-recommendation-scale { margin-left: 4px; color: var(--co-text-3); font-size: 11px; }
+    .nv-recommendation-verdict { margin-left: 10px; color: var(--co-text-2); }
+    .nv-recommendation-chevron {
+      width: 16px;
+      height: 16px;
+      margin-left: 2px;
+      flex: none;
+      color: var(--co-text-3);
+      transition: transform 160ms ease-out;
     }
-    .nv-recommendation-details[open] .nv-recommendation-summary::after { content: '收起评语'; }
-    .nv-recommendation-head { font-weight: 600; }
-    .nv-recommendation-head.recommend { color: var(--co-accent-text); }
-    .nv-recommendation-head.reject { color: var(--co-text-3); }
+    .nv-recommendation-chevron svg { display: block; }
+    .nv-recommendation-summary[aria-expanded="true"] .nv-recommendation-chevron { transform: rotate(90deg); }
+    .nv-recommendation-summary:hover .nv-recommendation-chevron { color: var(--co-text-1); }
     .nv-recommendation-comment {
-      margin-top: 4px;
+      grid-column: 1 / -1;
+      margin: 4px 0;
       color: var(--co-text-2);
-      white-space: normal;
+      font-size: 13px;
+      line-height: var(--lh-read);
       overflow-wrap: anywhere;
-      line-height: 1.55;
+      user-select: text;
+      cursor: text;
     }
     .nv-deep {
       grid-column: 2;
       grid-row: 1;
-      align-self: center;
-      border: 0;
-      background: transparent;
+      padding: 0 8px;
+      margin-right: -8px;
       color: var(--co-accent-text);
-      cursor: pointer;
-      font-size: 12px;
-      padding: 2px 0;
-      white-space: nowrap;
+      font-weight: 500;
     }
-    .nv-deep:disabled { color: var(--co-text-4); cursor: default; }
+    .nv-deep:enabled:hover { background: var(--co-accent-soft); }
+    .nv-deep:disabled { color: var(--co-text-3); }
+    @media (max-width: 239px) {
+      .nv-recommendation-scale { display: none; }
+      .nv-recommendation-verdict { margin-left: 6px; }
+    }
+    @media (pointer: coarse) {
+      .nv-recommendation-summary, .nv-deep { min-height: 44px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .nv-recommendation-chevron { transition: none; }
+    }
     .nb-web-desc { font-size: 12px; color: var(--co-text-3); line-height: 24px; margin-top: 8px; }
     .nb-web-act {
       margin-top: 8px;

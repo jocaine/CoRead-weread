@@ -113,24 +113,50 @@ test('主程序不支持推荐时不会悄悄开始深度代读', async () => {
   assert.match(errors[0], /视频推荐/)
 })
 
-test('视频项下方显示完整推荐，低分仍可手动深读，读完只打开结果', async () => {
-  function element() {
+function setupVideoList(items) {
+  function element(tag) {
     return {
-      children: [], dataset: {}, classList: { toggle() {}, add() {} },
-      append(...items) { this.children.push(...items) },
+      tag, children: [], dataset: {}, classList: { toggle() {}, add() {} },
+      set innerHTML(value) { this.children = [] },
+      setAttribute(name, value) { this[name] = value },
+      scrollIntoView(options) { this.scrolled = options.block },
+      append(...nodes) {
+        for (const node of nodes) {
+          this.children.push(node)
+          node.parent = this
+        }
+      },
       appendChild(child) { this.append(child) },
       insertBefore(child) { this.children.unshift(child) },
       addEventListener(name, fn) { this[name] = fn },
+      querySelector(selector) {
+        if (selector === '.' + this.className) return this
+        for (const child of this.children) {
+          const match = child.querySelector(selector)
+          if (match) return match
+        }
+      },
+      // 每次都换一行，确保检查的是刷新后新建的控件。
+      isEqualNode() { return false },
+      replaceWith(node) {
+        const { children } = this.parent
+        children[children.indexOf(this)] = node
+        node.parent = this.parent
+      },
+      get lastElementChild() { return this.children.at(-1) },
+      remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1) },
     }
   }
-  const item = { key: 'video_BVtest', title: '测试', recommendationId: 7,
-    recommendation: { score: 12, recommended: false, comment: '你想知道的反例，这段口播没有谈到。' } }
-  const list = element(), sent = [], opened = []
+  const list = element('div'), search = { value: '' }, sent = [], opened = []
   const env = vm.createContext({
-    document: { getElementById: id => id === 'nb-video-list' ? list : null, createElement: element },
-    window: {}, _nbTab: 'video', _videoHistory: [item], _videoSending: new Map(), _videoSource: null,
+    document: {
+      getElementById: id => ({ 'nb-video-list': list, 'nb-video-search': search })[id],
+      createElement: element,
+    },
+    window: {}, _nbTab: 'video', _videoHistory: items, _videoSending: new Map(), _videoSource: null,
+    _videoRecommendationExpanded: new Set(),
     videoKindWords: () => ({}), videoMetaKeyOfKey() {}, videoMetaKeyOfSource() {}, videoResultIsUnread() {},
-    videoSiteOfKey() {}, fmtBookDate() {}, fmtChars() {}, videoPendingInfo: () => item, RECEIVER: '',
+    videoSiteOfKey() {}, fmtBookDate() {}, fmtChars() {}, videoPendingInfo: key => items.find(v => v.key === key), RECEIVER: '',
     paintVideoCard() {}, refreshVideoHistory() {}, showToast: assert.fail,
     openVideoReadingResult: id => opened.push(id),
     fetch: async (url, opts) => {
@@ -141,25 +167,104 @@ test('视频项下方显示完整推荐，低分仍可手动深读，读完只�
   const paint = sidebar.slice(sidebar.indexOf('function videoListRows('), sidebar.indexOf('async function deleteVideoConversation('))
   const deep = sidebar.slice(sidebar.indexOf('async function startDeepVideoReading('), sidebar.indexOf("document.getElementById('nb-video-act')?.addEventListener"))
   vm.runInContext(paint + deep + '\npaintVideoHistory()', env)
-  const panel = list.children[0].children[2]
-  assert.equal(panel.className, 'nv-recommendation')
-  const [details, button] = panel.children
-  const [summary, comment] = details.children
-  assert.equal(details.className, 'nv-recommendation-details')
-  assert.match(summary.children[0].textContent, /12\/100 · 不推荐/)
+  const row = key => list.children.find(node => node.dataset.key === key)
+  const panel = key => row(key)?.querySelector('.nv-recommendation')
+  return { env, search, sent, opened, panel, row }
+}
+
+test('视频项默认只显示分数和判断，低分仍可手动深读，读完只打开结果', async () => {
+  const item = { key: 'video_BVtest', title: '测试', recommendationId: 7,
+    recommendation: { score: 12, recommended: false, comment: '你想知道的反例，这段口播没有谈到。' } }
+  const { env, sent, opened, panel } = setupVideoList([item])
+  const rec = panel(item.key)
+  assert.equal(rec.className, 'nv-recommendation')
+  const [summary, comment, button] = rec.children
+  assert.equal(summary.children[0].textContent, '12')
+  assert.equal(summary.children[2].textContent, 'AI 不推荐')
+  assert.equal(summary['aria-controls'], comment.id)
+  assert.equal(summary['aria-expanded'], 'false')
+  assert.equal(comment.hidden, true)
   assert.equal(comment.textContent, item.recommendation.comment)
   assert.equal(button.textContent, '深度代读')
   assert.equal(sent.length, 0)
-  button.click({ stopPropagation() {} })
-  button.click({ stopPropagation() {} })
+  button.click()
+  button.click()
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(sent, [{ url: '/video-conversations', key: item.key, recommendationId: 7, action: 'deep-read' }])
   env._videoSending.clear()
   item.latestId = 9
   env.paintVideoHistory()
-  const view = list.children.at(-1).children[2].children[1]
+  const view = panel(item.key).children.at(-1)
   assert.equal(view.textContent, '查看代读')
-  view.click({ stopPropagation() {} })
+  view.click()
   assert.deepEqual(opened, [9])
   assert.equal(sent.length, 1)
+})
+
+test('评语按视频分别开合，进度刷新、重排和清空搜索都不会重置', () => {
+  const [a, b] = ['甲', '乙'].map((title, i) => ({
+    key: 'video_BVtest_p' + (i + 1), title, latestId: 10 + i, recommendationId: 7 + i,
+    recommendation: { score: 85, recommended: true, comment: '评语' + title },
+  }))
+  const { env, panel, search, sent, opened } = setupVideoList([a, b])
+  const check = (v, expanded) => {
+    const [summary, comment] = panel(v.key).children
+    assert.equal(summary['aria-expanded'], String(expanded))
+    assert.equal(comment.hidden, !expanded)
+    assert.equal(comment.textContent, v.recommendation.comment)
+  }
+  const first = panel(a.key)
+  first.children[0].click()
+  assert.equal(first.scrolled, 'nearest')
+  check(a, true)
+  env._videoHistory = [{ ...b, pending: true }, { ...a }]
+  env.paintVideoHistory()
+  assert.notEqual(panel(a.key), first)
+  assert.equal(panel(a.key).scrolled, undefined)
+  check(a, true)
+  check(b, false)
+  assert.equal(panel(b.key).children.at(-1).disabled, true)
+  panel(b.key).children[0].click()
+  search.value = '查不到'
+  env.paintVideoHistory()
+  assert.equal(panel(a.key), undefined)
+  search.value = ''
+  env._videoHistory = [a, b]
+  env.paintVideoHistory()
+  check(a, true)
+  check(b, true)
+  panel(a.key).children[0].click()
+  env.paintVideoHistory()
+  check(a, false)
+  check(b, true)
+  let stopped = false
+  panel(b.key).click({ stopPropagation() { stopped = true } })
+  assert.ok(stopped, '点击评分区或选择文字不应触发整行的打开操作')
+  assert.deepEqual([sent, opened], [[], []])
+})
+
+test('只有代读进度变化时原地更新秒数，键盘选中的评语按钮留在原处', () => {
+  const item = { key: 'video_BVtimer', pending: true, pendingSince: Date.now() - 15000,
+    recommendationId: 7, recommendation: { score: 90, recommended: true, comment: '值得看。' } }
+  const { row, panel, env } = setupVideoList([item])
+  const original = row(item.key)
+  const summary = panel(item.key).children[0]
+  summary.click()
+  const progress = original.querySelector('.nv-meta-text')
+  progress.textContent = '旧进度'
+  original.isEqualNode = next => progress.textContent === next.querySelector('.nv-meta-text').textContent
+  env.paintVideoHistory()
+  assert.match(progress.textContent, /已 \d+ 秒/)
+  assert.equal(panel(item.key).children[0], summary)
+  assert.equal(summary['aria-expanded'], 'true')
+})
+
+test('旧记录缺评语时保留分数，不提供空的展开按钮', () => {
+  const item = { key: 'video_BVold', recommendationId: 1, recommendation: { score: 0, comment: '  ' } }
+  const { panel } = setupVideoList([item])
+  const [score, deep] = panel(item.key).children
+  assert.equal(score.tag, 'span')
+  assert.equal(score.children[0].textContent, '0')
+  assert.equal(score['aria-expanded'], undefined)
+  assert.equal(deep.textContent, '深度代读')
 })

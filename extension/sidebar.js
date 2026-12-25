@@ -3181,6 +3181,7 @@ function ensureNbTabs() {
 
 let _videoHistory = null      // GET /video-conversations 的结果（null = 还没拉过）
 const _videoSending = new Map() // 刚点下的代读，在主程序列表接手之前先显示在侧栏
+const _videoRecommendationExpanded = new Set() // 视频列表重绘时保留用户已经展开的评语
 let _videoHistoryLoading = false
 let _videoHistoryRefreshQueued = false
 let _videoHistoryFailed = false   // 上一次拉取失败（服务没起来/断线）：空态要说明"在重试"，不能装成"没有"
@@ -3533,6 +3534,69 @@ function videoListRows(history, localRows, queue) {
   return [...sending, ...pending, ...waiting, ...history.filter(v => !shown.has(v.key))]
 }
 
+// 点击时立即按视频记住开合状态。评语和深读按钮的点击都不应触发整行的打开操作。
+function videoRecommendationPanel(v, failed) {
+  const { score, recommended, comment } = v.recommendation
+  const rec = document.createElement('div')
+  rec.className = 'nv-recommendation'
+  rec.title = '' // 不继承整行“打开代读结果”的提示
+  rec.addEventListener('click', event => event.stopPropagation())
+
+  const hasComment = !!comment?.trim()
+  const summary = document.createElement(hasComment ? 'button' : 'span')
+  summary.className = 'nv-recommendation-summary'
+  const value = document.createElement('span')
+  value.className = 'nv-recommendation-score'
+  value.textContent = String(score)
+  const scale = document.createElement('span')
+  scale.className = 'nv-recommendation-scale'
+  scale.textContent = '/ 100'
+  const verdict = document.createElement('span')
+  verdict.className = 'nv-recommendation-verdict'
+  verdict.textContent = recommended ? 'AI 推荐' : 'AI 不推荐'
+  summary.append(value, scale, verdict)
+  rec.append(summary)
+
+  if (hasComment) {
+    const arrow = document.createElement('span')
+    arrow.className = 'nv-recommendation-chevron'
+    arrow.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>'
+    summary.append(arrow)
+    const text = document.createElement('p')
+    text.id = 'nv-comment-' + v.key
+    text.className = 'nv-recommendation-comment'
+    text.textContent = comment
+    rec.append(text)
+    summary.type = 'button'
+    summary.setAttribute('aria-controls', text.id)
+    summary.setAttribute('aria-label', `AI 推荐度 ${score} 分，${recommended ? '推荐' : '不推荐'}，评语`)
+    const sync = () => {
+      const open = _videoRecommendationExpanded.has(v.key)
+      text.hidden = !open
+      summary.setAttribute('aria-expanded', String(open))
+      summary.title = open ? '收起评语' : '展开评语'
+    }
+    sync()
+    summary.addEventListener('click', () => {
+      if (text.hidden) _videoRecommendationExpanded.add(v.key)
+      else _videoRecommendationExpanded.delete(v.key)
+      sync()
+      // 只在用户亲手展开时露出被底边挡住的文字，后台刷新不滚动列表。
+      if (!text.hidden) rec.scrollIntoView({ block: 'nearest' })
+    })
+  }
+  if (!failed) {
+    const deep = document.createElement('button')
+    deep.type = 'button'
+    deep.className = 'nv-deep'
+    deep.textContent = v.pending ? '代读中…' : v.latestId > v.recommendationId ? '查看代读' : '深度代读'
+    deep.disabled = !!v.pending
+    deep.addEventListener('click', () => { void startDeepVideoReading(v) })
+    rec.append(deep)
+  }
+  return rec
+}
+
 function paintVideoHistory({ revealNewReading = false } = {}) {
   const listEl = document.getElementById('nb-video-list')
   const msgEl = document.getElementById('nb-empty')
@@ -3597,7 +3661,7 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
   }
   if (msgEl) msgEl.hidden = true
   listEl.hidden = false
-  listEl.innerHTML = ''
+  let index = 0
   for (const v of items) {
     const words = videoKindWords(v.key)
     const metaKey = videoMetaKeyOfKey(v.key)
@@ -3747,36 +3811,25 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
     if (!v.favoritePhase && !_videoSending.has(v.key)) meta.append(del)
     main.append(title, meta)
     row.append(thumbWrap, main)
-    const recommendation = v.recommendation
-    if (recommendation && Number.isFinite(recommendation.score)) {
-      const rec = document.createElement('div')
-      rec.className = 'nv-recommendation'
-      const details = document.createElement('details')
-      details.className = 'nv-recommendation-details'
-      const summary = document.createElement('summary')
-      summary.className = 'nv-recommendation-summary'
-      const head = document.createElement('span')
-      head.className = recommendation.recommended ? 'nv-recommendation-head recommend' : 'nv-recommendation-head reject'
-      head.textContent = `AI 推荐度 ${recommendation.score}/100 · ${recommendation.recommended ? '推荐' : '不推荐'}`
-      const comment = document.createElement('span')
-      comment.className = 'nv-recommendation-comment'
-      comment.textContent = recommendation.comment
-      summary.append(head)
-      details.append(summary, comment)
-      rec.append(details)
-      if (!failed) {
-        const deep = document.createElement('button')
-        deep.type = 'button'
-        deep.className = 'nv-deep'
-        deep.textContent = v.pending ? '正在深度代读…' : v.latestId > v.recommendationId ? '查看代读' : '深度代读'
-        deep.disabled = !!v.pending
-        deep.addEventListener('click', event => { event.stopPropagation(); void startDeepVideoReading(v) })
-        rec.append(deep)
+    const current = listEl.children[index++]
+    if (Number.isFinite(v.recommendation?.score)) {
+      row.dataset.recommendationId = String(v.recommendationId)
+      row.append(videoRecommendationPanel(v, failed))
+      // 同一任务只更新秒数或进度时，保留评语上的选区和键盘焦点。
+      // pendingSince 也是删除按钮要停止的任务编号，换了任务就要换掉旧按钮。
+      if (v.pending) {
+        row.dataset.pendingSince = String(v.pendingSince)
+        if (current?.dataset.key === v.key && current.dataset.pendingSince === row.dataset.pendingSince) {
+          const progress = current.querySelector('.nv-meta-text')
+          if (progress && progress.textContent !== metaText.textContent) progress.textContent = metaText.textContent
+        }
       }
-      row.append(rec)
+      if (current?.isEqualNode(row)) continue
     }
-    listEl.appendChild(row)
+    if (current) current.replaceWith(row)
+    else listEl.appendChild(row)
   }
+  while (listEl.children.length > items.length) listEl.lastElementChild.remove()
   if (revealNewReading) listEl.scrollTop = 0
 }
 
@@ -3826,6 +3879,7 @@ async function deleteVideoConversation(item) {
     })
     const data = await resp.json().catch(() => null)
     if (!resp.ok || !data?.ok) throw Error(data?.error || `删除失败（HTTP ${resp.status}）`)
+    _videoRecommendationExpanded.delete(item.key)
     _videoHistory = (_videoHistory || []).filter((x) => x.key !== item.key)
     paintVideoHistory()
     showToast(pending ? '已停止代读并删除记录' : `已删除这${words.measure}${words.noun}的代读记录`)
