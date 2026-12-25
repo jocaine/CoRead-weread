@@ -60,6 +60,7 @@ function makeEl(id = '') {
     querySelectorAll() { return [] },
     setAttribute() {}, getAttribute() { return null },
     focus() {}, select() {}, setSelectionRange() {}, click_() {},
+    before() {}, after() {}, labels: [], replaceWith() {}, selectedOptions: [], options: [],
     getBoundingClientRect() { return { top: 0, left: 0, width: 100, height: 100 } },
     closest() { return null }, contains() { return false },
   }
@@ -135,11 +136,22 @@ function loadSidebar({ booksFail = false } = {}) {
 
   const ctx = {
     document: doc,
-    window: { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
+    window: {
+      CoReadVideoUrl: { xhsId: () => '', douyinId: () => '', isVideoUrl: () => false, douyinKind: () => '', biliArticle: () => null },
+      addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }),
+    },
     chrome: chromeStub,
     fetch: fetchStub,
     EventSource: EventSourceStub,
     AbortController,
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return [] } },
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame() {},
+    Element: class {},
+    getComputedStyle: (el) => el.style,
+    crypto: globalThis.crypto,
+    CSS: { escape: (s) => String(s) },
     console: { log() {}, warn() {}, error() {} },
     setTimeout: () => 0,
     clearTimeout() {},
@@ -154,7 +166,7 @@ function loadSidebar({ booksFail = false } = {}) {
 
   const src = fs.readFileSync(JS, 'utf8')
   vm.createContext(ctx)
-  vm.runInContext(src + '\n;globalThis.__X = { openReader, openReaderFrom, renderNoBookView, refreshNoBookBooks, loadBooks };', ctx, { filename: 'sidebar.js' })
+  vm.runInContext(src + '\n;globalThis.__X = { openReader, openReaderFrom, renderNoBookView, refreshNoBookBooks, loadBooks, setBackendAlive };', ctx, { filename: 'sidebar.js' })
   return { X: ctx.__X, getById, ids, tabsCreated }
 }
 
@@ -229,22 +241,27 @@ test('PDF 入口是底部常驻一条，文案"外文 PDF，用这里读"', () =
   assert.ok(!html.includes('nb-reader-hint'), '旧版那行小字提示已下线')
 })
 
-// ── ②c 底部那一格与「输入框」互斥，且服务挂了要反过来 ─────────────────────────
+// ── ②c 底部那一格与「输入框」互斥；服务挂了整块让位给连接提示 ───────────────
 test('无书时：藏输入框、露 PDF 条', () => {
   const { X, getById } = loadSidebar()
+  X.setBackendAlive(true)
   X.renderNoBookView()
   assert.equal(getById('footer').hidden, true, '无书时输入框整条让位')
   assert.equal(getById('nb-reader-bar').hidden, false, 'PDF 条顶上来')
 })
 
-test('本机服务没起来时：留住输入框、收起 PDF 条（该看见的是故障本身）', async () => {
+test('本机服务没起来时：输入区与 PDF 条都让位给连接提示', async () => {
   const { X, getById } = loadSidebar({ booksFail: true })
+  X.setBackendAlive(false)
   X.renderNoBookView()
   await X.loadBooks(true)           // 等价于"书单拉了一次、失败了"
   X.renderNoBookView()              // 重画这一格（切上下文 / 重试都会走到）
   assert.equal(getById('nb-reader-bar').hidden, true,
     '本机服务没起来时那枚 PDF 按钮点了只会报错，不该占着底部')
-  assert.equal(getById('footer').hidden, false, '这时底部要留着输入框那格（它写着"请打开微信读书中的书"）')
+  assert.equal(getById('footer').hidden, true, '离线时不露输入区')
+  assert.equal(getById('nb-connection').hidden, false, '该看见的是"尚未连接 CoRead"')
+  assert.equal(getById('no-book-view').hidden, true, '书单让位给连接提示')
+  assert.equal(getById('msgs').style.display, 'none', '消息区让位给连接提示')
 })
 
 // ── ③ 不点按钮就不开页（别在装载时自己弹一个标签页出来）──────────────────────

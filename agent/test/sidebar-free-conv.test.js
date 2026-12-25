@@ -52,7 +52,9 @@ function makeEl(id = '') {
     removeEventListener(t, fn) { this._h[t] = (this._h[t] || []).filter((f) => f !== fn) },
     dispatch(t, ev) { for (const f of (this._h[t] || []).slice()) f(ev) },
     appendChild(c) { this.children.push(c); c.parent = this; return c },
+    append(...cs) { for (const c of cs) this.appendChild(c) },
     removeChild(c) { this.children = this.children.filter((x) => x !== c); return c },
+    replaceChildren(...cs) { this.children = []; for (const c of cs) this.appendChild(c) },
     remove() { if (this.parent) this.parent.children = this.parent.children.filter((x) => x !== this) },
     // 行内按钮查询：把 data-act 也当成"能找到"，让 renderFreeConvList 的绑定代码真的跑起来
     querySelector(sel) {
@@ -66,6 +68,7 @@ function makeEl(id = '') {
     querySelectorAll() { return [] },
     setAttribute() {},
     getAttribute() { return null },
+    before() {}, after() {}, replaceWith() {}, labels: [], selectedOptions: [], options: [],
     focus() {},
     select() {},
     setSelectionRange() {},
@@ -182,6 +185,11 @@ function loadSidebar({ convList = [], rememberedKey = convList[0]?.key || '', cr
     // （实测：14 个测试一起失败，报错都指向 loadSidebar）。
     AbortController,
     Element: class {},
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return [] } },
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame() {},
+    CSS: { escape: (s) => String(s) },
     getComputedStyle: (el) => el.style,
     crypto: globalThis.crypto,
     console: { log() {}, warn() {}, error() {} },
@@ -202,6 +210,8 @@ function loadSidebar({ convList = [], rememberedKey = convList[0]?.key || '', cr
   const expose = '\n;globalThis.__X = { toggleFreeMode, renderFreeConvBar, renderFreeConvList, openFreeConvList, closeFreeConvList, switchFreeConversation, submit, createFreeConversation, loadFreeConversations, freeConvTitle, syncIntro, effectiveBookBase, effectiveBook, isFreeConvKey, consolidateIdleItem, removeConversationBubbles, renderCurrentBook, applyBookFilter, getState: () => ({ privateCount: incognitoConversations.size, freeMode: _freeMode, freeKey: _freeKey, freeConvs: _freeConvs, archived: _freeArchived }) };'
   vm.createContext(ctx)
   vm.runInContext(src + expose + '\n_freeKey = ' + JSON.stringify(rememberedKey), ctx, { filename: 'sidebar.js' })
+  // 首轮 /ping 在浏览器里很快就会返回；同步装载的测试替身等不到它，先按 pingOk 落定状态。
+  ctx.setBackendAlive(!!pingOk)
 
   return { X: ctx.__X, calls, storage, doc, ids, getById, convs, ctx }
 }
@@ -559,4 +569,65 @@ test('读书模式：对话框/开关切换后对话条保持隐藏，进自由�
   assert.equal(getById('free-conv-bar').hidden, true, '退出后隐藏')
   await flush()
   assert.equal(getById('free-conv-bar').hidden, true, '退出后异步链也不会把它翻出来')
+})
+
+// ── 本机服务离线时的界面优先级 ──────────────────────────────────────────────
+// 2026-12 用户实测：后台不在线时切到自由对话没有任何离线提示；开着阅读器标签页时
+// 切过去侧栏直接跳进那本书的对话。连接提示必须压过内容（列表/对话/阅读器入口），
+// 但不改上下文、不清草稿，服务恢复后回到原处。
+test('本机服务离线时切到自由对话：连接提示优先显示，对话条与输入区让位', async () => {
+  const { X, getById, calls } = loadSidebar({ convList: [CONV_A], rememberedKey: CONV_A.key, pingOk: false })
+  X.toggleFreeMode()
+  await flush()
+  assert.equal(X.getState().freeMode, true, '自由模式状态照常切换，退出时能恢复')
+  assert.equal(getById('nb-connection').hidden, false, '要显示「尚未连接 CoRead」')
+  assert.equal(getById('no-book-view').hidden, true, '书单让位给连接提示')
+  assert.equal(getById('msgs').style.display, 'none', '消息区让位')
+  assert.equal(getById('footer').hidden, true, '输入区让位')
+  assert.equal(getById('input').disabled, true, '输入框禁用')
+  assert.equal(calls.some((c) => c.url.endsWith('/free-conversations')), false, '离线时不去拉对话清单')
+
+  const html = fs.readFileSync(HTML, 'utf8')
+  assert.equal((html.match(/id="nb-connection"/g) || []).length, 1, '连接提示只有一份')
+  const panelAt = html.indexOf('<div id="nb-connection"')
+  const viewAt = html.indexOf('<div id="no-book-view"')
+  assert.ok(panelAt > -1 && panelAt < viewAt, '连接提示要挂在 body 下，不能再藏进 #no-book-view')
+  // 读屏顺序和视觉都靠它：连接提示可见时，对话的附属区域（标题/返回/引用栏/对话条/浮窗）
+  // 即便被迟到的异步重画成显示，也必须一起隐藏。
+  const hideRule = /body:has\(> #nb-connection:not\(\[hidden\]\)\) :is\(([\s\S]*?)\)\s*\{[^}]*display:\s*none\s*!important/
+  const m = hideRule.exec(html)
+  assert.ok(m, '需要「连接提示可见 → 隐藏对话附属区域」的 CSS 规则')
+  for (const id of ['#exit-conversation', '#current-book', '#manual-banner', '#free-conv-bar', '#ref-current', '#free-refs', '#jump-fab']) {
+    assert.ok(m[1].includes(id), id + ' 应受离线隐藏规则约束')
+  }
+})
+
+test('本机服务离线时阅读器报来一本书：仍停在连接提示，不跳进那本书的对话', async () => {
+  const { ctx, getById } = loadSidebar({ convList: [CONV_A], pingOk: false })
+  ctx.applyBookContext({ bookId: 'rd_0123456789abcdef', bookTitle: '离线测试书' }, 'test:reader-tab', { authoritative: true })
+  await flush()
+  assert.equal(ctx.effectiveBookBase(), 'rd_0123456789abcdef', '上下文照实记下，供恢复后接着用')
+  assert.equal(getById('nb-connection').hidden, false, '连接提示仍在')
+  assert.equal(getById('no-book-view').hidden, true, '书单不露出来')
+  assert.equal(getById('msgs').style.display, 'none', '对话内容不露出来')
+  assert.equal(getById('footer').hidden, true, '输入区不露出来')
+  assert.equal(getById('current-book').hidden, false, '标题的隐藏由 CSS 规则兜底（见上一条测试）')
+})
+
+test('本机服务恢复后：补拉自由对话清单，连接提示收起，对话条与输入区回来', async () => {
+  const { X, ctx, getById, calls } = loadSidebar({ convList: [CONV_A, CONV_B], rememberedKey: CONV_A.key, pingOk: false })
+  X.toggleFreeMode()
+  await flush()
+  assert.equal(getById('nb-connection').hidden, false, '离线时显示连接提示')
+  const before = calls.filter((c) => c.url.endsWith('/free-conversations')).length
+  ctx.setBackendAlive(true)
+  await flush(12)
+  assert.equal(getById('nb-connection').hidden, true, '恢复后连接提示收起')
+  assert.equal(X.getState().freeMode, true, '仍在自由模式')
+  assert.equal(X.getState().freeKey, CONV_A.key, '当前对话保留')
+  assert.equal(getById('msgs').style.display, '', '消息区回来')
+  assert.equal(getById('footer').hidden, false, '输入区回来')
+  assert.equal(getById('input').disabled, false, '输入框可用')
+  assert.ok(calls.filter((c) => c.url.endsWith('/free-conversations')).length > before, '恢复后补拉自由对话清单')
+  assert.equal(getById('fc-title').textContent, CONV_A.title, '对话标题已重画')
 })
