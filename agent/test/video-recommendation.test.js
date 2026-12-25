@@ -23,8 +23,23 @@ test('新推荐分开交付两条评语，旧页面也能读全，缺项或重�
     qualityComment: quality, personalComment: personal, comment: '视频质量｜' + quality + '\n对你而言｜' + personal,
   })
   for (const bad of [raw.replace(quality, ''), raw.replace(personal, ''), raw.replace(personal, quality),
-    raw.replace(quality, '字'.repeat(61)), raw.replace(personal, '字'.repeat(91)),
+    raw.replace(quality, '[R1]'), raw.replace('80', '101'), raw + '\n建议：推荐',
     raw.replace(/视频质量评语：.*\n读者评语/, '评语'), raw.replace('依据：', '')]) assert.throws(() => parse(bad))
+})
+
+test('双评语超过建议字数、跨行、调换顺序时仍完整保留，依据不混入正文', () => {
+  const quality = '质'.repeat(61)
+  const personal = '你'.repeat(91)
+  const raw = ['**个性价值**: 30', '内容质量：80 分', '建议：不推荐', '读者评语：',
+    personal, '可以跳过。', '', '视频质量评语：' + quality, '材料充分。', '依据：', '“我想找反例”[R1]'].join('\r\n')
+  const parse = text => parseVideoRecommendation(text, { requireSeparate: true })
+  const result = parse(raw)
+  assert.equal(result.score, 58)
+  assert.equal(result.qualityComment, quality + '\n材料充分。')
+  assert.equal(result.personalComment, personal + '\n可以跳过。')
+  assert.doesNotMatch(result.comment, /R1|我想找反例/)
+  assert.throws(() => parse(raw.replace('读者评语：', '')), /缺少读者评语/)
+  assert.throws(() => parse(raw.replace('视频质量评语：', '')), /缺少视频质量评语/)
 })
 
 test('推荐度由内容质量和个性价值按 55/45 计算', () => {
