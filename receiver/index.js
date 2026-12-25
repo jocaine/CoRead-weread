@@ -1851,7 +1851,10 @@ const server = http.createServer(async (req, res) => {
             qualityScore: Number.isInteger(Number(value.qualityScore)) ? Math.max(0, Math.min(100, Number(value.qualityScore))) : null,
             personalScore: Number.isInteger(Number(value.personalScore)) ? Math.max(0, Math.min(100, Number(value.personalScore))) : null,
             recommended: value.recommended === true,
-            comment: String(value.comment || '').slice(0, 240),
+            ...(typeof value.qualityComment === 'string' && typeof value.personalComment === 'string' && {
+              qualityComment: value.qualityComment, personalComment: value.personalComment,
+            }),
+            comment: [...String(value.comment || '')].slice(0, 240).join(''),
             chars: Number(value.chars) || 0,
             url: String(value.url || ''),
           }

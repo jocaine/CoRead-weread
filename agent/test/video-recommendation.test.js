@@ -12,6 +12,21 @@ test('视频推荐结果能解析分数、结论和短评', () => {
   })
 })
 
+test('新推荐分开交付两条评语，旧页面也能读全，缺项或重复时拒绝', () => {
+  const quality = '用两个案例对比，论证清晰。'
+  const personal = '你想找失败的反例，这里只讲成功案例，可以跳过。'
+  const raw = ['内容质量：80', '个性价值：30', '建议：不推荐', '视频质量评语：' + quality,
+    '读者评语：' + personal, '依据：“我想找反例”[R1]'].join('\n')
+  const parse = text => parseVideoRecommendation(text, { requireSeparate: true })
+  assert.deepEqual(parse(raw), {
+    score: 58, qualityScore: 80, personalScore: 30, recommended: false,
+    qualityComment: quality, personalComment: personal, comment: '视频质量｜' + quality + '\n对你而言｜' + personal,
+  })
+  for (const bad of [raw.replace(quality, ''), raw.replace(personal, ''), raw.replace(personal, quality),
+    raw.replace(quality, '字'.repeat(61)), raw.replace(personal, '字'.repeat(91)),
+    raw.replace(/视频质量评语：.*\n读者评语/, '评语'), raw.replace('依据：', '')]) assert.throws(() => parse(bad))
+})
+
 test('推荐度由内容质量和个性价值按 55/45 计算', () => {
   assert.equal(computeRecommendationScore(40, 100), 67)
   assert.equal(computeRecommendationScore(80, 40), 62)
@@ -95,12 +110,14 @@ test('从实际接收代码写入字幕到列表显示，再到手动深读和�
   assert.equal(list().recommendation, null)
   const deep = { action: 'deep-read', key: conv, recommendationId: id + 1 }
   call(deepen, deep, 409)
-  const answer = { score: 18, qualityScore: 20, personalScore: 16, recommended: false, comment: '缺少你关心的反例。', chars: 7 }
+  const answer = { qualityComment: '只有结论。', personalComment: '缺少你关心的反例。', score: 18, qualityScore: 20, personalScore: 16, recommended: false, comment: '视频质量｜只有结论。\n对你而言｜缺少你关心的反例。', chars: 7 }
   store.updateMessage(id, { status: 'ok' })
   const recId = store.insertMessage({ conv, role: 'assistant', ts: 100, replyTo: id, status: 'ok', content: '不推荐',
     payload: { videoRecommendation: answer } })
   assert.equal(list().recommendationId, recId)
   assert.equal(list().recommendation.comment, answer.comment)
+  assert.equal(list().recommendation.qualityComment, answer.qualityComment)
+  assert.equal(list().recommendation.personalComment, answer.personalComment)
   assert.equal(list().recommendation.qualityScore, 20)
   assert.equal(list().recommendation.personalScore, 16)
   assert.equal(list().latestId, 0)
