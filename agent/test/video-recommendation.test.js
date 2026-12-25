@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { parseVideoRecommendation } from '../lib/video-recommendation.js'
+import { computeRecommendationScore, parseVideoRecommendation } from '../lib/video-recommendation.js'
 import vm from 'node:vm'
 import { readFileSync } from 'node:fs'
 import { ChatStore } from '../lib/chat-store.js'
@@ -10,6 +10,29 @@ test('视频推荐结果能解析分数、结论和短评', () => {
   assert.deepEqual(parseVideoRecommendation('推荐度：86\n建议：推荐\n评语：这段内容与你持续关心的理论实践问题直接相关。\n依据：“原始讨论内容”[R1]'), {
     score: 86, recommended: true, comment: '这段内容与你持续关心的理论实践问题直接相关。',
   })
+})
+
+test('推荐度由内容质量和个性价值按 55/45 计算', () => {
+  assert.equal(computeRecommendationScore(40, 100), 67)
+  assert.equal(computeRecommendationScore(80, 40), 62)
+  assert.deepEqual(parseVideoRecommendation(
+    '内容质量：40\n个性价值：100\n建议：不推荐\n评语：内容本身偏弱，但与你当前的问题高度相关，值得有条件地看。\n依据：“我想找反例”[R1]',
+  ), {
+    score: 67, qualityScore: 40, personalScore: 100, recommended: false,
+    comment: '内容本身偏弱，但与你当前的问题高度相关，值得有条件地看。',
+  })
+})
+
+test('内容质量低于底线时，模型不能给出推荐结论', () => {
+  assert.throws(() => parseVideoRecommendation(
+    '内容质量：44\n个性价值：100\n建议：推荐\n评语：主题相关，但内容空泛，优先级不高。\n依据：“我想找反例”[R1]',
+  ), /底线/)
+  assert.deepEqual(parseVideoRecommendation(
+    '内容质量：44\n个性价值：100\n建议：不推荐\n评语：主题相关，但内容空泛，不建议优先投入。\n依据：“我想找反例”[R1]',
+  ).recommended, false)
+  assert.throws(() => parseVideoRecommendation(
+    '内容质量：70\n个性价值：70\n建议：推荐\n评语：主题相关，但不必优先投入。\n依据：“我想找反例”[R1]',
+  ), /方向/)
 })
 
 test('不猜测缺失的结论，不把超范围分数、核对编号或无依据的回答放上列表', () => {
@@ -72,12 +95,14 @@ test('从实际接收代码写入字幕到列表显示，再到手动深读和�
   assert.equal(list().recommendation, null)
   const deep = { action: 'deep-read', key: conv, recommendationId: id + 1 }
   call(deepen, deep, 409)
-  const answer = { score: 18, recommended: false, comment: '缺少你关心的反例。', chars: 7 }
+  const answer = { score: 18, qualityScore: 20, personalScore: 16, recommended: false, comment: '缺少你关心的反例。', chars: 7 }
   store.updateMessage(id, { status: 'ok' })
   const recId = store.insertMessage({ conv, role: 'assistant', ts: 100, replyTo: id, status: 'ok', content: '不推荐',
     payload: { videoRecommendation: answer } })
   assert.equal(list().recommendationId, recId)
   assert.equal(list().recommendation.comment, answer.comment)
+  assert.equal(list().recommendation.qualityScore, 20)
+  assert.equal(list().recommendation.personalScore, 16)
   assert.equal(list().latestId, 0)
   assert.equal(list().latestReplyId, 0)
   assert.equal(store.listPending().length, 0)

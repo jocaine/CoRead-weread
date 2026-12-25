@@ -1845,6 +1845,8 @@ const server = http.createServer(async (req, res) => {
           const value = recommendationHit ? JSON.parse(recommendationHit.payload || '{}').videoRecommendation : null
           if (value && Number.isFinite(Number(value.score))) recommendation = {
             score: Math.max(0, Math.min(100, Number(value.score))),
+            qualityScore: Number.isInteger(Number(value.qualityScore)) ? Math.max(0, Math.min(100, Number(value.qualityScore))) : null,
+            personalScore: Number.isInteger(Number(value.personalScore)) ? Math.max(0, Math.min(100, Number(value.personalScore))) : null,
             recommended: value.recommended === true,
             comment: String(value.comment || '').slice(0, 240),
             chars: Number(value.chars) || 0,
