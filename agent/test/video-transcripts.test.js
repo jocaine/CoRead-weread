@@ -21,6 +21,9 @@ test('字幕缓存保存时间轴、剔除音频地址，重启读取并拒绝�
     assert.throws(() => saveVideoTranscript(key, { text: '坏数据', segments: [{ start: 5, end: 1, text: '坏' }] }, directory))
     assert.equal(readVideoTranscript(key, directory).text, '测试字幕')
     assert.throws(() => readVideoTranscript('../other', directory))
+    const tail = { start: 7190, end: 7200.25, text: '两小时后的结尾' }
+    saveVideoTranscript(key, { text: tail.text, segments: [tail] }, directory)
+    assert.deepEqual(readVideoTranscript(key, directory).segments, [tail])
     fs.writeFileSync(path.join(directory, key + '.json'), '{')
     assert.equal(readVideoTranscript(key, directory), null)
   } finally { fs.rmSync(directory, { recursive: true, force: true }) }

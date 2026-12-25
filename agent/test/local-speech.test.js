@@ -60,6 +60,7 @@ test('只卸载 CoRead 下载的本地模型，已有目录里的模型保留', 
     fs.writeFileSync(configFile, JSON.stringify({ provider: 'local' }))
     createSpeechModel(managed)
     const initial = await speechStatus(options)
+    assert.equal(initial.videoChunkSeconds, 110)
     assert.equal(initial.modelSource, 'downloaded')
     assert.equal(initial.modelPresent, true)
 
@@ -142,6 +143,17 @@ test('DeepSeek 语音识别逐段上传 WAV，并把每段文字与时间轴拼�
     assert.equal(call.bytes.readUInt32LE(24), 16000)
   }
   assert.deepEqual(calls.map(call => call.bytes.readUInt32LE(40)), [64000, 64000, 32000])
+})
+
+test('允许长视频中间静音，旧版整段识别仍提示没有人声', async () => {
+  const options = {
+    config: { apiBase: 'https://api.deepseek.com', apiKey: 'sk-test' },
+    fetch: async () => Response.json({ text: '' }),
+  }
+  const silence = Buffer.alloc(32000)
+  await assert.rejects(transcribeDeepSeekSpeech(silence, options), /没有识别到人声/)
+  assert.deepEqual(await transcribeDeepSeekSpeech(silence, { ...options, allowSilence: true }),
+    { text: '', segments: [] })
 })
 
 test('DeepSeek 语音识别遇到服务繁忙会重试，格式错误不重试，未配置时直接说明', async () => {

@@ -41,7 +41,7 @@ import { createFunnels } from '../agent/lib/usage-funnels.js'
 import { MAX_READING_CHARS } from '../agent/lib/reading-source.js'
 import { openChatStore, visibleHistoryRows } from '../agent/lib/chat-store.js'
 import {
-  MAX_SPEECH_BYTES, speechStatus, startSpeechDownload, transcribeSpeech, removeLocalSpeechModel,
+  MAX_SPEECH_BYTES, MAX_VIDEO_CHUNK_BYTES, speechStatus, startSpeechDownload, transcribeSpeech, removeLocalSpeechModel,
   setSpeechProvider, setTtsVoice, streamSpeech, synthesizeSpeech,
 } from '../agent/lib/local-speech.js'
 import { readVideoTranscript, saveVideoTranscript } from '../agent/lib/video-transcripts.js'
@@ -1255,7 +1255,8 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
-  if (['/speech/status', '/speech/download', '/speech/provider', '/speech/tts-voice', '/speech/transcribe', '/speech/remove'].includes(req.url)) {
+  const videoChunk = /^\/speech\/video-chunk\/(local|deepseek)$/.exec(req.url)
+  if (videoChunk || ['/speech/status', '/speech/download', '/speech/provider', '/speech/tts-voice', '/speech/transcribe', '/speech/remove'].includes(req.url)) {
     const method = req.url === '/speech/status' ? 'GET' : 'POST'
     if (!isExtensionOnly(origin, req) || req.method !== method) {
       res.writeHead(403); res.end('{}'); return
@@ -1264,8 +1265,9 @@ const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
     try {
       let result
-      if (req.url === '/speech/transcribe') {
-        result = await transcribeSpeech(await readRawBody(req, MAX_SPEECH_BYTES))
+      if (videoChunk || req.url === '/speech/transcribe') {
+        const limit = videoChunk ? MAX_VIDEO_CHUNK_BYTES : MAX_SPEECH_BYTES
+        result = await transcribeSpeech(await readRawBody(req, limit), videoChunk?.[1])
       } else if (req.url === '/speech/remove') {
         result = await removeLocalSpeechModel()
       } else {
@@ -1285,7 +1287,8 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify(result))
     } catch (error) {
       res.statusCode = 400
-      res.end(JSON.stringify({ error: error.code === 'TOO_LARGE' ? '音频超过 30 分钟。' : error.message }))
+      const tooLarge = videoChunk ? '单段视频音频过长，请更新扩展。' : '音频超过 30 分钟。'
+      res.end(JSON.stringify({ error: error.code === 'TOO_LARGE' ? tooLarge : error.message }))
     }
     return
   }

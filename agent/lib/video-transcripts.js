@@ -28,7 +28,7 @@ export function saveVideoTranscript(key, input, directory = VIDEO_TRANSCRIPTS_DI
   const segments = (Array.isArray(input.segments) ? input.segments : []).map(segment => {
     const { start, end, text } = segment
     if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start ||
-      end > 1801 || typeof text !== 'string' || !text.trim()) throw Error('字幕时间或文字无效')
+      end > Number.MAX_SAFE_INTEGER / 1000 || typeof text !== 'string' || !text.trim()) throw Error('字幕时间或文字无效')
     return { start, end, text }
   })
   if (segments.length > 10000) throw Error('字幕段数过多')

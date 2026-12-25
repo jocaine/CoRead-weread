@@ -35,6 +35,7 @@ const DEEPSEEK_TTS_RETRY_DELAYS = [1000, 2000]
 const DEEPSEEK_TTS_RETRY_STATUS = new Set([429, 500, 502, 503, 504])
 const DEEPSEEK_TTS_VOICES = new Set(['stella', 'tide'])
 export const MAX_SPEECH_BYTES = SAMPLE_RATE * 2 * MAX_SPEECH_SECONDS
+export const MAX_VIDEO_CHUNK_BYTES = SAMPLE_RATE * 2 * DEEPSEEK_ASR_CHUNK_SECONDS
 let download
 let progress = 0
 let downloadError = ''
@@ -141,6 +142,7 @@ export async function speechStatus(options = {}) {
   const apiConfigured = isConfigured(api)
   return {
     provider,
+    videoChunkSeconds: DEEPSEEK_ASR_CHUNK_SECONDS,
     ready: provider === 'local' ? localReady : apiConfigured,
     runtime,
     localReady,
@@ -451,7 +453,8 @@ export async function transcribeDeepSeekSpeech(input, options = {}) {
     segments.push({ start: chunk.startSec, end: chunk.endSec, text })
   }
   const text = texts.join('\n')
-  if (!text) throw Error('这段音频里没有识别到人声。')
+  // 长视频中间可能有一整段静音，是否全片无人声留给拼接方判断。
+  if (!text && !options.allowSilence) throw Error('这段音频里没有识别到人声。')
   return { text, segments }
 }
 
@@ -613,8 +616,12 @@ export async function streamSpeech(text, options = {}) {
 }
 
 /** 接收端只认这个入口：按用户设置的识别方式走 DeepSeek API 或本地模型。 */
-export async function transcribeSpeech(buffer) {
+export async function transcribeSpeech(buffer, videoProvider) {
   const { provider } = await readSpeechConfig()
+  // 分段之间用户可能改了设置，不能把本来只在本机识别的后半段发送到云端。
+  if (videoProvider !== undefined && videoProvider !== provider) {
+    throw Error('语音识别方式已变更，请重新发起视频代读。')
+  }
   if (provider === 'local') return transcribeLocalSpeech(buffer)
-  return transcribeDeepSeekSpeech(buffer)
+  return transcribeDeepSeekSpeech(buffer, { allowSilence: !!videoProvider })
 }
