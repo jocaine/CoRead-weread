@@ -116,7 +116,7 @@ test('主程序不支持推荐时不会悄悄开始深度代读', async () => {
 function setupVideoList(items) {
   function element(tag) {
     return {
-      tag, children: [], dataset: {}, classList: { toggle() {}, add() {} },
+      tag, children: [], style: {}, dataset: {}, classList: { toggle() {}, add() {} },
       set innerHTML(value) { this.children = [] },
       setAttribute(name, value) { this[name] = value },
       scrollIntoView(options) { this.scrolled = options.block },
@@ -180,7 +180,9 @@ test('视频项默认只显示分数和判断，低分仍可手动深读，读�
   assert.equal(rec.className, 'nv-recommendation')
   const [summary, comment, button] = rec.children
   assert.equal(summary.children[0].textContent, '12')
-  assert.equal(summary.children[2].textContent, 'AI 不推荐')
+  assert.equal(summary.children[1].children[0].style.width, '12%')
+  assert.equal(summary.children[1]['aria-hidden'], 'true')
+  assert.equal(summary.children[2].textContent, '不推荐')
   assert.equal(summary['aria-controls'], comment.id)
   assert.equal(summary['aria-expanded'], 'false')
   assert.equal(comment.hidden, true)
@@ -264,6 +266,8 @@ test('只有代读进度变化时原地更新秒数，键盘选中的评语按�
   const { row, panel, env } = setupVideoList([item])
   const original = row(item.key)
   const summary = panel(item.key).children[0]
+  assert.equal(summary.children[1].children[0].style.width, '90%')
+  assert.equal(summary.children[1].children[0].className, 'is-recommended')
   summary.click()
   const progress = original.querySelector('.nv-meta-text')
   progress.textContent = '旧进度'
@@ -280,6 +284,7 @@ test('旧记录缺评语时保留分数，不提供空的展开按钮', () => {
   const [score, deep] = panel(item.key).children
   assert.equal(score.tag, 'span')
   assert.equal(score.children[0].textContent, '0')
+  assert.equal(score.children[1].children[0].style.width, '0%')
   assert.equal(score['aria-expanded'], undefined)
   assert.equal(deep.textContent, '深度代读')
 })

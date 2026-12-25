@@ -3185,8 +3185,21 @@ color-scheme: light;
     .nv-recommendation button:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
     .nv-recommendation button:enabled:active { opacity: .6; }
     .nv-recommendation-summary { color: var(--co-text-1); font-variant-numeric: tabular-nums; }
-    .nv-recommendation-score { font-size: 15px; font-weight: 600; }
-    .nv-recommendation-scale { margin-left: 4px; color: var(--co-text-3); font-size: 11px; }
+    .nv-recommendation-score { min-width: 2ch; font-size: 15px; font-weight: 600; }
+    .nv-recommendation-scale {
+      flex: 0 1 clamp(32px, 30vw - 36px, 96px);
+      margin-left: 8px;
+      height: 4px;
+      border-radius: 2px;
+      background: var(--co-border);
+    }
+    .nv-recommendation-scale > span {
+      display: block;
+      height: 100%;
+      border-radius: inherit;
+      background: var(--co-text-4);
+    }
+    .nv-recommendation-scale > .is-recommended { background: var(--co-accent); }
     .nv-recommendation-verdict { margin-left: 10px; color: var(--co-text-2); }
     .nv-recommendation-chevron {
       width: 16px;

@@ -3552,10 +3552,14 @@ function videoRecommendationPanel(v, failed) {
   value.textContent = String(score)
   const scale = document.createElement('span')
   scale.className = 'nv-recommendation-scale'
-  scale.textContent = '/ 100'
+  scale.setAttribute('aria-hidden', 'true')
+  const fill = document.createElement('span')
+  fill.style.width = score + '%'
+  if (recommended) fill.className = 'is-recommended'
+  scale.append(fill)
   const verdict = document.createElement('span')
   verdict.className = 'nv-recommendation-verdict'
-  verdict.textContent = recommended ? 'AI 推荐' : 'AI 不推荐'
+  verdict.textContent = recommended ? '推荐' : '不推荐'
   summary.append(value, scale, verdict)
   rec.append(summary)
 
