@@ -597,9 +597,10 @@ test('本机服务离线时切到自由对话：连接提示优先显示，对�
   const hideRule = /body:has\(> #nb-connection:not\(\[hidden\]\)\) :is\(([\s\S]*?)\)\s*\{[^}]*display:\s*none\s*!important/
   const m = hideRule.exec(html)
   assert.ok(m, '需要「连接提示可见 → 隐藏对话附属区域」的 CSS 规则')
-  for (const id of ['#exit-conversation', '#current-book', '#manual-banner', '#free-conv-bar', '#ref-current', '#free-refs', '#jump-fab']) {
+  for (const id of ['#exit-conversation', '#manual-banner', '#free-conv-bar', '#ref-current', '#free-refs', '#jump-fab']) {
     assert.ok(m[1].includes(id), id + ' 应受离线隐藏规则约束')
   }
+  assert.ok(!m[1].includes('#current-book'), '顶部那行标题（书名 / 自由模式 / 格言）不能藏，离线也要显示')
 })
 
 test('本机服务离线时阅读器报来一本书：仍停在连接提示，不跳进那本书的对话', async () => {
@@ -611,7 +612,7 @@ test('本机服务离线时阅读器报来一本书：仍停在连接提示，�
   assert.equal(getById('no-book-view').hidden, true, '书单不露出来')
   assert.equal(getById('msgs').style.display, 'none', '对话内容不露出来')
   assert.equal(getById('footer').hidden, true, '输入区不露出来')
-  assert.equal(getById('current-book').hidden, false, '标题的隐藏由 CSS 规则兜底（见上一条测试）')
+  assert.match(getById('current-book').innerHTML, /离线测试书/, '顶部仍显示书名那行字，只是对话内容不露出来')
 })
 
 test('本机服务恢复后：补拉自由对话清单，连接提示收起，对话条与输入区回来', async () => {
