@@ -1014,7 +1014,7 @@ let _onwardSupported = false
 let _guidedReadingSupported = false
 let _videoRecommendationSupported = false
 let _noteReadingSupported = false
-let _backendAlive = false   // 轮询结果：接收端答不答得上来（决定能不能发送）
+let _backendAlive = null    // null 表示首次检查还没结束，首次失败也要立即显示连接帮助
 let _sseOpen = false        // SSE 连接：回复能不能实时推过来（决定灯够不够绿）
 let _pingTimer = null
 
@@ -1037,10 +1037,22 @@ function setBackendAlive(alive) {
   // 就是靠这行日志分清的）。
   if (was !== alive) postSidebarDebug({ stage: 'conn-state', alive, sse: _sseOpen })
   refreshDot()
-  // 连接提示和内容共用中间区域；连接变化时立即切换，不等书单请求来决定连接状态。
-  if (was !== alive) renderNoBookView()
-  // 先开侧栏、后启动 CoRead 时，连接恢复后自动取回内容。
-  if (alive && !was && _nbShown) refreshNoBookBooks()
+  if (was !== alive) {
+    if (!alive) {
+      closeFreeConvList()
+      closeBookPicker()
+      closeDrawer()
+      const dialog = document.getElementById('free-create-dialog')
+      if (dialog?.open) dialog.close()
+    }
+    renderNoBookView()
+    // 离线时可能切过标签页，代读所属对话也只有连上后才能查到。首次在线由启动流程处理。
+    if (alive && was === false) {
+      if (_freeMode) void loadFreeConversations().then(syncIntro)
+      void refreshCurrentBook()
+      maybeLoadBookHistory()
+    }
+  }
   // 本机服务刚起来：补一次"图里有几个点"的基线（见 initGraphCoachBaseline）。
   // 少了它，先开侧栏后启动 CoRead 的用户永远等不到第一个知识点的引导。
   if (alive && !was) {
@@ -2876,11 +2888,11 @@ const NB_SEARCH_MIN = 6    // 书多于这个数才显示搜索框（书少时�
 // ── 无书默认界面 ──────────────────────────────────────────────────────────────
 // 显示/隐藏 + 同步禁用聊天输入（无书时发消息没有归属书，历史回放无从展示，
 // 直接禁用输入让行为规范）
-// 未连接的无书页面由中间的连接说明接管；连上后再显示输入区或阅读器入口。
+// 书单和视频页也会在请求返回时单独刷新底部，断线时不能把输入框重新露出来。
 function renderBottomSlot(noBook) {
   const readerBar = document.getElementById('nb-reader-bar')
   const footer = document.getElementById('footer')
-  const disconnected = !!noBook && !_backendAlive
+  const disconnected = !_backendAlive
   const showReadingShortcut = !!noBook && _nbTab === 'video'
   const showReaderBar = !!noBook && !disconnected && !showReadingShortcut && !_booksFailed
   if (readerBar) readerBar.hidden = !showReaderBar
@@ -2890,15 +2902,15 @@ function renderBottomSlot(noBook) {
 function renderNoBookView() {
   const view = document.getElementById('no-book-view')
   const msgs = document.getElementById('msgs')
+  // 连接提示、内容列表、对话三选一。保留书和草稿，不把离线当作退出对话。
   const noBook = !_freeMode && !effectiveBookBase()
+  const showList = !!_backendAlive && noBook
+  const showChat = !!_backendAlive && !noBook
   const noFreeConversation = _freeMode && !_freeKey
-  if (view) {
-    view.hidden = !noBook
-    view.classList.toggle('is-disconnected', !_backendAlive)
-  }
+  if (view) view.hidden = !showList
   const connection = document.getElementById('nb-connection')
-  if (connection) connection.hidden = _backendAlive
-  if (msgs) msgs.style.display = noBook ? 'none' : ''
+  if (connection) connection.hidden = _backendAlive !== false
+  if (msgs) msgs.style.display = showChat ? '' : 'none'
   // 开场卡归消息区：无书（读书模式下没检测到书）时整格由「无书默认界面」接管，
   // 卡也跟着收起——否则它会在书单下面留着半张，看着像"上一本书的残影"。
   // 只置 hidden、不清内容：切回有书时 syncIntro 会按新上下文整张重画。
@@ -2912,20 +2924,22 @@ function renderNoBookView() {
   const input = document.getElementById('input')
   const sendBtn = document.getElementById('send-btn')
   const attachBtn = document.getElementById('attach-btn')
+  const disabled = !showChat || noFreeConversation
   if (input) {
-    input.disabled = noBook || noFreeConversation
+    input.disabled = disabled
     input.placeholder = noBook
       ? '未检测到书籍：请打开微信读书中的书'
       : noFreeConversation ? '先新建或打开一场对话' : '输入你的问题…'
   }
-  if (sendBtn) sendBtn.disabled = noBook || noFreeConversation
-  if (attachBtn) attachBtn.disabled = noBook || noFreeConversation
+  if (sendBtn) sendBtn.disabled = disabled
+  if (attachBtn) attachBtn.disabled = disabled
   // 页签和连接状态都影响底部入口，每次同步。
   renderBottomSlot(noBook)
   // 内联书单：进无书界面那一刻刷新一次（本函数被 applyBookContext 频繁调用——
   // 切 tab / 切上下文都会走——所以只在「隐藏 → 显示」时打请求，其余时候用缓存渲染）
-  if (noBook && !_nbShown && _backendAlive) refreshNoBookBooks()
-  _nbShown = noBook
+  if (showList && !_nbShown) refreshNoBookBooks()
+  _nbShown = showList
+  if (!_backendAlive) return
   renderNoBookList()
   /**
    * 开场卡就在这一格：**上下文定下来的那一刻**重画一次。
@@ -6067,6 +6081,8 @@ function connect() {
     // 2=CLOSED（**致命**：浏览器已经放弃，必须自己重建，否则永远是灰的）
     postSidebarDebug({ stage: 'sse-error', readyState: sseConn ? sseConn.readyState : -1 })
     setSseOpen(false)
+    // 推送断开可能只是通道重连，立即确认本机服务是否仍在，别等下一轮五秒检查。
+    if (_backendAlive) void pingOnce()
     sseConn.close()
     sseConn = null
     setTimeout(connect, 5000)
@@ -9177,13 +9193,13 @@ function toggleFreeMode({ refreshReading = true } = {}) {
     // 位置放在 renderFreeConvBar() 之后：对话条会占掉消息区高度，等它就位再滚，
     // 落的才是真正的底部。
     scrollMsgsToBottom()
-    loading = loadFreeConversations().then(() => {
+    if (_backendAlive) loading = loadFreeConversations().then(() => {
       // 清单回来后再刷一次：标题/总数徽标/开场卡都要等清单才准
       //（卡上的「这是第 N 场」「接着上一场」都取自清单）
       renderFreeConvBar()
       syncIntro()
     })
-    showToast('已进入自由模式')
+    if (_backendAlive) showToast('已进入自由模式')
   } else {
     if (isIncognitoFreeKey(_freeKey)) leaveIncognitoView()
     // 退出自由模式：恢复到进入前的上下文。不用 applyBookContext 恢复——它带
@@ -9214,7 +9230,7 @@ function toggleFreeMode({ refreshReading = true } = {}) {
     // 清除本次引用窗体与图视图已选标记（自由对话上下文独立，下次重新开始）
     clearFreeRefs()
     renderFreeConvBar()
-    showToast('已退出自由模式')
+    if (_backendAlive) showToast('已退出自由模式')
   }
   // 进出自由模式都是"换了个场合"：开场卡跟着换一套说法（读书模式讲书、自由模式讲
   // 这场对话怎么独立）。放在末尾、两个分支都走，避免只在一边补而另一边留着旧卡。

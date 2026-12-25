@@ -2506,8 +2506,11 @@ color-scheme: light;
       background: var(--co-canvas);
     }
     #no-book-view[hidden] { display: none; }
-    /* 未连接时整块只解释连接问题，不同时引导用户找书或发起代读。 */
-    #no-book-view.is-disconnected > :not(#nb-connection) { display: none !important; }
+    /* 对话附属区域有各自的刷新时机，断线期间即使迟到的消息重画它们也不露出来。 */
+    body:has(> #nb-connection:not([hidden])) :is(
+      #exit-conversation, #current-book, #manual-banner, #mm-exit-manual, #free-conv-bar,
+      #coach-card, #ref-current, #free-refs, #attach-chip, #jump-fab, #jump-tip
+    ) { display: none !important; }
     #nb-connection { gap: 12px; }
     .nb-connection-icon { width: 40px; height: 40px; margin-bottom: 4px; color: var(--co-text-3); }
     #nb-connection .nb-msg-sub { margin-top: 0; line-height: var(--lh-read); }
@@ -4435,6 +4438,13 @@ color-scheme: light;
     </div>
   </div>
 
+  <div id="nb-connection" class="nb-msg" role="status" hidden>
+    <svg class="nb-connection-icon" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="6" width="22" height="16" rx="2.5"/><path d="M12 27h8M16 22v5"/></svg>
+    <div class="nb-msg-title">尚未连接 CoRead</div>
+    <div class="nb-msg-sub">启动电脑上的 CoRead，即可开始共读。<br>启动后会自动连接。</div>
+    <a class="nb-connection-help" href="setup.html" target="_blank" rel="noopener">连接帮助<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg></a>
+  </div>
+
   <!-- 无书默认界面（2026-10；2026-11 改版）：读书模式未检测到阅读书籍时显示，替代
        "残留上一本书内容"的旧行为。
        改版要点（用户要求）：**已读书籍直接列在这里**，不再需要先点「从已读书籍中选择」
@@ -4444,12 +4454,6 @@ color-scheme: light;
        网页阅读源卡片（AI-021，常驻底部）。显示 / 隐藏与书单渲染见
        sidebar.js renderNoBookView / renderNoBookList。 -->
   <div id="no-book-view" hidden>
-    <div id="nb-connection" class="nb-msg" hidden>
-      <svg class="nb-connection-icon" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="6" width="22" height="16" rx="2.5"/><path d="M12 27h8M16 22v5"/></svg>
-      <div class="nb-msg-title">尚未连接 CoRead</div>
-      <div class="nb-msg-sub">启动电脑上的 CoRead，即可开始共读。<br>启动后会自动连接。</div>
-      <a class="nb-connection-help" href="setup.html" target="_blank" rel="noopener">连接帮助<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg></a>
-    </div>
     <!-- 两枚图标各写一遍：状态卡 / 空态（sidebar.js 的消息里）都用 <use> 引
          · nb-book-glyph —— 书本，讲"书"的地方用
          · nb-video-glyph —— 电视 + 播放三角，讲"视频"的地方用（以前视频空态借的是书本图标，
@@ -4651,7 +4655,7 @@ color-scheme: light;
     <span class="attach-chip-name" id="attach-chip-name"></span>
     <button id="attach-chip-remove" title="移除附件">✕</button>
   </div>
-  <div id="footer">
+  <div id="footer" hidden>
     <!-- 斜杠命令菜单（2026-09）：输入 / 弹出可用操作，点击即执行 -->
     <div id="cmd-menu" class="cmd-menu" hidden>
       <div class="cmd-item" data-cmd="/收口" data-when="reading" title="收口本书讨论（读完时手动执行）">
