@@ -1129,6 +1129,7 @@ function onScroll() {
   clearLinkHover()
   if (state.restore) applyPosition(state.restore.pos)
   else if (document.visibilityState !== 'hidden') scheduleSave()
+  scheduleStaleRecover()
 }
 
 async function loadDocument(bytes, name) {
@@ -1529,6 +1530,21 @@ function recoverStaleVisible() {
   }
 }
 
+/**
+ * 滚动时兜底补画过期页（见 recoverStaleVisible）。
+ *
+ * 页面已在交叉观察器的 900px 余量里时，IntersectionObserver 不会再报"进入"；
+ * 换色后落在 400–900px 那一段的页虽已标 needsRender，却不会自己入队。
+ * 节流到一次滚动期间最多每 80ms 扫一遍，让它们滚近视口时及时按新外观重画。
+ */
+function scheduleStaleRecover() {
+  if (state.scrollRecoverTimer) return
+  state.scrollRecoverTimer = setTimeout(() => {
+    state.scrollRecoverTimer = null
+    recoverStaleVisible()
+  }, 80)
+}
+
 function pumpRenderQueue() {
   while (state.rendering < MAX_CONCURRENT_RENDERS && state.renderQueue.length) {
     const num = state.renderQueue.shift()
@@ -1593,7 +1609,9 @@ function refreshAppearancePage(p) {
   if (p.page?.mount) { p.appearance = readerAppearance(); return }
   if (p.appearance === readerAppearance() || !p.rendered) return
   p.needsRender = true
-  if (isPageNear(p, 400)) enqueueRender(p.num)
+  // 与交叉观察器的 900px 余量对齐：只用 400px 时，400–900px 的页已经算"进入过"，
+  // 滚到它们时不会再触发观察回调，会一直停在旧配色（用户实测一页没变回来）。
+  if (isPageNear(p, 900)) enqueueRender(p.num)
 }
 
 for (const input of document.querySelectorAll('input[name="rd-appearance"]')) {
