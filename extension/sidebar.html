@@ -2508,7 +2508,7 @@ color-scheme: light;
     #no-book-view[hidden] { display: none; }
     /* 对话附属区域有各自的刷新时机，断线期间即使迟到的消息重画它们也不露出来。 */
     body:has(> #nb-connection:not([hidden])) :is(
-      #exit-conversation, #current-book, #manual-banner, #mm-exit-manual, #free-conv-bar,
+      #exit-conversation, #manual-banner, #mm-exit-manual, #free-conv-bar,
       #coach-card, #ref-current, #free-refs, #attach-chip, #jump-fab, #jump-tip
     ) { display: none !important; }
     /* 居中只在放得下时成立：侧栏很矮时 min-height:0 让这格缩进可视区，
