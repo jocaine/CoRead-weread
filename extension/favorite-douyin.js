@@ -248,16 +248,17 @@ export async function readDouyinNote(job, ocr = ocrNoteImages) {
   }
 }
 
-export async function readDouyinFavorite(job) {
+export async function readDouyinFavorite(job, signal) {
   if (!/^\d{15,25}$/.test(job.id)) throw Error('抖音视频编号无效')
   if (job.kind === 'note') return readDouyinNote(job)
   const key = 'video_dy_' + job.id
-  const response = await fetch('http://127.0.0.1:7239/video-transcript?key=' + key)
+  const response = await fetch('http://127.0.0.1:7239/video-transcript?key=' + key, { signal })
   const saved = await response.json().catch(() => null)
   if (!response.ok || !saved || !Object.hasOwn(saved, 'transcript')) throw Error('请重启 CoRead 主程序，以启用视频字幕缓存')
   if (saved.transcript?.text) return { ...saved.transcript, title: saved.transcript.title || job.title, cover: job.cover }
+  signal?.throwIfAborted()
   const media = await readDouyinMedia(job.id)
-  const result = await transcribeOffscreen(media, key, '抖音视频转写失败')
+  const result = await transcribeOffscreen(media, key, '抖音视频转写失败', signal)
   return { text: result.text, segments: result.segments, title: media.title || job.title, duration: media.duration,
     cover: media.cover || job.cover }
 }

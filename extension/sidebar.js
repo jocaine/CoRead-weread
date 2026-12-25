@@ -3811,6 +3811,29 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
     del.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>'
     del.addEventListener('click', (e) => { e.stopPropagation(); deleteVideoConversation(v) })
     meta.append(metaText)
+    if (v.transcription || (v.fetching && v.favoriteSite)) {
+      const stop = document.createElement('button')
+      stop.type = 'button'
+      stop.className = 'nv-retry'
+      stop.textContent = '停止'
+      stop.title = '停止这次代读，保留已经转写的片段'
+      stop.disabled = !!v.transcription?.signal.aborted
+      stop.addEventListener('click', async event => {
+        event.stopPropagation()
+        if (!v.favoriteSite) return stopVideoTranscription(v)
+        stop.disabled = true
+        try {
+          const result = await chrome.runtime.sendMessage({ action: 'coreadFavoriteBinding',
+            operation: 'stop', site: v.favoriteSite, id: v.favoriteId })
+          if (!result?.ok) throw Error(result?.error || '停止失败，请重试')
+          showToast('已停止这条收藏的代读')
+        } catch (error) {
+          stop.disabled = false
+          showToast(error.message, true)
+        }
+      })
+      meta.append(stop)
+    }
     if (canRetry) {
       const retryBtn = document.createElement('button')
       retryBtn.type = 'button'
@@ -4054,7 +4077,15 @@ function paintVideoCard() {
       : recommendation ? (pendingInfo.failed ? '重试深度代读' : pendingInfo.latestId > pendingInfo.recommendationId ? '查看代读' : '深度代读')
       : src.kind === 'article' ? '代读这篇图文'
         : src.kind === 'note' ? (src.site === 'douyin' ? '代读这篇图文' : '代读整条笔记') : '代读整个视频')
-  act.disabled = !!preparing || running
+  const transcription = _videoSending.get(key)?.transcription
+  if (transcription) {
+    act.textContent = transcription.signal.aborted ? '正在停止…' : '停止转写'
+    if (hintEl) {
+      hintEl.textContent = preparing
+      hintEl.hidden = false
+    }
+  }
+  act.disabled = transcription ? transcription.signal.aborted : !!preparing || running
 }
 
 /**
@@ -4365,6 +4396,8 @@ async function startVideoReading() {
   const intent = src.kind !== 'note' && src.kind !== 'article' && purposeField?.dataset.key === key
     ? purposeField.value.trim().slice(0, 500) : ''
   const row = { key, title: videoLabel(src), cover: src.cover, preparing: '正在准备内容…' }
+  if (needsAsr && typeof AbortController === 'function') row.transcription = new AbortController()
+  const signal = row.transcription?.signal
   _videoSending.set(key, row)
   paintVideoHistory({ revealNewReading: true })
   paintVideoCard()
@@ -4385,10 +4418,12 @@ async function startVideoReading() {
       paintVideoHistory()
       paintVideoCard()
       const result = await localSpeech.videoText(src.tabId || sourceTabId, src.url, key, {
+        signal,
         confirmCloud: seconds => showConfirm('转写这段长视频？',
           '约 ' + Math.ceil(seconds / 60) + ' 分钟的音频将分段发送给云端服务，按时长计费。' +
           '可在「模型 API 配置 → 语音识别」改用本地模型。', { okText: '继续转写' }),
         progress(done, total) {
+          if (signal?.aborted) return
           row.preparing = '已转写 ' + fmtDuration(done) + (total ? ' / ' + fmtDuration(total) : '')
           paintVideoHistory()
           paintVideoCard()
@@ -4396,7 +4431,7 @@ async function startVideoReading() {
       })
       // 这里只认转写结果还在不在，不认侧栏当前展示的是不是这条源：切走标签页时
       // refreshVideoEntry 会把 _videoSource 清成 null / 换成新对象，但这次转写仍然有效。
-      if (!result) return
+      if (signal?.aborted || !result) return
       src.text = result.text
       src.segments = result.segments
       if (result.title) src.title = result.title
@@ -4461,6 +4496,8 @@ async function startVideoReading() {
       }
     }
     const title = videoLabel(src)
+    if (signal?.aborted) return
+    delete row.transcription
     Object.assign(row, { title, cover: src.cover, preparing: recommendationMode ? '正在获取推荐度…' : '正在提交代读…' })
     paintVideoHistory()
     paintVideoCard()
@@ -4488,12 +4525,21 @@ async function startVideoReading() {
     Object.assign(row, { preparing: '', pending: true, recommendationPending: recommendationMode, pendingSince: receipt?.timestamp || Date.now() })
     refreshVideoHistory()
   } catch (e) {
+    if (signal?.aborted) return
     showToast(String((e && e.message) || '代读未能提交，请重试。'), true)
   } finally {
+    if (signal?.aborted) showToast('已停止视频代读')
     if (!row.pending) _videoSending.delete(key)
     paintVideoHistory()
     paintVideoCard()
   }
+}
+function stopVideoTranscription(row) {
+  if (!row?.transcription || row.transcription.signal.aborted || _videoSending.get(row.key) !== row) return
+  row.transcription.abort()
+  row.preparing = '正在停止…'
+  paintVideoCard()
+  paintVideoHistory()
 }
 /**
  * 失败行上的「重试」：不需要回视频页。代读发起时整段字幕已经随提问落库
@@ -4556,6 +4602,8 @@ async function startDeepVideoReading(item) {
 }
 document.getElementById('nb-video-act')?.addEventListener('click', () => {
   const key = videoConversationKey(_videoSource)
+  const row = _videoSending.get(key)
+  if (row?.transcription) return stopVideoTranscription(row)
   const item = key && videoPendingInfo(key)
   if (item?.recommendation) void startDeepVideoReading(item)
   else void startVideoReading()

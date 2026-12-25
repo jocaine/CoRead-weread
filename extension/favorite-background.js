@@ -64,6 +64,7 @@ export function installFavoriteBackground(site = 'bilibili') {
   const alarmName = dy ? 'coreadDouyinFavoritePoll' : xhs ? 'coreadXhsFavoritePoll' : 'coreadFavoritePoll'
   const itemId = item => bili ? item.bvid : item.id
   const metaKey = id => dy ? 'dy_' + id : xhs ? 'xhs_' + id : id
+  const stoppable = new Map()
   let busy = false
   let preparingId = ''
   const read = async () => (await chrome.storage.local.get(key))[key] || null
@@ -158,16 +159,18 @@ export function installFavoriteBackground(site = 'bilibili') {
     return data.transcript
   }
   /** B 站收藏视频：优先用字幕；字幕走不通时取独立音轨，交给语音识别转写。 */
-  async function bilibiliVideoSource(tab, job) {
+  async function bilibiliVideoSource(tab, job, signal) {
     const result = await send(tab, { action: 'coreadVideoTranscript', video: { bvid: job.bvid, p: 1 } })
+    signal.throwIfAborted()
     if (result?.ok) return result
     if (!result?.fallback) throw bilibiliError(result)
     const key = 'video_' + job.bvid
     const saved = await transcriptCache(key)
+    signal.throwIfAborted()
     if (saved?.text) return { ...saved, title: saved.title || job.title, cover: job.cover }
     const media = await rpc(tab, { action: 'coreadVideoAudio', video: { bvid: job.bvid, p: 1 } })
     if (!Array.isArray(media.addresses) || !media.addresses.length) throw Error('B 站没有给这支视频提供可直接读取的音轨。')
-    const transcribed = await transcribeOffscreen(media, key, 'B 站视频转写失败')
+    const transcribed = await transcribeOffscreen(media, key, 'B 站视频转写失败', signal)
     return { text: transcribed.text, segments: transcribed.segments, title: media.title || job.title,
       duration: media.duration, cover: media.cover || job.cover, owner: media.owner || '' }
   }
@@ -314,11 +317,16 @@ export function installFavoriteBackground(site = 'bilibili') {
         const metadataId = metaKey(itemId(job))
         const conversation = 'video_' + metadataId
         if (job.retryAt > Date.now()) continue
+        const id = String(itemId(job))
+        const controller = new AbortController()
+        const { signal } = controller
+        if (!xhs && job.kind !== 'note') stoppable.set(id, { controller, job, state })
         try {
           preparingId = itemId(job)
           notifyPreparing()
-          const src = dy ? await readDouyinFavorite(job) : xhs ? await readXhsFavoriteNote(job, state)
-            : await bilibiliVideoSource(tab, job)
+          const src = dy ? await readDouyinFavorite(job, signal) : xhs ? await readXhsFavoriteNote(job, state)
+            : await bilibiliVideoSource(tab, job, signal)
+          signal.throwIfAborted()
           const title = src.title || job.title
           const scope = src.kind === 'note' ? 'note' : 'video'
           if (scope === 'note' && (await host('/ping')).noteReadingVersion !== 1) {
@@ -327,6 +335,8 @@ export function installFavoriteBackground(site = 'bilibili') {
           await persistMeta({ [metadataId]: { cover: src.cover, duration: src.duration, owner: src.owner } })
           // 取正文或转写可能花几分钟，提交前按最新设置再确认一次。
           if (!await canAutoRead()) return
+          signal.throwIfAborted()
+          stoppable.delete(id)
           await host('/chat', { content: (scope === 'note' ? (dy ? '图文代读' : '笔记代读') : '视频代读') + '\n\n' + title,
             bookId: conversation, bookTitle: title, usage: usage(job),
             guidedReading: { version: 1, input: '', scope, text: src.text, title,
@@ -339,12 +349,13 @@ export function installFavoriteBackground(site = 'bilibili') {
           await save(state)
           return `已提交「${title}」代读。`
         } catch (e) {
+          if (signal.aborted) return
           if (usage(job)) sendUsage([{ ...usage(job), name: 'prepare_failed' }])
           job.error = String(e.message || e)
           job.retryAt = Date.now() + 30 * 60 * 1000
           // 平台明确拦截（安全限制/要求登录/风控）时先停掉自动检查，别让下一轮接着撞。
           if (e?.risk) state.paused = { at: Date.now(), reason: String(e.message || e) }
-        }
+        } finally { stoppable.delete(id) }
         await save(state)
         return
       }
@@ -378,6 +389,17 @@ export function installFavoriteBackground(site = 'bilibili') {
     }
   }
   async function command(msg) {
+    if (msg.operation === 'stop') {
+      const task = stoppable.get(String(msg.id))
+      if (!task) throw Error('准备阶段已结束，请在代读列表查看当前进度')
+      task.controller.abort()
+      // 立即保存，避免等待下次收藏检查时把用户主动停止当成失败重试。
+      task.job.status = 'stopped'
+      task.job.error = ''
+      delete task.job.retryAt
+      await save(task.state)
+      return { ok: true }
+    }
     if (msg.operation === 'status') {
       // 上一次检查时本机服务不在，留下的是旧错误；用户重新打开设置页时服务若已起来，
       // 就把这条错误清掉（只查 /ping，不访问收藏夹），避免一直显示“未响应”。

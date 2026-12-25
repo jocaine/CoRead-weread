@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { collectAudio } from '../video-stream-transcriber.js'
+import { collectAudio, transcribeVideoUrl } from '../video-stream-transcriber.js'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import vm from 'node:vm'
 
@@ -39,6 +41,107 @@ test('第一段识别失败时不读取下一段', async () => {
   }
   await assert.rejects(collectAudio(frames(), async () => { throw Error('中断') },
     (_, length) => new Int16Array(length)), /中断/)
+})
+
+test('用户停止后不再读取下一段，已完成的段不重复发送', async () => {
+  const controller = new AbortController()
+  let sent = 0
+  function* frames() {
+    yield frame(0, 16000 * 110)
+    assert.fail('停止后不应读取下一段')
+  }
+  await assert.rejects(collectAudio(frames(), () => {
+    sent++
+    controller.abort()
+  }, (_, length) => new Int16Array(length), controller.signal), { name: 'AbortError' })
+  assert.equal(sent, 1)
+})
+
+for (const status of [206, 200]) {
+  test('停止后媒体服务器收到断开，未换源或重试，响应 ' + status, { timeout: 5000 }, async t => {
+    const controller = new AbortController()
+    const closed = Promise.withResolvers()
+    let downloads = 0
+    const server = createServer((req, res) => {
+      downloads++
+      res.on('close', () => closed.resolve())
+      res.writeHead(status, { 'content-length': '1000000',
+        ...(status === 206 ? { 'content-range': 'bytes 0-999999/1000000' } : {}) })
+      res.write(Buffer.from([0, 0, 0, 32]))
+      setTimeout(() => controller.abort(), 30)
+    })
+    t.after(() => { server.close(); server.closeAllConnections() })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    await assert.rejects(transcribeVideoUrl('http://127.0.0.1:' + server.address().port + '/audio.mp4',
+      { signal: controller.signal, onChunk: assert.fail }), { name: 'AbortError' })
+    await closed.promise
+    assert.equal(downloads, 1)
+  })
+}
+
+test('整文件兼容路径主动停止不切备用地址，不写入完整字幕', async () => {
+  const controller = new AbortController()
+  let downloads = 0, writes = 0
+  const context = vm.createContext({
+    RECEIVER: '', URL, AbortSignal,
+    chrome: { runtime: { sendMessage: async () => ({ ok: true }) } },
+    fetch: async (url, options) => {
+      if (String(url).includes('/video-transcript?')) {
+        if (options.method) writes++
+        return Response.json({ transcript: null })
+      }
+      if (String(url).endsWith('/speech/status')) return Response.json({ ready: true, videoChunkSeconds: 110 })
+      downloads++
+      controller.abort()
+      options.signal.throwIfAborted()
+    },
+  })
+  vm.runInContext(fs.readFileSync(new URL('../local-speech.js', import.meta.url), 'utf8'), context)
+  const speech = vm.runInContext('localSpeech', context)
+  await assert.rejects(speech.transcribeVideo({ addresses: ['https://a.bilivideo.com/a', 'https://b.bilivideo.com/b'] },
+    'video_BVtest', controller.signal), { name: 'AbortError' })
+  assert.equal(downloads, 1)
+  assert.equal(writes, 0)
+})
+
+test('抖音第二段识别中停止会断开请求，不再发第三段或保存半份字幕', async () => {
+  const controller = new AbortController()
+  let requests = 0, writes = 0, inFlight
+  const context = vm.createContext({
+    RECEIVER: '', URL, Blob, AbortSignal,
+    chrome: { runtime: { sendMessage: async () => ({ ok: true }) } },
+    AudioContext: class {
+      async decodeAudioData() { return { duration: 221 } }
+      async close() {}
+    },
+    OfflineAudioContext: class {
+      createBufferSource() { return { connect() {}, start() {} } }
+      async startRendering() { return { getChannelData: () => new Float32Array(221 * 16000) } }
+    },
+    fetch: async (url, options) => {
+      if (String(url).includes('/video-transcript?')) {
+        if (options.method) writes++
+        return Response.json({ transcript: null })
+      }
+      if (String(url).endsWith('/speech/status')) return Response.json({ ready: true, videoChunkSeconds: 110 })
+      if (String(url).startsWith('https://')) return new Response(new Uint8Array(20))
+      assert.equal(url, '/speech/video-chunk/deepseek')
+      if (++requests === 2) {
+        inFlight = options.signal
+        controller.abort()
+        // 模拟服务已识别完，停止时结果也恰好返回。
+      }
+      return Response.json({ text: '字幕' })
+    },
+  })
+  vm.runInContext(fs.readFileSync(new URL('../local-speech.js', import.meta.url), 'utf8'), context)
+  const speech = vm.runInContext('localSpeech', context)
+  await assert.rejects(speech.transcribeVideo({ addresses: ['https://test.douyinvod.com/a'] },
+    'video_dy_7699690218581364965', controller.signal), { name: 'AbortError' })
+  assert.equal(inFlight.aborted, true)
+  assert.equal(requests, 2)
+  assert.equal(writes, 0)
 })
 
 test('手动云端长视频取消时不下载、不识别、不写入字幕', async () => {

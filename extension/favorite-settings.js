@@ -152,7 +152,8 @@
           : state.paused ? '自动代读已暂停'
             : job.error ? '读取失败，等待重试'
               : outOfWindow ? `等待定时 · ${waitAt} 起` : '排队待代读'
-        items.push({ ...prior, key, title: job.title, favoritePhase, fetching, cover: job.cover, error: job.error })
+        items.push({ ...prior, key, title: job.title, favoritePhase, fetching, cover: job.cover, error: job.error,
+          favoriteSite: name !== 'xiaohongshu' && job.kind !== 'note' ? name : '', favoriteId: id })
       }
     }
     return items.sort((a, b) => Number(b.fetching) - Number(a.fetching))

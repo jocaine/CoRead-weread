@@ -35,11 +35,11 @@ const localSpeech = (() => {
     })
   }
 
-  async function transcriptCache(key, input) {
+  async function transcriptCache(key, input, signal) {
     if (!key) throw Error('无法确认视频编号，请重新打开视频')
     const response = await fetch(RECEIVER + '/video-transcript?key=' + encodeURIComponent(key), input ? {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input),
-    } : {})
+    } : { signal })
     const result = await response.json().catch(() => null)
     if (!response.ok || !result || !Object.hasOwn(result, 'transcript')) {
       throw Error(result?.error || '请重启 CoRead 主程序，以启用视频字幕缓存')
@@ -47,12 +47,15 @@ const localSpeech = (() => {
     return result.transcript
   }
 
-  async function cachedVideo(key, load) {
+  async function cachedVideo(key, load, signal) {
+    signal?.throwIfAborted()
     if (videoJobs.has(key)) return videoJobs.get(key)
     const run = async () => {
-      const saved = await transcriptCache(key)
+      const saved = await transcriptCache(key, undefined, signal)
+      signal?.throwIfAborted()
       if (saved) return saved
       const transcript = await load()
+      signal?.throwIfAborted()
       if (!transcript) return null
       const complete = await transcriptCache(key, transcript)
       if (globalThis.indexedDB) {
@@ -62,16 +65,19 @@ const localSpeech = (() => {
     }
     // 同一视频被侧栏和收藏队列同时打开时，只转写一次。
     const job = (globalThis.navigator?.locks
-      ? navigator.locks.request('coread-video-' + key, run) : run()).finally(() => videoJobs.delete(key))
+      ? navigator.locks.request('coread-video-' + key, { signal }, run)
+      : run()).finally(() => videoJobs.delete(key))
     videoJobs.set(key, job)
     return job
   }
 
-  async function request(route, body, type = 'application/json') {
+  async function request(route, body, type = 'application/json', signal) {
+    signal?.throwIfAborted()
     const options = body === undefined ? {} : {
       method: 'POST', headers: { 'Content-Type': type },
       body: type === 'application/json' ? JSON.stringify(body) : body,
     }
+    if (signal) options.signal = signal
     const response = await fetch(RECEIVER + '/speech/' + route, options)
     if (!response.ok) {
       const error = await response.json().catch(() => null)
@@ -90,7 +96,8 @@ const localSpeech = (() => {
     return false
   }
 
-  async function decodeRecording(media) {
+  async function decodeRecording(media, signal) {
+    signal?.throwIfAborted()
     if (media.byteLength > maxMediaBytes) throw Error('媒体文件超过 512 MiB。')
     const context = new AudioContext()
     let audio
@@ -101,6 +108,7 @@ const localSpeech = (() => {
     } finally {
       await context.close()
     }
+    signal?.throwIfAborted()
     if (!audio.duration) throw Error('这段音频没有可识别的时长。')
     const mono = new OfflineAudioContext(1, Math.ceil(audio.duration * 16000), 16000)
     const source = mono.createBufferSource()
@@ -108,6 +116,7 @@ const localSpeech = (() => {
     source.connect(mono.destination)
     source.start()
     const samples = (await mono.startRendering()).getChannelData(0)
+    signal?.throwIfAborted()
     const pcm = new DataView(new ArrayBuffer(samples.length * 2))
     for (let i = 0; i < samples.length; i++) {
       pcm.setInt16(i * 2, Math.round(Math.max(-1, Math.min(1, samples[i])) * 32767), true)
@@ -115,8 +124,8 @@ const localSpeech = (() => {
     return pcm.buffer
   }
 
-  async function transcribe(media) {
-    const result = await request('transcribe', await decodeRecording(media), 'application/octet-stream')
+  async function transcribe(media, signal) {
+    const result = await request('transcribe', await decodeRecording(media, signal), 'application/octet-stream', signal)
     if (!result.text) throw Error('这段音频里没有识别到人声。')
     return result
   }
@@ -135,12 +144,16 @@ const localSpeech = (() => {
     return { label, url }
   }
 
-  async function downloadVideo(address, site) {
+  async function downloadVideo(address, site, signal) {
     const { label, url } = await prepareVideoAddress(address, site)
     let response
     try {
-      response = await fetch(url, { credentials: 'omit', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(90_000) })
+      signal?.throwIfAborted()
+      const timeout = AbortSignal.timeout(90_000)
+      response = await fetch(url, { credentials: 'omit', cache: 'no-store', redirect: 'error',
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout })
     } catch (error) {
+      signal?.throwIfAborted()
       throw Error(error.name === 'TimeoutError' ? label + '媒体下载超过 90 秒，请重试。'
         : label + '媒体请求未完成，可能是网络失败或地址发生跳转。')
     }
@@ -157,6 +170,7 @@ const localSpeech = (() => {
     try {
       while (true) {
         const { value, done } = await reader.read()
+        signal?.throwIfAborted()
         if (done) break
         length += value.length
         if (length > maxMediaBytes) throw Error(label + '媒体文件超过 512 MiB。')
@@ -169,7 +183,7 @@ const localSpeech = (() => {
   }
 
   async function videoText(tabId, url, key, options = {}) {
-    return cachedVideo(key, () => readVideoText(tabId, url, key, options))
+    return cachedVideo(key, () => readVideoText(tabId, url, key, options), options.signal)
   }
 
   async function readVideoText(tabId, url, key, options) {
@@ -187,6 +201,7 @@ const localSpeech = (() => {
       },
     })
     let media = entry?.result
+    options.signal?.throwIfAborted()
     if (!media?.addresses?.length && !media?.address) {
       if (!id) throw Error('当前播放页没有给出可识别的视频编号，请打开视频的独立页面后再试。')
       const current = await chrome.tabs.get(tabId).catch(() => null)
@@ -222,9 +237,11 @@ const localSpeech = (() => {
   }
 
   async function transcribeAddresses(media, site, key, options) {
-    const status = await request('status')
+    const signal = options?.signal
+    const status = await request('status', undefined, undefined, signal)
+    signal?.throwIfAborted()
     if (!status.ready) {
-      if (!options) throw Error('请先在「模型 API 配置」的语音识别页准备好识别方式（DeepSeek API 或本地模型）')
+      if (!options || options.background) throw Error('请先在「模型 API 配置」的语音识别页准备好识别方式（DeepSeek API 或本地模型）')
       await prepare(status)
       return null
     }
@@ -235,6 +252,7 @@ const localSpeech = (() => {
     if (duration > 1800 && provider !== 'local' && options?.confirmCloud &&
         !await options.confirmCloud(duration)) return null
 
+    signal?.throwIfAborted()
     let resume
     if (!legacy && globalThis.indexedDB) {
       const { videoParts } = await import('./video-transcript-parts.js')
@@ -244,14 +262,17 @@ const localSpeech = (() => {
     const errors = new Set()
     const info = { title: media.title, cover: media.cover || '', duration }
     for (const address of addresses) {
+      signal?.throwIfAborted()
       if (!address?.startsWith('https://')) continue
       const texts = []
       const segments = []
       let started = false
       const onChunk = async (buffer, start) => {
+        signal?.throwIfAborted()
         started = true
-        const send = () => request('video-chunk/' + provider, buffer, 'application/octet-stream')
+        const send = () => request('video-chunk/' + provider, buffer, 'application/octet-stream', signal)
         const result = await (resume ? resume(buffer, start, send) : send())
+        signal?.throwIfAborted()
         if (result.text) texts.push(result.text)
         for (const segment of result.segments || []) {
           segments.push({ ...segment, start: segment.start + start, end: segment.end + start })
@@ -260,22 +281,23 @@ const localSpeech = (() => {
       }
       try {
         if (legacy || typeof AudioDecoder === 'undefined') {
-          const mediaBytes = await downloadVideo(address, site)
+          const mediaBytes = await downloadVideo(address, site, signal)
           if (legacy) {
             started = true
-            return { ...info, ...await transcribe(mediaBytes) }
+            return { ...info, ...await transcribe(mediaBytes, signal) }
           }
-          const pcm = await decodeRecording(mediaBytes)
+          const pcm = await decodeRecording(mediaBytes, signal)
           const size = 110 * 32000
           for (let i = 0; i < pcm.byteLength; i += size) await onChunk(pcm.slice(i, i + size), i / 32000)
         } else {
           const { url } = await prepareVideoAddress(address, site)
           const { transcribeVideoUrl } = await import('./video-stream-transcriber.js')
-          await transcribeVideoUrl(url.toString(), { onChunk, expectedDuration: duration })
+          await transcribeVideoUrl(url.toString(), { onChunk, expectedDuration: duration, signal })
         }
         if (!texts.length) throw Error('这段音频里没有识别到人声。')
         return { ...info, text: texts.join('\n'), segments }
       } catch (failure) {
+        signal?.throwIfAborted()
         // 识别开始后换另一个音源可能重复计费。只在第一段之前自动换地址。
         if (started) throw failure
         errors.add(failure.message.replace(/https?:\/\/\S+/g, '媒体地址'))
@@ -389,12 +411,12 @@ const localSpeech = (() => {
     }
   }
 
-  async function transcribeVideo(media, key) {
+  async function transcribeVideo(media, key, signal) {
     return cachedVideo(key, async () => {
       const site = videoSiteOfKey(key)
       if (!site) throw Error('无法识别视频来源')
-      return transcribeAddresses(media, site, key)
-    })
+      return transcribeAddresses(media, site, key, { signal, background: true })
+    }, signal)
   }
 
   /** 关掉弹窗时用：停止正在进行的录音，不识别、不写入。 */

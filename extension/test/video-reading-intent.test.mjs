@@ -64,6 +64,37 @@ test('视频入口第一步可以复用字幕提交推荐度请求', async () =>
   assert.equal(sent[0].content.split('\n')[0], '视频推荐')
 })
 
+test('停止转写只作用于目标视频，晚到的识别结果不提交，原问题可继续使用', async () => {
+  const { env, field, sent, errors } = setup()
+  env.AbortController = AbortController
+  const requests = []
+  env.localSpeech = { videoText: (tab, url, key, options) => new Promise(resolve => {
+    requests.push({ key, options, resolve })
+  }) }
+  env._videoSource = { ...video, text: '', asrFallback: true }
+  field.value = '原问题'
+  const first = env.startVideoReading()
+  const row = env._videoSending.get(requests[0].key)
+  assert.equal(env.document.getElementById('nb-video-act').textContent, '停止转写')
+  env.stopVideoTranscription(row)
+  assert.equal(requests[0].options.signal.aborted, true)
+  requests[0].options.progress(110, 3600)
+  requests[0].resolve({ text: '过期结果' })
+  await first
+  assert.equal(sent.length, 0)
+  assert.equal(env._videoSource.text, '')
+  assert.equal(field.value, '原问题')
+  assert.equal(env._videoSending.size, 0)
+  assert.deepEqual(errors, ['已停止视频代读'])
+  const next = env.startVideoReading()
+  env.stopVideoTranscription(row)
+  assert.equal(requests[1].options.signal.aborted, false)
+  requests[1].resolve({ text: '重新发起' })
+  await next
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].videoRecommendation.text, '重新发起')
+})
+
 test('换分集时不带走问题，后台转写完成也不覆盖新问题', async () => {
   const { env, field, sent, errors } = setup()
   let deliver
@@ -171,6 +202,24 @@ function setupVideoList(items) {
   const panel = key => row(key)?.querySelector('.nv-recommendation')
   return { env, search, sent, opened, panel, row }
 }
+
+test('收藏转写的停止按钮发给对应平台和视频，排队项不显示停止', async () => {
+  const { env, row } = setupVideoList([])
+  const messages = []
+  env.chrome = { runtime: { sendMessage: async msg => { messages.push(msg); return { ok: true } } } }
+  env.showToast = () => {}
+  const item = { key: 'video_BVtest', title: '正在准备', favoriteSite: 'bilibili', favoriteId: 'BVtest',
+    favoritePhase: '正在读取内容…', fetching: true }
+  env.window.coreadFavoriteQueue = () => [item]
+  env.paintVideoHistory()
+  const stop = row(item.key).querySelector('.nv-retry')
+  assert.equal(stop.textContent, '停止')
+  await stop.click({ stopPropagation() {} })
+  assert.deepEqual({ ...messages[0] }, { action: 'coreadFavoriteBinding', operation: 'stop', site: 'bilibili', id: 'BVtest' })
+  item.fetching = false
+  env.paintVideoHistory()
+  assert.equal(row(item.key).querySelector('.nv-retry'), undefined)
+})
 
 test('视频项默认只显示分数和判断，低分仍可手动深读，读完只打开结果', async () => {
   const item = { key: 'video_BVtest', title: '测试', recommendationId: 7,

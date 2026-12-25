@@ -19,13 +19,15 @@ async function render(block, length, rate) {
 }
 
 // 同时只保留一块原声、一个待识别段。过大的时间跳变视为损坏，避免凭空生成并上传大量静音。
-export async function collectAudio(frames, onChunk, convert = render) {
+export async function collectAudio(frames, onChunk, convert = render, signal) {
   let rate, block, used = 0, offset = 0
   let chunk = new Int16Array(RATE * CHUNK_SECONDS)
   let filled = 0, sent = 0, chunks = 0
   async function flush() {
+    signal?.throwIfAborted()
     const data = filled === chunk.length ? chunk : chunk.slice(0, filled)
     await onChunk(data.buffer, sent / RATE)
+    signal?.throwIfAborted()
     sent += filled
     chunks++
     chunk = new Int16Array(RATE * CHUNK_SECONDS)
@@ -33,6 +35,7 @@ export async function collectAudio(frames, onChunk, convert = render) {
   }
   async function drain() {
     const samples = await convert(block, used, rate)
+    signal?.throwIfAborted()
     chunk.set(samples, filled)
     filled += samples.length
     offset += used
@@ -41,6 +44,7 @@ export async function collectAudio(frames, onChunk, convert = render) {
     if (filled === chunk.length) await flush()
   }
   for await (const { buffer, timestamp } of frames) {
+    signal?.throwIfAborted()
     if (!block) {
       rate = buffer.sampleRate
       block = new Float32Array(rate * BLOCK_SECONDS)
@@ -61,6 +65,7 @@ export async function collectAudio(frames, onChunk, convert = render) {
       await drain()
     }
   }
+  signal?.throwIfAborted()
   if (used) await drain()
   if (filled) await flush()
   if (!chunks) throw Error('没有读取到可识别的音频。')
@@ -87,17 +92,19 @@ async function compressedFile(response) {
   return new Response(bounded).blob()
 }
 
-export async function transcribeVideoUrl(url, { onChunk, expectedDuration }) {
+export async function transcribeVideoUrl(url, { onChunk, expectedDuration, signal }) {
+  signal?.throwIfAborted()
   const maxCacheSize = 8 * 1024 * 1024
   let file
   const source = new UrlSource(url, {
     requestInit: { credentials: 'omit', cache: 'no-store', redirect: 'error' },
     maxCacheSize,
     parallelism: 1,
-    getRetryDelay: attempts => !file && attempts < 2 ? 1 : null,
+    getRetryDelay: attempts => !signal?.aborted && !file && attempts < 2 ? 1 : null,
     fetchFn: async (target, options) => {
+      signal?.throwIfAborted()
       const response = await fetch(target, { ...options,
-        signal: AbortSignal.any([options.signal, AbortSignal.timeout(90000)]) })
+        signal: AbortSignal.any([signal, options.signal, AbortSignal.timeout(90000)].filter(Boolean)) })
       if (response.status === 200 && response.body) {
         file = await compressedFile(response)
         throw Error('媒体服务器仅提供完整文件。')
@@ -111,21 +118,26 @@ export async function transcribeVideoUrl(url, { onChunk, expectedDuration }) {
   })
   let started = false
   async function read(source) {
+    signal?.throwIfAborted()
     const input = new Input({ source, formats: [MP4] })
+    const dispose = () => input.dispose()
+    signal?.addEventListener('abort', dispose, { once: true })
     try {
       const track = await input.getPrimaryAudioTrack()
       if (!track || !await track.canDecode()) throw Error('当前浏览器无法读取这条音轨。')
       const result = await collectAudio(new AudioBufferSink(track).buffers(), (pcm, start) => {
         started = true
         return onChunk(pcm, start)
-      })
+      }, render, signal)
       if (expectedDuration > result.duration + 3) throw Error('音轨提前结束，请刷新视频页后重试。')
       return result
     } finally {
-      input.dispose()
+      signal?.removeEventListener('abort', dispose)
+      if (!signal?.aborted) dispose()
     }
   }
   try { return await read(source) } catch (error) {
+    signal?.throwIfAborted()
     if (!file || started) throw error
     return read(new BlobSource(file, { maxCacheSize }))
   }
