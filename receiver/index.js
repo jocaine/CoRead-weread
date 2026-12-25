@@ -1267,7 +1267,13 @@ const server = http.createServer(async (req, res) => {
       let result
       if (videoChunk || req.url === '/speech/transcribe') {
         const limit = videoChunk ? MAX_VIDEO_CHUNK_BYTES : MAX_SPEECH_BYTES
-        result = await transcribeSpeech(await readRawBody(req, limit), videoChunk?.[1])
+        // 扩展停止下载本次响应时，只中断这一段的本地识别或云端请求。
+        const controller = new AbortController()
+        const onClose = () => controller.abort()
+        res.once('close', onClose)
+        try {
+          result = await transcribeSpeech(await readRawBody(req, limit), videoChunk?.[1], controller.signal)
+        } finally { res.off('close', onClose) }
       } else if (req.url === '/speech/remove') {
         result = await removeLocalSpeechModel()
       } else {
@@ -1287,6 +1293,7 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify(result))
     } catch (error) {
       res.statusCode = 400
+      if (res.destroyed) return
       const tooLarge = videoChunk ? '单段视频音频过长，请更新扩展。' : '音频超过 30 分钟。'
       res.end(JSON.stringify({ error: error.code === 'TOO_LARGE' ? tooLarge : error.message }))
     }

@@ -8,6 +8,7 @@ import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { Worker } from 'node:worker_threads'
+import { setTimeout as waitForRetry } from 'node:timers/promises'
 import { SPEECH_CONFIG_FILE, SPEECH_MODEL_DIR, SPEECH_RUNTIME_PACKAGE } from './paths.js'
 import { isConfigured, resolveApiConfig, resolveTtsConfig } from './api-config.js'
 
@@ -271,28 +272,34 @@ function pcmBytes(buffer) {
   return Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer)
 }
 
-export async function transcribeLocalSpeech(input) {
+export async function transcribeLocalSpeech(input, signal) {
+  signal?.throwIfAborted()
   const buffer = pcmBytes(input)
   if (recognizing) throw Error('CoRead 正在识别另一段音频，请稍后再试。')
   recognizing = true
   let worker
+  let stop
   try {
     const model = await findModel()
+    signal?.throwIfAborted()
     if (!model) throw Error('请先下载本地语音模型。')
     await verifyModel(model)
+    signal?.throwIfAborted()
     worker = new Worker(new URL('./speech-worker.js', import.meta.url), {
       workerData: { ...model, runtimePackage: SPEECH_RUNTIME_PACKAGE },
     })
     const audio = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength)
     return await new Promise((resolve, reject) => {
+      stop = () => reject(signal.reason)
+      signal?.addEventListener('abort', stop, { once: true })
       worker.once('message', result => result.error ? reject(Error(result.error)) : resolve(result))
       worker.once('error', reject)
       worker.once('exit', code => reject(Error('语音识别进程提前退出（' + code + '）。')))
       worker.postMessage(audio, [audio])
     })
   } finally {
-    if (worker) await worker.terminate()
-    recognizing = false
+    if (stop) signal?.removeEventListener('abort', stop)
+    try { if (worker) await worker.terminate() } finally { recognizing = false }
   }
 }
 
@@ -376,10 +383,11 @@ function deepSeekAsrError(status, detail = '') {
   return error
 }
 
-async function askDeepSeekAsr(wav, { endpoint, apiKey, fetchImpl, timeoutMs, retryDelays }) {
+async function askDeepSeekAsr(wav, { endpoint, apiKey, fetchImpl, timeoutMs, retryDelays, signal }) {
   const delays = Array.isArray(retryDelays) ? retryDelays : DEEPSEEK_ASR_RETRY_DELAYS
   let last
   for (let attempt = 0; attempt <= delays.length; attempt++) {
+    signal?.throwIfAborted()
     let response
     let raw
     try {
@@ -389,26 +397,28 @@ async function askDeepSeekAsr(wav, { endpoint, apiKey, fetchImpl, timeoutMs, ret
         method: 'POST',
         headers: { authorization: 'Bearer ' + apiKey },
         body: form,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
       })
       raw = await response.text()
+      signal?.throwIfAborted()
     } catch (error) {
+      signal?.throwIfAborted()
       const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError'
       last = Error(timedOut ? '语音识别请求超时，请检查网络后重试。'
         : '连不上 DeepSeek 语音识别服务，请检查网络后重试。')
-      if (attempt < delays.length) { await sleep(delays[attempt]); continue }
+      if (attempt < delays.length) { await waitForRetry(delays[attempt], undefined, { signal }); continue }
       throw last
     }
     let data = null
     try { data = raw ? JSON.parse(raw) : null } catch {}
     if (!response.ok) {
       last = deepSeekAsrError(response.status, upstreamErrorDetail(data))
-      if (last.retryable && attempt < delays.length) { await sleep(delays[attempt]); continue }
+      if (last.retryable && attempt < delays.length) { await waitForRetry(delays[attempt], undefined, { signal }); continue }
       throw last
     }
     if (!data || typeof data.text !== 'string') {
       last = Error('DeepSeek 语音识别返回了无法读取的结果。')
-      if (attempt < delays.length) { await sleep(delays[attempt]); continue }
+      if (attempt < delays.length) { await waitForRetry(delays[attempt], undefined, { signal }); continue }
       throw last
     }
     return data.text.trim()
@@ -422,6 +432,7 @@ async function askDeepSeekAsr(wav, { endpoint, apiKey, fetchImpl, timeoutMs, ret
  * 每段的时间轴是这一段的起止时间。
  */
 export async function transcribeDeepSeekSpeech(input, options = {}) {
+  options.signal?.throwIfAborted()
   const pcm = pcmBytes(input)
   const config = options.config || resolveApiConfig()
   if (!isConfigured(config)) {
@@ -433,6 +444,7 @@ export async function transcribeDeepSeekSpeech(input, options = {}) {
   const texts = []
   const segments = []
   for (const [index, chunk] of chunks.entries()) {
+    options.signal?.throwIfAborted()
     const wav = pcmToWav(pcm.subarray(chunk.start, chunk.end))
     let text
     try {
@@ -442,8 +454,10 @@ export async function transcribeDeepSeekSpeech(input, options = {}) {
         fetchImpl,
         timeoutMs: options.timeoutMs ?? DEEPSEEK_ASR_TIMEOUT_MS,
         retryDelays: options.retryDelays,
+        signal: options.signal,
       })
     } catch (error) {
+      options.signal?.throwIfAborted()
       if (chunks.length === 1) throw error
       throw Error('第 ' + (index + 1) + ' 段（' + timeLabel(chunk.startSec) + '–' + timeLabel(chunk.endSec)
         + '）识别失败：' + error.message)
@@ -616,12 +630,14 @@ export async function streamSpeech(text, options = {}) {
 }
 
 /** 接收端只认这个入口：按用户设置的识别方式走 DeepSeek API 或本地模型。 */
-export async function transcribeSpeech(buffer, videoProvider) {
+export async function transcribeSpeech(buffer, videoProvider, signal) {
+  signal?.throwIfAborted()
   const { provider } = await readSpeechConfig()
+  signal?.throwIfAborted()
   // 分段之间用户可能改了设置，不能把本来只在本机识别的后半段发送到云端。
   if (videoProvider !== undefined && videoProvider !== provider) {
     throw Error('语音识别方式已变更，请重新发起视频代读。')
   }
-  if (provider === 'local') return transcribeLocalSpeech(buffer)
-  return transcribeDeepSeekSpeech(buffer, { allowSilence: !!videoProvider })
+  if (provider === 'local') return transcribeLocalSpeech(buffer, signal)
+  return transcribeDeepSeekSpeech(buffer, { allowSilence: !!videoProvider, signal })
 }

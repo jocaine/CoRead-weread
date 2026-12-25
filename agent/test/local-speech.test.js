@@ -9,6 +9,44 @@ import {
   SPEECH_MODEL_FILES, speechStatus, removeLocalSpeechModel,
 } from '../lib/local-speech.js'
 
+test('视频停止时中断云端识别，不重试也不发送下一段', async () => {
+  const controller = new AbortController()
+  let requests = 0
+  let upstream
+  const result = transcribeDeepSeekSpeech(Buffer.alloc(64000), {
+    config: { apiBase: 'https://api.deepseek.com', apiKey: 'sk-test' },
+    signal: controller.signal, chunkSeconds: 1, retryDelays: [0],
+    fetch: async (_, { signal }) => {
+      requests++
+      upstream = signal
+      controller.abort()
+      signal.throwIfAborted()
+    },
+  })
+  await assert.rejects(result, { name: 'AbortError' })
+  assert.equal(upstream.aborted, true)
+  assert.equal(requests, 1)
+})
+
+test('视频停止打断等待重试，旧调用不传停止信号仍可识别', async () => {
+  const controller = new AbortController()
+  let requests = 0
+  const options = {
+    config: { apiBase: 'https://api.deepseek.com', apiKey: 'sk-test' }, retryDelays: [1000],
+    fetch: async () => {
+      if (++requests === 1) {
+        setImmediate(() => controller.abort())
+        return new Response('{}', { status: 503 })
+      }
+      return Response.json({ text: '旧版' })
+    },
+  }
+  await assert.rejects(transcribeDeepSeekSpeech(Buffer.alloc(2), { ...options, signal: controller.signal }),
+    { name: 'AbortError' })
+  assert.equal(requests, 1)
+  assert.equal((await transcribeDeepSeekSpeech(Buffer.alloc(2), options)).text, '旧版')
+})
+
 test('语音识别默认用 DeepSeek API，切换方式时保留模型目录和 TTS 音色', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'coread-speech-config-'))
   const file = path.join(directory, 'config.json')
