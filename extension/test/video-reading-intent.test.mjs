@@ -143,8 +143,10 @@ test('视频项下方显示完整推荐，低分仍可手动深读，读完只�
   vm.runInContext(paint + deep + '\npaintVideoHistory()', env)
   const panel = list.children[0].children[2]
   assert.equal(panel.className, 'nv-recommendation')
-  const [head, comment, button] = panel.children
-  assert.match(head.textContent, /12\/100 · 不推荐/)
+  const [details, button] = panel.children
+  const [summary, comment] = details.children
+  assert.equal(details.className, 'nv-recommendation-details')
+  assert.match(summary.children[0].textContent, /12\/100 · 不推荐/)
   assert.equal(comment.textContent, item.recommendation.comment)
   assert.equal(button.textContent, '深度代读')
   assert.equal(sent.length, 0)
@@ -155,7 +157,7 @@ test('视频项下方显示完整推荐，低分仍可手动深读，读完只�
   env._videoSending.clear()
   item.latestId = 9
   env.paintVideoHistory()
-  const view = list.children.at(-1).children[2].children[2]
+  const view = list.children.at(-1).children[2].children[1]
   assert.equal(view.textContent, '查看代读')
   view.click({ stopPropagation() {} })
   assert.deepEqual(opened, [9])

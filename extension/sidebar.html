@@ -3161,18 +3161,35 @@ color-scheme: light;
       grid-column: 1 / -1;
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
-      align-items: center;
+      align-items: start;
       gap: 3px 8px;
       min-width: 0;
       font-size: 12px;
       line-height: 1.35;
     }
+    .nv-recommendation-details { min-width: 0; }
+    .nv-recommendation-summary {
+      display: flex;
+      align-items: center;
+      min-width: 0;
+      gap: 6px;
+      cursor: pointer;
+      list-style: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .nv-recommendation-summary::-webkit-details-marker { display: none; }
+    .nv-recommendation-summary::after {
+      content: '展开评语';
+      flex: 0 0 auto;
+      color: var(--co-text-4);
+      font-size: 11px;
+    }
+    .nv-recommendation-details[open] .nv-recommendation-summary::after { content: '收起评语'; }
     .nv-recommendation-head { font-weight: 600; }
     .nv-recommendation-head.recommend { color: var(--co-accent-text); }
     .nv-recommendation-head.reject { color: var(--co-text-3); }
     .nv-recommendation-comment {
-      grid-column: 1 / -1;
-      grid-row: 2;
+      margin-top: 4px;
       color: var(--co-text-2);
       white-space: normal;
       overflow-wrap: anywhere;

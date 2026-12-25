@@ -3751,13 +3751,19 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
     if (recommendation && Number.isFinite(recommendation.score)) {
       const rec = document.createElement('div')
       rec.className = 'nv-recommendation'
+      const details = document.createElement('details')
+      details.className = 'nv-recommendation-details'
+      const summary = document.createElement('summary')
+      summary.className = 'nv-recommendation-summary'
       const head = document.createElement('span')
       head.className = recommendation.recommended ? 'nv-recommendation-head recommend' : 'nv-recommendation-head reject'
       head.textContent = `AI 推荐度 ${recommendation.score}/100 · ${recommendation.recommended ? '推荐' : '不推荐'}`
       const comment = document.createElement('span')
       comment.className = 'nv-recommendation-comment'
       comment.textContent = recommendation.comment
-      rec.append(head, comment)
+      summary.append(head)
+      details.append(summary, comment)
+      rec.append(details)
       if (!failed) {
         const deep = document.createElement('button')
         deep.type = 'button'
