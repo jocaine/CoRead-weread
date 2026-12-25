@@ -201,6 +201,21 @@ test('视频项默认只显示分数和判断，低分仍可手动深读，读�
   assert.equal(sent.length, 1)
 })
 
+test('双评语分别显示标题和正文，刷新后不重复显示旧版合并文本', () => {
+  const recommendation = { score: 54, recommended: false, qualityComment: '论证清晰。', personalComment: '你要找的反例没有出现。', comment: '旧版合并文本' }
+  const item = { key: 'video_example', title: '测试', recommendationId: 7, recommendation }
+  const { panel, env } = setupVideoList([item])
+  panel(item.key).children[0].click()
+  delete recommendation.comment
+  env.paintVideoHistory()
+  const details = panel(item.key).children[1]
+  assert.equal(details.hidden, false)
+  assert.deepEqual(details.children.map(n => [n.tag, n.textContent]), [
+    ['dt', '视频质量'], ['dd', recommendation.qualityComment],
+    ['dt', '对你而言'], ['dd', recommendation.personalComment],
+  ])
+})
+
 test('评语按视频分别开合，进度刷新、重排和清空搜索都不会重置', () => {
   const [a, b] = ['甲', '乙'].map((title, i) => ({
     key: 'video_BVtest_p' + (i + 1), title, latestId: 10 + i, recommendationId: 7 + i,

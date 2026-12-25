@@ -3536,13 +3536,15 @@ function videoListRows(history, localRows, queue) {
 
 // 点击时立即按视频记住开合状态。评语和深读按钮的点击都不应触发整行的打开操作。
 function videoRecommendationPanel(v, failed) {
-  const { score, recommended, comment } = v.recommendation
+  const { score, recommended, comment, qualityComment, personalComment } = v.recommendation
   const rec = document.createElement('div')
   rec.className = 'nv-recommendation'
   rec.title = '' // 不继承整行“打开代读结果”的提示
   rec.addEventListener('click', event => event.stopPropagation())
 
-  const hasComment = !!comment?.trim()
+  const parts = [['视频质量', qualityComment], ['对你而言', personalComment]]
+    .filter(([, body]) => body?.trim())
+  const hasComment = parts.length > 0 || !!comment?.trim()
   const summary = document.createElement(hasComment ? 'button' : 'span')
   summary.className = 'nv-recommendation-summary'
   const value = document.createElement('span')
@@ -3562,10 +3564,17 @@ function videoRecommendationPanel(v, failed) {
     arrow.className = 'nv-recommendation-chevron'
     arrow.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>'
     summary.append(arrow)
-    const text = document.createElement('p')
+    const text = document.createElement(parts.length ? 'dl' : 'p')
     text.id = 'nv-comment-' + v.key
     text.className = 'nv-recommendation-comment'
-    text.textContent = comment
+    if (!parts.length) text.textContent = comment
+    for (const [label, body] of parts) {
+      const title = document.createElement('dt')
+      title.textContent = label
+      const detail = document.createElement('dd')
+      detail.textContent = body
+      text.append(title, detail)
+    }
     rec.append(text)
     summary.type = 'button'
     summary.setAttribute('aria-controls', text.id)
