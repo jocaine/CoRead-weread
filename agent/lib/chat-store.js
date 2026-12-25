@@ -237,13 +237,17 @@ export class ChatStore {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const existing = this.db.prepare(
-        "SELECT id, ts FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND json_extract(payload, '$.guidedReading.scope') IN ('video', 'note', 'article') ORDER BY id LIMIT 1",
+        "SELECT id, ts FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND (json_extract(payload, '$.guidedReading.scope') IN ('video', 'note', 'article') OR json_extract(payload, '$.videoRecommendation.scope') = 'video') ORDER BY id LIMIT 1",
       ).get(message.conv)
       if (existing) {
         this.db.exec('COMMIT')
         return { ...existing, deletedIds: [] }
       }
       const id = this.insertMessage(message)
+      if (message.payload?.videoRecommendation) {
+        this.db.exec('COMMIT')
+        return { id, ts: message.ts, deletedIds: [] }
+      }
       // 删掉这条内容的所有旧稿，避免列表回退到更早的一版。提问与普通聊天保留。
       const deletedIds = this.db.prepare(
         "DELETE FROM messages WHERE conv = ? AND role = 'assistant' AND json_extract(payload, '$.guidedReading.scope') IN ('整个视频', '整条笔记', '指定文章') RETURNING id",
@@ -254,6 +258,28 @@ export class ChatStore {
       this.db.exec('ROLLBACK')
       throw e
     }
+  }
+
+  // 必须来自当前视频最近一次成功评分，不能用过期列表触发第二份代读。
+  queueDeepVideoReading(conv, recommendationId, ts) {
+    if (!Number.isSafeInteger(recommendationId) || recommendationId <= 0) return null
+    const row = this.db.prepare(`
+      SELECT q.payload FROM messages a JOIN messages q ON q.id = a.reply_to AND q.conv = a.conv
+      WHERE a.conv = ? AND a.id = ? AND a.role = 'assistant' AND a.status = 'ok'
+        AND json_type(a.payload, '$.videoRecommendation.score') = 'integer'
+        AND q.role = 'user' AND q.status = 'ok' AND json_extract(q.payload, '$.videoRecommendation.scope') = 'video'
+        AND NOT EXISTS (SELECT 1 FROM messages newer WHERE newer.conv = q.conv AND newer.id > q.id
+          AND newer.role = 'user' AND (json_type(newer.payload, '$.videoRecommendation') IS NOT NULL
+            OR json_extract(newer.payload, '$.guidedReading.scope') = 'video'))
+    `).get(conv, recommendationId)
+    if (!row) return null
+    const { mode, ...request } = JSON.parse(row.payload).videoRecommendation
+    if (!request.text?.trim()) return null
+    return this.queueVideoReading({
+      conv, role: 'user', content: '视频深度代读\n\n' + request.title, ts, status: 'pending',
+      bookId: conv, bookTitle: request.title,
+      payload: { guidedReading: { ...request, input: '' } },
+    })
   }
 
   getMessage(id) {

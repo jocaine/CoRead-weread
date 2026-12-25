@@ -93,6 +93,7 @@ import { createOnwardReadingRun } from './lib/onward-reading-graph.js'
 import { publishOnwardProgress } from './lib/onward-source.js'
 import { appendPolishAudit } from './lib/polish-audit.js'
 import { readingRequest, runGuidedReading } from './lib/guided-reading.js'
+import { recommendVideo } from './lib/video-recommendation.js'
 import { createGuidedReadingRun } from './lib/guided-reading-graph.js'
 // 代读现场日志（2026-12-11）：同步写 logs\reading.jsonl，不走标准输出（那层是缓冲区，
 // 出事时经常还没有内容）。见文件头注释——它的存在就是"别再靠猜查代读失败"。
@@ -849,11 +850,11 @@ function restoreHistories() {
         // id 随条目一起带着：trimHistoryByBudget 靠它记截尾点位（不发 API，见 apiMessages）
         // reading 标记：这一对是代读轮（请求侧是书摘+程序标签、成稿侧是独立生成物），
         // 留在历史里给模型看，但"把对话蒸馏成画像"的地方要跳过（见 archiveFreeConversation）。
-        const readingTurn = Boolean(t.user.payload?.guidedReading)
+        const readingTurn = Boolean(t.user.payload?.guidedReading || t.user.payload?.videoRecommendation)
         hist.push({ role: 'user', content: storeTextOf(t.user), id: Number(t.user.id) || undefined, ...(readingTurn ? { reading: true } : {}) })
         hist.push({ role: 'assistant', content: stripCodeBlocks(stripMemorize(t.assistant.content)), id: Number(t.assistant.id) || undefined,
           // 代读成稿在库里带 guidedReading：恢复时照样打标，归档记忆才不会把它当讨论（同上）
-          ...(t.assistant.payload?.guidedReading ? { reading: true } : {}) })
+          ...(t.assistant.payload?.guidedReading || t.assistant.payload?.videoRecommendation ? { reading: true } : {}) })
       }
       // 兜底：点位之后的内容若已超预算（比如离线期间攒了很多），这里再按预算裁一次并更新点位
       trimHistoryByBudget(key, hist)
@@ -2956,6 +2957,36 @@ async function main() {
       appendChatOutput('system', sr.reply, key, { replyTo: msg.id })
       markMessage(msg.id, { status: 'ok' })
       console.log('\n[侧栏] ' + sr.reply + '\n')
+      return
+    }
+    if (fixedReading?.mode === 'recommendation') {
+      const controller = new AbortController()
+      const stopped = () => controller.signal.aborted || consumeSessionStop(key, msg.timestamp) || !chatStore().hasMessage(msg.id)
+      const discard = () => discardStoppedTurn({ conv: msg.conv, questionId: msg.id, turnTs: msg.timestamp })
+      const poll = setInterval(() => { if (stopped()) controller.abort() }, 500)
+      try {
+        const { title, sourceUrl, text, intent } = fixedReading
+        const result = await recommendVideo({ title, text, intent, conversation: key, signal: controller.signal })
+        if (stopped()) return discard()
+        const payload = {
+          videoRecommendation: { version: 1, scope: 'video', title, url: sourceUrl || '', chars: text.length, ...result },
+        }
+        const summary = `AI 推荐度 ${result.score}/100 · ${result.recommended ? '推荐' : '不推荐'}\n${result.comment}`
+        if (!appendChatOutput('assistant', summary, key, { replyTo: msg.id, requireQuestion: true, payload })) {
+          throw Error('视频推荐结果未能保存')
+        }
+        markMessage(msg.id, { status: 'ok' })
+        quota.recover()
+      } catch (e) {
+        if (stopped()) return discard()
+        const error = String(e.message || e).slice(0, 200)
+        appendChatOutput('assistant', '⚠️ 视频推荐未能完成：' + error, key, {
+          replyTo: msg.id, requireQuestion: true, status: 'failed', payload: { videoRecommendation: { failed: true } },
+        })
+        markMessage(msg.id, { status: 'failed', error })
+      } finally {
+        clearInterval(poll)
+      }
       return
     }
     // 普通问答：默认交给 LangGraph 编排（查引用 → 判栈 → 回答 → 按结果落库）。

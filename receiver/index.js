@@ -38,6 +38,7 @@ import { writeFileAtomic } from '../agent/lib/atomic-write.js'
 // 聊天存储（2026-10-02 方案 B）：消息改存 SQLite（agent 与 receiver 共用同一个库，
 // WAL 下可同时读写）。旧 chat_input/chat_output.jsonl 迁移后只作备份，不再读写。
 import { createFunnels } from '../agent/lib/usage-funnels.js'
+import { MAX_READING_CHARS } from '../agent/lib/reading-source.js'
 import { openChatStore, visibleHistoryRows } from '../agent/lib/chat-store.js'
 import {
   MAX_SPEECH_BYTES, speechStatus, startSpeechDownload, transcribeSpeech, removeLocalSpeechModel,
@@ -63,6 +64,7 @@ function readingElapsedSeconds(message) {
 }
 
 function isSilentReading(message) {
+  if (message.payload?.videoRecommendation) return true
   let request = message.payload?.guidedReading
   if (!request && message.replyTo) {
     const row = chatStore().getMessage(message.replyTo)
@@ -153,7 +155,7 @@ function forgetVideoConversation(key) {
   let deletedIds = []
   try {
     deletedIds = chatStore().db.prepare(
-      "SELECT id FROM messages WHERE conv = ? AND role = 'assistant' AND json_extract(payload, '$.guidedReading') IS NOT NULL",
+      "SELECT id FROM messages WHERE conv = ? AND role = 'assistant' AND (json_extract(payload, '$.guidedReading') IS NOT NULL OR json_extract(payload, '$.videoRecommendation') IS NOT NULL)",
     ).all(k).map(row => Number(row.id))
   } catch {}
   let removed = { messages: 0, events: 0 }
@@ -195,7 +197,7 @@ function requestVideoArchive(key) {
   let deletedIds = []
   try {
     deletedIds = chatStore().db.prepare(
-      "SELECT id FROM messages WHERE conv = ? AND role = 'assistant' AND json_extract(payload, '$.guidedReading') IS NOT NULL",
+      "SELECT id FROM messages WHERE conv = ? AND role = 'assistant' AND (json_extract(payload, '$.guidedReading') IS NOT NULL OR json_extract(payload, '$.videoRecommendation') IS NOT NULL)",
     ).all(k).map(row => Number(row.id))
   } catch {}
   const ts = Date.now()
@@ -326,6 +328,10 @@ setInterval(() => {
           try { chatStore().deleteMessages([m.id]) } catch {}
           readingProgress.delete(m.conv)   // 这一轮已经作废，逐段进度没必要留着
           console.log(`[video-conversation] 丢弃删除后迟到的结果 ${m.conv}（消息 #${m.id}）`)
+          continue
+        }
+        if (m.payload?.videoRecommendation) {
+          pushSSE('readings-changed', { bookKey: m.conv, refresh: true })
           continue
         }
         funnels.finish(m)
@@ -1501,7 +1507,7 @@ const server = http.createServer(async (req, res) => {
   // 而插件侧栏必须在任何情况下都能拿到明确答案。
   if (req.method === 'GET' && req.url.split('?')[0] === '/ping') {
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ ok: true, t: Date.now(), desktopVersion: desktopPackage.version, replyAnnotationsVersion: 2, guidedReadingVersion: 1, onwardReadingVersion: 1, noteReadingVersion: 1 }))
+    res.end(JSON.stringify({ ok: true, t: Date.now(), desktopVersion: desktopPackage.version, replyAnnotationsVersion: 2, guidedReadingVersion: 1, videoRecommendationVersion: 1, onwardReadingVersion: 1, noteReadingVersion: 1 }))
     return
   }
 
@@ -1796,13 +1802,18 @@ const server = http.createServer(async (req, res) => {
     try {
       const store = chatStore()
       const rows = store.db.prepare(
-        "SELECT conv, book_title, MAX(ts) AS lastAt, COUNT(*) AS n FROM messages WHERE role = 'user' AND conv GLOB 'video_*' GROUP BY conv ORDER BY lastAt DESC",
+        "SELECT conv, book_title, MAX(ts) AS lastAt, COUNT(CASE WHEN json_type(payload, '$.videoRecommendation') IS NULL THEN 1 END) AS n FROM messages WHERE role = 'user' AND conv GLOB 'video_*' GROUP BY conv ORDER BY lastAt DESC",
       ).all()
       const latest = store.db.prepare(
         "SELECT id, ts, payload FROM messages WHERE conv = ? AND role = 'assistant' AND status = 'ok' AND payload LIKE '%\"guidedReading\"%' ORDER BY id DESC LIMIT 1",
       )
+      const latestRecommendation = store.db.prepare(`
+        SELECT id, ts, payload FROM messages WHERE conv = ? AND role = 'assistant' AND status = 'ok'
+        AND reply_to = (SELECT id FROM messages WHERE conv = ? AND role = 'user'
+          AND json_type(payload, '$.videoRecommendation') IS NOT NULL ORDER BY id DESC LIMIT 1)
+        AND json_type(payload, '$.videoRecommendation.score') = 'integer' ORDER BY id DESC LIMIT 1`)
       const latestReply = store.db.prepare(
-        "SELECT id FROM messages WHERE conv = ? AND role = 'assistant' AND status = 'ok' AND reply_to IS NOT NULL AND json_type(payload, '$.guidedReading') IS NULL ORDER BY id DESC LIMIT 1",
+        "SELECT id FROM messages WHERE conv = ? AND role = 'assistant' AND status = 'ok' AND reply_to IS NOT NULL AND json_type(payload, '$.guidedReading') IS NULL AND json_type(payload, '$.videoRecommendation') IS NULL ORDER BY id DESC LIMIT 1",
       )
       // 最近一次失败（2026-12 用户实报"这一项点不开"）。一场视频代读可能从头到尾一次都没成功
       //（代读在分段那一步被拒，见 agent/lib/guided-reading.js 的 deliveryError），这时列表行
@@ -1813,38 +1824,55 @@ const server = http.createServer(async (req, res) => {
       )
       // 失败的那条回复能不能重试：它的提问必须还停在 failed。能重试就把失败回复的 id 带回列表，
       // 侧栏据此放「重试」按钮（复用 /chat-retry，正文取提问里已经落库的字幕，不再回原页面）。
-      const questionStatus = store.db.prepare("SELECT status FROM messages WHERE id = ? AND role = 'user'")
+      const questionStatus = store.db.prepare("SELECT status, json_type(payload, '$.videoRecommendation') AS scoring FROM messages WHERE id = ? AND role = 'user'")
       // 还在跑：这场对话里有 status=pending 的消息（agent 处理完才会置 ok/failed）。
       // 侧栏靠它显示「正在代读…」，并在面板重开、切标签页之后仍然看得到进度——
       // 这是服务端事实，不依赖侧栏内存（2026-12 用户实报"过一会儿就不知道有没有在工作"）。
       const pendingStmt = store.db.prepare(
-        "SELECT COUNT(*) AS n, MIN(ts) AS since FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND json_extract(payload, '$.guidedReading.scope') IN ('video', 'note', 'article')",
+        "SELECT COUNT(*) AS n, MIN(ts) AS since, MAX(json_extract(payload, '$.videoRecommendation.scope') = 'video') AS scoring FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND (json_extract(payload, '$.guidedReading.scope') IN ('video', 'note', 'article') OR json_extract(payload, '$.videoRecommendation.scope') = 'video')",
       )
       for (const r of rows) {
         // 归档指令还在队列里：这一项已经在"删除即收口归档"的路上，列表里不再出现
         if (archivingVideoKeys.has(r.conv)) continue
         const pend = pendingStmt.get(r.conv) || {}
+        const recommendationPending = Number(pend.scoring) > 0
         const hit = Number(pend.n) > 0 ? null : latest.get(r.conv) || null
+        const recommendationHit = latestRecommendation.get(r.conv, r.conv) || null
         let meta = {}
         try { meta = hit ? (JSON.parse(hit.payload || '{}').guidedReading || {}) : {} } catch {}
+        let recommendation = null
+        try {
+          const value = recommendationHit ? JSON.parse(recommendationHit.payload || '{}').videoRecommendation : null
+          if (value && Number.isFinite(Number(value.score))) recommendation = {
+            score: Math.max(0, Math.min(100, Number(value.score))),
+            recommended: value.recommended === true,
+            comment: String(value.comment || '').slice(0, 240),
+            chars: Number(value.chars) || 0,
+            url: String(value.url || ''),
+          }
+        } catch {}
         const progress = readingProgress.get(r.conv)
         // 三种状态互斥，列表只能处在其中一种：
         //   · 有 hit   → 点开的是最近一次成功的结果（正在跑的话侧栏会另说"打开的是上一次的"）
         //   · 在跑     → 运行态（pending），等它跑完
         //   · 都没有   → 这次列表项的"失败"：一次成功的结果都没有。只有这种才带 failed，
         //               免得"以前成功过、这次失败"也被标成失败（那样点开明明是有内容的）。
-        const fail = !hit && !(Number(pend.n) > 0) ? (lastFail.get(r.conv) || null) : null
+        const failure = !hit && !Number(pend.n) ? lastFail.get(r.conv) : null
+        const fail = failure && failure.id > (recommendationHit?.id || 0) ? failure : null
         const retryable = !!(fail && Number(fail.reply_to) && questionStatus.get(Number(fail.reply_to))?.status === 'failed')
         videos.push({
           key: r.conv,
           title: String(r.book_title || meta.title || '视频代读'),
           count: Number(r.n) || 0,
-          updatedAt: Number((hit && hit.ts) || r.lastAt) || 0,
+          updatedAt: Number((hit && hit.ts) || (recommendationHit && recommendationHit.ts) || r.lastAt) || 0,
           latestId: (hit && Number(hit.id)) || 0,
+          recommendationId: (recommendationHit && Number(recommendationHit.id)) || 0,
+          recommendation,
           latestReplyId: Number(latestReply.get(r.conv)?.id) || 0,
-          chars: Number(meta.chars) || 0,
-          url: String(meta.url || ''),
+          chars: Number(meta.chars) || Number(recommendation?.chars) || 0,
+          url: String(meta.url || recommendation?.url || ''),
           pending: Number(pend.n) > 0,
+          recommendationPending,
           pendingSince: Number(pend.since) || 0,
           // 逐段进度（可能为空：还在分段、或旧主程序没有这个通道）。只在 pending 时有用。
           progress: Number(pend.n) > 0 && progress && (!progress.turnTs || progress.turnTs === Number(pend.since)) ? progress : null,
@@ -1854,6 +1882,7 @@ const server = http.createServer(async (req, res) => {
             failed: true,
             lastError: String(fail.error || fail.content || '').replace(/^⚠️\s*/, '').slice(0, 200),
             failedAt: Number(fail.ts) || 0,
+            recommendationFailed: !!questionStatus.get(Number(fail.reply_to))?.scoring,
             ...(retryable ? { failedReplyId: Number(fail.id) || 0 } : {}),
           } : {}),
         })
@@ -2927,9 +2956,30 @@ const server = http.createServer(async (req, res) => {
           return
         }
       }
+      if (data.videoRecommendation != null) {
+        if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+        const rec = data.videoRecommendation
+        if (data.guidedReading || !/^video_[A-Za-z0-9_]+$/.test(conversationKey) ||
+            rec.version !== 1 || rec.scope !== 'video' || typeof rec.text !== 'string' || !rec.text.trim() ||
+            rec.text.length > MAX_READING_CHARS) {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: '视频推荐需要完整字幕，最多 ' + MAX_READING_CHARS + ' 个字符。' }))
+          return
+        }
+      }
       const readingAnchors = ['selection', 'onward'].includes(data.guidedReading?.scope) ? normalizeReadingAnchors(data.guidedReading?.anchors) : []
       // 读者这次的目的（可选）：决定带过/亲读的取舍，不进正文；最多 500 字，首尾空白丢掉。
       const readingIntent = typeof data.guidedReading?.intent === 'string' ? data.guidedReading.intent.trim().slice(0, 500) : ''
+      const videoRecommendation = data.videoRecommendation?.version === 1 && data.videoRecommendation.scope === 'video'
+        ? {
+          version: 1, scope: 'video',
+          text: data.videoRecommendation.text,
+          title: String(data.videoRecommendation.title || bookTitle || '视频').slice(0, 300),
+          ...(typeof data.videoRecommendation.intent === 'string' && data.videoRecommendation.intent.trim()
+            ? { intent: data.videoRecommendation.intent.trim().slice(0, 500) } : {}),
+          ...(typeof data.videoRecommendation.sourceUrl === 'string' && /^https?:\/\//i.test(data.videoRecommendation.sourceUrl)
+            ? { sourceUrl: data.videoRecommendation.sourceUrl } : {}),
+        } : null
       const guidedReading = data.guidedReading?.version === 1 && typeof data.guidedReading.input === 'string'
         ? { version: 1, input: data.guidedReading.input,
           ...(data.guidedReading.scope === 'onward' && Number.isSafeInteger(data.guidedReading.chapterUidInt)
@@ -2980,14 +3030,15 @@ const server = http.createServer(async (req, res) => {
           const message = {
             conv: bookId ? baseBookId(bookId) : '_common',
             role: 'user', content: entry.content, ts: entry.timestamp, status: 'pending',
-            payload: replyAnnotations.length || guidedReading ? {
+            payload: replyAnnotations.length || guidedReading || videoRecommendation ? {
               ...(replyAnnotations.length ? { replyAnnotations } : {}),
               ...(guidedReading ? { guidedReading } : {}),
+              ...(videoRecommendation ? { videoRecommendation } : {}),
             } : undefined,
             bookId, bookTitle: bookTitle || '', chapter: chapter || '', chapterUid: chapterUid || '',
             selectedText: selectedText || '', refs: Array.isArray(refs) ? refs : undefined,
           }
-          return ['video', 'note', 'article'].includes(guidedReading?.scope)
+          return videoRecommendation || ['video', 'note', 'article'].includes(guidedReading?.scope)
             ? chatStore().queueVideoReading(message)
             : { id: chatStore().insertMessage(message), ts: entry.timestamp, deletedIds: [] }
         } catch (e) { console.log('[chat] 写库失败: ' + e.message); return null }
@@ -3096,6 +3147,23 @@ const server = http.createServer(async (req, res) => {
       // （视频不算书：节点恒无书名，与自由对话节点同池）再清栈删消息；见 requestVideoArchive。
       // 这里只认 video_ 开头的 key：这个接口不该成为"删任意书对话"的后门。
       const action = String((data && data.action) || '')
+      if (action === 'deep-read') {
+        if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+        const key = String(data.key || '')
+        if (!/^video_[A-Za-z0-9_]+$/.test(key)) { res.writeHead(400); res.end(JSON.stringify({ error: 'bad key' })); return }
+        const ts = Math.max(Date.now(), lastChatTimestamp + 1)
+        const queued = !archivingVideoKeys.has(key) && chatStore().queueDeepVideoReading(key, data.recommendationId, ts)
+        if (!queued) {
+          res.writeHead(409, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: '视频状态已变化，请刷新后查看推荐或代读进度。' }))
+          return
+        }
+        lastChatTimestamp = ts
+        pushSSE('readings-changed', { bookKey: key, refresh: true, deletedIds: queued.deletedIds })
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, questionId: queued.id, timestamp: queued.ts }))
+        return
+      }
       if (action !== 'delete') { res.writeHead(400); res.end(JSON.stringify({ error: 'unknown action' })); return }
       const key = String((data && data.key) || '')
       if (!/^video_[A-Za-z0-9_]+$/.test(key)) { res.writeHead(400); res.end(JSON.stringify({ error: 'bad key' })); return }

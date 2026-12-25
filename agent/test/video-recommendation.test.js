@@ -1,0 +1,104 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { parseVideoRecommendation } from '../lib/video-recommendation.js'
+import vm from 'node:vm'
+import { readFileSync } from 'node:fs'
+import { ChatStore } from '../lib/chat-store.js'
+import { readingRequest } from '../lib/guided-reading.js'
+
+test('视频推荐结果能解析分数、结论和短评', () => {
+  assert.deepEqual(parseVideoRecommendation('推荐度：86\n建议：推荐\n评语：这段内容与你持续关心的理论实践问题直接相关。\n依据：“原始讨论内容”[R1]'), {
+    score: 86, recommended: true, comment: '这段内容与你持续关心的理论实践问题直接相关。',
+  })
+})
+
+test('不猜测缺失的结论，不把超范围分数、核对编号或无依据的回答放上列表', () => {
+  const valid = '推荐度：0\n建议：不推荐\n评语：这期缺少你需要的反例。\n依据：“我想找反例”[R1]'
+  assert.equal(parseVideoRecommendation(valid).recommended, false)
+  for (const invalid of ['-4', '140', '90.1', '1234']) assert.throws(() => parseVideoRecommendation(valid.replace('0', invalid)))
+  for (const invalid of [valid.split('\n依据')[0], valid.replace('建议：不推荐', ''), valid.replace('这期', '[R1]这期')]) {
+    assert.throws(() => parseVideoRecommendation(invalid))
+  }
+})
+
+test('视频推荐消息复用消息轮询入口', () => {
+  const request = readingRequest({ payload: { videoRecommendation: {
+    version: 1, scope: 'video', text: '正文', title: '标题',
+  } } })
+  assert.equal(request.mode, 'recommendation')
+  assert.equal(request.scope, 'video')
+  assert.equal(request.text, '正文')
+})
+
+const receiver = readFileSync(new URL('../../receiver/index.js', import.meta.url), 'utf8')
+function route(start, end) {
+  const from = receiver.indexOf(start)
+  const to = receiver.indexOf(end, from)
+  assert.ok(from > 0 && to > from)
+  return new vm.Script('(() => {' + receiver.slice(from, to) + '})()')
+}
+const submit = route('      // 来自侧栏或共读弹窗的用户消息', "    } else if (url === '/session-stop')")
+const videos = route("  if (req.method === 'GET' && req.url.split('?')[0] === '/video-conversations')", '  // 会意图拓扑图（GET')
+const deepen = route("      if (action === 'deep-read')", "      if (action !== 'delete')")
+
+test('从实际接收代码写入字幕到列表显示，再到手动深读和失败重试', t => {
+  const store = new ChatStore(':memory:')
+  t.after(() => store.close())
+  const conv = 'video_BVtest'
+  const context = vm.createContext({
+    req: { method: 'GET', url: '/video-conversations' }, origin: 'chrome-extension://test',
+    originAllowed: () => true, isExtensionOnly: () => true, chatStore: () => store, MAX_READING_CHARS: 80000,
+    baseBookId: id => id, LEGACY_FREE_KEY: 'legacy', isFreeKey: () => false, normalizeReplyAnnotations: () => [],
+    deletedVideoKeys: new Set(), archivingVideoKeys: new Set(), readingProgress: new Map(),
+    lastChatTimestamp: 0, pushSSE() {}, funnels: { accepted() {}, epoch() {} },
+  })
+  function call(script, data = {}, expected = 200) {
+    let code, body
+    context.data = data
+    context.action = data.action
+    context.res = { writeHead(n) { code = n }, end(text) { body = JSON.parse(text) } }
+    script.runInContext(context)
+    assert.equal(code, expected, JSON.stringify(body))
+    return body
+  }
+  const list = () => call(videos).videos[0]
+  const videoRecommendation = { version: 1, scope: 'video', text: '第一段\n第二段', title: '测试', intent: '反例', sourceUrl: 'https://example.test/1' }
+  const data = { bookId: conv, bookTitle: '测试', content: '视频推荐', videoRecommendation }
+  call(submit, { ...data, guidedReading: {} }, 400)
+  call(submit, { ...data, videoRecommendation: { ...videoRecommendation, text: '' } }, 400)
+  const { id } = call(submit, data)
+  assert.equal(call(submit, data).id, id)
+  assert.equal(list().recommendationPending, true)
+  assert.equal(list().recommendation, null)
+  const deep = { action: 'deep-read', key: conv, recommendationId: id + 1 }
+  call(deepen, deep, 409)
+  const answer = { score: 18, recommended: false, comment: '缺少你关心的反例。', chars: 7 }
+  store.updateMessage(id, { status: 'ok' })
+  const recId = store.insertMessage({ conv, role: 'assistant', ts: 100, replyTo: id, status: 'ok', content: '不推荐',
+    payload: { videoRecommendation: answer } })
+  assert.equal(list().recommendationId, recId)
+  assert.equal(list().recommendation.comment, answer.comment)
+  assert.equal(list().latestId, 0)
+  assert.equal(list().latestReplyId, 0)
+  assert.equal(store.listPending().length, 0)
+  call(deepen, { ...deep, recommendationId: id }, 409)
+  call(deepen, { ...deep, key: 'video_BVother' }, 409)
+  const { questionId } = call(deepen, deep)
+  call(deepen, deep, 409)
+  assert.equal(list().recommendationPending, false)
+  assert.equal(list().pending, true)
+  assert.deepEqual(readingRequest(store.listPending()[0]), { ...videoRecommendation, input: '' })
+  store.updateMessage(questionId, { status: 'failed' })
+  const failed = store.insertMessage({ conv, role: 'assistant', ts: 103, status: 'failed', replyTo: questionId, content: '网络问题' })
+  assert.equal(list().failedReplyId, failed)
+  assert.equal(list().recommendation.score, 18)
+  store.retryFailedReply(failed)
+  store.updateMessage(questionId, { status: 'ok' })
+  const result = store.insertMessage({ conv, role: 'assistant', ts: 104, status: 'ok', replyTo: questionId,
+    content: '代读结果', payload: { guidedReading: { scope: '整个视频', title: '测试' } } })
+  assert.equal(list().latestId, result)
+  assert.equal(list().count, 1)
+  assert.equal(list().recommendationId, recId)
+  call(deepen, deep, 409)
+  assert.equal(store.listPending().length, 0)
+})

@@ -62,7 +62,7 @@ function readCache(file, namespace) {
   return out
 }
 
-export function createGraphVectorSearch({ cacheFile, fetchImpl = fetch, localEmbedding, log = () => {} } = {}) {
+export function createGraphVectorSearch({ cacheFile, readOnly = false, fetchImpl = fetch, localEmbedding, log = () => {} } = {}) {
   let active
   const embed = (state, input) => state.embedding
     ? state.embedding.embed(input)
@@ -97,6 +97,7 @@ export function createGraphVectorSearch({ cacheFile, fetchImpl = fetch, localEmb
       }
     }
     const missing = [...inputs].filter(([hash]) => !state.vectors.has(hash))
+    if (readOnly && missing.length) throw Error(`读者库缺少 ${missing.length} 条检索向量，请先补全读者索引。`)
     if (!missing.length && !state.pending) return { state, entries }
     if (!state.pending && Date.now() >= state.retryAt) {
       state.error = null

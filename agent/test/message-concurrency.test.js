@@ -58,7 +58,7 @@ test('侧栏提交 A 尚未返回时，同一侧栏可提交 B，重复点 A 不
   const queued = []
   const ctx = vm.createContext({
     _videoSending: new Map(), _videoSource: { bvid: 'BVAAA', text: '字幕' }, _videoTabId: null,
-    _backendAlive: true, _guidedReadingSupported: true, RECEIVER: 'http://localhost',
+    _backendAlive: true, _guidedReadingSupported: true, _videoRecommendationSupported: true, RECEIVER: 'http://localhost',
     paintVideoCard() {}, paintVideoHistory() {}, showToast() {}, refreshVideoHistory() {},
     videoPendingInfo() { return null }, videoLabel: src => src.bvid,
     fetch: (_url, options) => new Promise(resolve => queued.push({ ...JSON.parse(options.body), resolve })),
@@ -219,7 +219,7 @@ test('抖音和 B 站视频在语音转写完成前就显示代读进度', async
     let transcribed, request
     const ctx = vm.createContext({
       _videoSending: new Map(), _videoSource: { ...source, tabId: 2, title: '测试视频' },
-      _backendAlive: true, _guidedReadingSupported: true, RECEIVER: 'http://localhost',
+      _backendAlive: true, _guidedReadingSupported: true, _videoRecommendationSupported: true, RECEIVER: 'http://localhost',
       localSpeech: { videoText: () => new Promise(resolve => { transcribed = resolve }) },
       async rememberVideoSourceMeta() {},
       paintVideoCard() {}, showToast() {}, refreshVideoHistory() {},
@@ -239,7 +239,7 @@ test('抖音和 B 站视频在语音转写完成前就显示代读进度', async
     transcribed({ text: '转写字幕' })
     await task
     assert.equal(request.bookId, key)
-    assert.equal(request.guidedReading.text, '转写字幕')
+    assert.equal((request.videoRecommendation || request.guidedReading).text, '转写字幕')
     assert.equal(painted.at(-1)[0].pending, true)
   }
 })

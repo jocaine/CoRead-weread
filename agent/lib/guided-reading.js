@@ -117,6 +117,7 @@ function quoteError(id, detail) {
 }
 
 export function readingRequest(msg) {
+  if (msg?.payload?.videoRecommendation?.version === 1) return { ...msg.payload.videoRecommendation, mode: 'recommendation' }
   if (msg?.payload?.guidedReading?.version === 1) return { ...msg.payload.guidedReading }
   const { question } = splitQuotedQuestion(String(msg?.content || ''), msg?.selectedText)
   const command = text(question).match(/^\/代读(?:\s+([\s\S]*))?$/u)

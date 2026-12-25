@@ -274,6 +274,10 @@ export const AGREEMENT_PREVIEW_CACHE_FILE = path.join(RUNTIME_DIR, 'agreement-pr
 // 读法：node agent/scripts/usage-report.mjs（`agent/package.json` 里没挂，直接跑脚本）。
 export const USAGE_FILE = path.join(RUNTIME_DIR, 'usage.jsonl')
 export const GRAPH_VECTOR_CACHE_FILE = path.join(RUNTIME_DIR, 'graph-vectors.json')
+// 读者库：同一会意节点下，按九个方面保存“从这次讨论了解到用户什么”。
+// 它与会意图分开，避免“讨论了什么”和“读者是谁”争抢同一条检索结果。
+export const READER_INDEX_FILE = path.join(PROFILE_DIR, 'reader-index.json')
+export const READER_VECTOR_CACHE_FILE = path.join(RUNTIME_DIR, 'reader-vectors.json')
 export const TURN_INDEX_CACHE_FILE = path.join(RUNTIME_DIR, 'discussion-turn-index.json')
 
 // ── 浏览器插件的扩展 ID（2026-10：托盘「打开 CoRead 阅读器」用）───────────────
@@ -470,6 +474,7 @@ export function layoutSummary() {
  * 键名故意不带扩展名、不带目录——脚本关心的是"哪份数据"，不是"放在哪一层"。
  */
 export const DATA_FILES = {  'knowledge-graph': GRAPH_FILE,
+  'reader-index': READER_INDEX_FILE,
   'knowledge-graph-fallback': BUILTIN_GRAPH_RESULTS_FILE,
   'knowledge-graph-demo': BUILTIN_GRAPH_DEMO_FILE,
   'knowledge-graph-free': path.join(PROFILE_DIR, 'knowledge-graph.free.json'),
