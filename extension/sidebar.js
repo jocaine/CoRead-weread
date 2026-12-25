@@ -1088,6 +1088,8 @@ async function pingOnce() {
 }
 
 function startPingLoop() {
+  renderNoBookView()                             // 首轮结果回来前先画出连接提示，别让整个侧栏只剩顶栏
+  refreshDot()
   pingOnce()                                     // 立刻探一次，别让灯先灰 5 秒
   if (_pingTimer) clearInterval(_pingTimer)
   _pingTimer = setInterval(pingOnce, 5000)
@@ -2909,7 +2911,8 @@ function renderNoBookView() {
   const noFreeConversation = _freeMode && !_freeKey
   if (view) view.hidden = !showList
   const connection = document.getElementById('nb-connection')
-  if (connection) connection.hidden = _backendAlive !== false
+  // 首轮检查还没返回（null）时也先显示连接提示，别让整个侧栏只剩顶栏。
+  if (connection) connection.hidden = _backendAlive === true
   if (msgs) msgs.style.display = showChat ? '' : 'none'
   // 开场卡归消息区：无书（读书模式下没检测到书）时整格由「无书默认界面」接管，
   // 卡也跟着收起——否则它会在书单下面留着半张，看着像"上一本书的残影"。

@@ -2511,7 +2511,13 @@ color-scheme: light;
       #exit-conversation, #current-book, #manual-banner, #mm-exit-manual, #free-conv-bar,
       #coach-card, #ref-current, #free-refs, #attach-chip, #jump-fab, #jump-tip
     ) { display: none !important; }
-    #nb-connection { gap: 12px; }
+    /* 居中只在放得下时成立：侧栏很矮时 min-height:0 让这格缩进可视区，
+       safe center 退成顶部对齐并可滚动，连接提示不会被居中挤出画面。 */
+    #nb-connection { gap: 12px; min-height: 0; overflow-y: auto; justify-content: safe center; }
+    @media (max-height: 220px) {
+      #nb-connection { padding-top: 10px; padding-bottom: 14px; gap: 6px; }
+      #nb-connection .nb-connection-icon { display: none; }
+    }
     .nb-connection-icon { width: 40px; height: 40px; margin-bottom: 4px; color: var(--co-text-3); }
     #nb-connection .nb-msg-sub { margin-top: 0; line-height: var(--lh-read); }
     .nb-connection-help {
