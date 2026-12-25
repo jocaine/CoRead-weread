@@ -207,7 +207,7 @@ function loadSidebar({ convList = [], rememberedKey = convList[0]?.key || '', cr
   ctx.self = ctx
 
   const src = fs.readFileSync(JS, 'utf8')
-  const expose = '\n;globalThis.__X = { toggleFreeMode, renderFreeConvBar, renderFreeConvList, openFreeConvList, closeFreeConvList, switchFreeConversation, submit, createFreeConversation, loadFreeConversations, freeConvTitle, syncIntro, effectiveBookBase, effectiveBook, isFreeConvKey, consolidateIdleItem, removeConversationBubbles, renderCurrentBook, applyBookFilter, getState: () => ({ privateCount: incognitoConversations.size, freeMode: _freeMode, freeKey: _freeKey, freeConvs: _freeConvs, archived: _freeArchived }) };'
+  const expose = '\n;globalThis.__X = { toggleFreeMode, renderFreeConvBar, renderFreeConvList, openFreeConvList, closeFreeConvList, switchFreeConversation, submit, createFreeConversation, loadFreeConversations, freeConvTitle, syncIntro, renderNoBookView, effectiveBookBase, effectiveBook, isFreeConvKey, consolidateIdleItem, removeConversationBubbles, renderCurrentBook, applyBookFilter, setBackendRaw: (v) => { _backendAlive = v }, getState: () => ({ privateCount: incognitoConversations.size, freeMode: _freeMode, freeKey: _freeKey, freeConvs: _freeConvs, archived: _freeArchived }) };'
   vm.createContext(ctx)
   vm.runInContext(src + expose + '\n_freeKey = ' + JSON.stringify(rememberedKey), ctx, { filename: 'sidebar.js' })
   // 首轮 /ping 在浏览器里很快就会返回；同步装载的测试替身等不到它，先按 pingOk 落定状态。
@@ -630,4 +630,21 @@ test('本机服务恢复后：补拉自由对话清单，连接提示收起，�
   assert.equal(getById('input').disabled, false, '输入框可用')
   assert.ok(calls.filter((c) => c.url.endsWith('/free-conversations')).length > before, '恢复后补拉自由对话清单')
   assert.equal(getById('fc-title').textContent, CONV_A.title, '对话标题已重画')
+})
+
+test('首轮连接检查还没返回：先显示连接提示，不留空白；很矮的侧栏也不把提示挤出画面', () => {
+  const { X, getById } = loadSidebar({ convList: [CONV_A], pingOk: false })
+  X.setBackendRaw(null)
+  X.renderNoBookView()
+  assert.equal(getById('nb-connection').hidden, false, '检查中也要有内容')
+  assert.equal(getById('no-book-view').hidden, true, '书单让位')
+  assert.equal(getById('msgs').style.display, 'none', '消息区让位')
+  assert.equal(getById('footer').hidden, true, '输入区让位')
+
+  const html = fs.readFileSync(HTML, 'utf8')
+  const rule = /#nb-connection \{([^}]*)\}/.exec(html)
+  assert.ok(rule, '#nb-connection 的样式规则在')
+  assert.match(rule[1], /min-height:\s*0/, '可收缩到可视区高度，不能按内容撑出画面')
+  assert.match(rule[1], /overflow-y:\s*auto/, '放不下时能滚动看完整')
+  assert.match(rule[1], /justify-content:\s*safe center/, '放得下才垂直居中，放不下退成顶部对齐')
 })
