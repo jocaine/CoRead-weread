@@ -8,7 +8,7 @@ import { readerOverview } from './reader-overview.js'
 import { readUsage } from './usage-log.js'
 
 // 只供独立调查用，不能 import 常驻进程 index.js，否则会启动普通问答队列。
-export function readerCompletion({ apiBase, apiKey, model }, { fetchImpl = fetch, usage = [], onUsage } = {}) {
+export function readerCompletion({ apiBase, apiKey, model }, { fetchImpl = fetch, usage = [], onUsage, useProviderLimit = false } = {}) {
   return async ({ system, messages, tools, toolChoice, signal }) => {
     const started = Date.now()
     const timeout = AbortSignal.timeout(90_000)
@@ -18,7 +18,8 @@ export function readerCompletion({ apiBase, apiKey, model }, { fetchImpl = fetch
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       body: JSON.stringify({
         model, messages: [{ role: 'system', content: system }, ...messages],
-        tools, tool_choice: toolChoice, max_tokens: 8192,
+        tools, tool_choice: toolChoice,
+        ...(useProviderLimit ? {} : { max_tokens: 8192 }),
         ...(thinking ? { thinking } : { temperature: 0 }),
       }),
     }
@@ -63,7 +64,7 @@ function allHistory(input, index, graph) {
 
 // 由任务选择历史范围。概览和专项共用同一份材料，带问句检索时才加载本地向量。
 export async function runReaderTask(input, { task, selectHistory, historyInput = input, allowDirect = false }, {
-  onReasoning, onChoices, onCall, onUsage, signal, files = paths, embedding = localGraphEmbedding, fetchImpl, indexTrial = false,
+  onReasoning, onChoices, onCall, onUsage, signal, files = paths, embedding = localGraphEmbedding, fetchImpl, indexTrial = false, useProviderLimit = false,
 } = {}) {
   if (typeof input !== 'string' || !input.trim()) throw Error('需要提供问题或任务内容')
   const started = Date.now()
@@ -80,7 +81,7 @@ export async function runReaderTask(input, { task, selectHistory, historyInput =
   const config = resolveApiConfig(process.env, files.API_CONFIG_FILE, files.ENV_FILE)
   if (!isConfigured(config)) throw Error('尚未配置 CoRead 对话模型')
   const usage = []
-  const complete = readerCompletion(config, { usage, fetchImpl, onUsage })
+  const complete = readerCompletion(config, { usage, fetchImpl, onUsage, useProviderLimit })
   const reasoning = []
   const recordReasoning = event => {
     if (!event || typeof event.text !== 'string' || !event.text.trim()) return

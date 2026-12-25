@@ -2980,6 +2980,9 @@ async function main() {
       } catch (e) {
         if (stopped()) return discard()
         const error = String(e.message || e).slice(0, 200)
+        // 重试会清除旧失败记录，仅记录可识别的错误类别，避免把读者原话写入日志。
+        const reason = error.match(/^(模型输出被截断|视频推荐缺少[^。]+|视频推荐字段重复|视频质量评语与读者评语重复|视频推荐的分项、建议或核对依据无效|推荐结论与[^。]+|模型未检索或未引用已核对的提问|对话模型请求失败，HTTP \d+|无法连接对话模型服务)/)?.[1]
+        console.warn('[视频推荐] 请求 ' + msg.id + ' 失败：' + (reason || e.name || '未知错误'))
         appendChatOutput('assistant', '⚠️ 视频推荐未能完成：' + error, key, {
           replyTo: msg.id, requireQuestion: true, status: 'failed', payload: { videoRecommendation: { failed: true } },
         })

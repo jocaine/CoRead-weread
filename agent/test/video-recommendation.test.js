@@ -1,10 +1,28 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { computeRecommendationScore, parseVideoRecommendation } from '../lib/video-recommendation.js'
+import { readerCompletion } from '../lib/ask-reader.js'
 import vm from 'node:vm'
 import { readFileSync } from 'node:fs'
 import { ChatStore } from '../lib/chat-store.js'
 import { readingRequest } from '../lib/guided-reading.js'
+
+test('视频推荐可交给服务商决定输出长度，默认请求不变，服务端截断时不采用残缺结果', async () => {
+  const requests = []
+  const fetchImpl = async (_, options) => {
+    requests.push(JSON.parse(options.body))
+    return Response.json({ choices: [{ finish_reason: requests.length === 3 ? 'length' : 'stop',
+      message: { role: 'assistant', content: '结果' } }] })
+  }
+  const config = { model: 'deepseek-v4-flash' }
+  const request = { messages: [], system: '测试' }
+  const video = readerCompletion(config, { fetchImpl, useProviderLimit: true })
+  await video(request)
+  await readerCompletion(config, { fetchImpl })(request)
+  assert.equal('max_tokens' in requests[0], false)
+  assert.equal(requests[1].max_tokens, 8192)
+  await assert.rejects(video(request), /截断/)
+})
 
 test('视频推荐结果能解析分数、结论和短评', () => {
   assert.deepEqual(parseVideoRecommendation('推荐度：86\n建议：推荐\n评语：这段内容与你持续关心的理论实践问题直接相关。\n依据：“原始讨论内容”[R1]'), {

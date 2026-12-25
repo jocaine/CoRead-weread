@@ -105,6 +105,7 @@ export function parseVideoRecommendation(answer, { requireSeparate = false } = {
 export async function recommendVideo({ title, text, intent, conversation, onCall, signal } = {}) {
   const result = await askReader(recommendationPrompt(String(title || '视频'), String(text || ''), String(intent || '')), {
     allowDirect: false,
+    useProviderLimit: true, // 思考与评语共用输出空间，由服务端决定单次输出上限。
     signal,
     onCall,
     onUsage: info => recordUsage({ kind: 'video-recommendation', conv: conversation, stream: false, ...info }),
