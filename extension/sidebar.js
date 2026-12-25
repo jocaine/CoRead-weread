@@ -4317,7 +4317,16 @@ async function startVideoReading() {
       row.preparing = '正在转写视频声音…'
       paintVideoHistory()
       paintVideoCard()
-      const result = await localSpeech.videoText(src.tabId || sourceTabId, src.url, key)
+      const result = await localSpeech.videoText(src.tabId || sourceTabId, src.url, key, {
+        confirmCloud: seconds => showConfirm('转写这段长视频？',
+          '约 ' + Math.ceil(seconds / 60) + ' 分钟的音频将分段发送给云端服务，按时长计费。' +
+          '可在「模型 API 配置 → 语音识别」改用本地模型。', { okText: '继续转写' }),
+        progress(done, total) {
+          row.preparing = '已转写 ' + fmtDuration(done) + (total ? ' / ' + fmtDuration(total) : '')
+          paintVideoHistory()
+          paintVideoCard()
+        },
+      })
       // 这里只认转写结果还在不在，不认侧栏当前展示的是不是这条源：切走标签页时
       // refreshVideoEntry 会把 _videoSource 清成 null / 换成新对象，但这次转写仍然有效。
       if (!result) return

@@ -1,5 +1,19 @@
 # 第三方来源
 
+## mediabunny（视频音轨流式读取）
+
+- 来源：npm `mediabunny`
+- 版本：**1.66.8**
+- 许可证：MPL-2.0，许可证全文在 `vendor/mediabunny-LICENSE.txt`
+- 构建自 npm（软件包仓库）发布的 1.66.8 版，源码可从 `https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.8.tgz` 取得。未修改上游源码。
+- 重建时将下面一行保存为 `entry.js`，在装有上述版本和 esbuild 0.25.12（打包工具）的目录执行 `esbuild --bundle entry.js --format=esm --minify --outfile=mediabunny-mp4.mjs`。当前文件实测 **198,144 字节**。
+
+```js
+export { AudioBufferSink, BlobSource, Input, MP4, UrlSource } from 'mediabunny';
+```
+
+`video-stream-transcriber.js` 通过它按需读取 B 站和抖音视频里的声音。浏览器解出音频，每 110 秒交给语音识别。网络读取配置的 8 MiB（8,388,608 字节）只指读取缓存，整个扩展还需要内存处理声音。
+
 ## pdfjs-dist（阅读器）
 
 - 来源：npm `pdfjs-dist`

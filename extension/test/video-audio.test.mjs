@@ -65,7 +65,7 @@ test('B 站字幕不可用时返回可转写信息，并优先返回 AAC 高码�
   ])
 })
 
-test('B 站无字幕且超过 30 分钟时直接说明无法转写，不把卡片做成可转写入口', async () => {
+test('B 站无字幕且超过 30 分钟时仍返回可转写信息', async () => {
   const call = load(url => {
     if (url.includes('/x/web-interface/nav')) return nav
     if (url.includes('/x/web-interface/view')) return view(1801)
@@ -75,8 +75,8 @@ test('B 站无字幕且超过 30 分钟时直接说明无法转写，不把卡�
   })
   const result = await call({ action: 'coreadVideoTranscript', video: { bvid: 'BVfallback', p: 1 } })
   assert.equal(result.ok, false)
-  assert.equal(result.code, 'too-long')
-  assert.match(result.error, /超过 30 分钟/)
+  assert.equal(result.fallback, true)
+  assert.equal(result.duration, 1801)
 })
 
 test('B 站播放接口没有音轨时如实报错', async () => {

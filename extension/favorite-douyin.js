@@ -182,13 +182,11 @@ async function pageMedia(id, kind) {
     // 扩展更新前已打开的页面里可能是旧版页面桥，旧版不会收集图文，无法拿来读图。
     if (kind === 'note' && media.kind !== 'note') return { error: '这条链接没有返回图文内容，请刷新图文页后重试' }
     if (kind === 'video' && media.kind && media.kind !== 'video') return { error: '这条链接打开的是图文，不是视频' }
-    if (kind === 'video' && media.duration > 1800) return { error: '这个视频超过 30 分钟' }
     return media
   }
   if (kind === 'note') return null
   const video = [...document.querySelectorAll('video')].find(el => el.readyState && el.getClientRects().length)
   if (!video) return null
-  if (video.duration > 1800) return { error: '这个视频超过 30 分钟' }
   const address = [video.currentSrc, video.src, ...[...video.querySelectorAll('source')].map(el => el.src)]
     .find(url => url.startsWith('https://'))
   if (!address) return null

@@ -25,7 +25,7 @@
  * 字幕拿不到时（没登录 / UP 主没传 / AI 字幕还在生成 / 字幕文件为空或取不到），侧栏会
  *   改走语音转写：这里提供 coreadVideoAudio，从 /x/player/wbi/playurl 的 DASH 音轨
  *   里取可直接下载的音频地址（优先 AAC），交给扩展下载、解码。音轨也按当前分 P 的时长
- *   校验归属，超过 30 分钟或取不到音轨都如实报错。
+ *   校验归属，取不到音轨时如实报错。
  *
  * 验证方式：打开任意 B 站视频页 → 让侧栏取一次字幕（点页面胶囊或打开侧栏）→
  *   F12 → Console 过滤 "[CoRead video]"。也可以从扩展内部发消息
@@ -480,8 +480,6 @@
         }
       } catch (e) {
         if (!e || !SUBTITLE_FALLBACK_CODES.has(e.code)) throw e
-        // 超过 30 分钟的音频不识别；如实说明，不把卡片做成一个点了才报错的入口。
-        if (duration > 1800) throw fail('too-long', '这个视频没有可用字幕，且超过 30 分钟，无法用语音转写')
         return {
           ok: false,
           ...meta,
@@ -503,7 +501,6 @@
     if (inflight.has(key)) return inflight.get(key)
     const job = (async () => {
       const { cid, duration, meta } = await videoInfo(v)
-      if (duration > 1800) throw fail('too-long', '这个视频超过 30 分钟，无法用语音转写')
       const data = await fetchPlayurl(v, cid)
       const dash = data.dash || {}
       // 风控降级时可能把别支视频的播放地址糊弄回来：时长对不上就整份拒掉。
@@ -511,7 +508,6 @@
       if (dashDuration && duration && Math.abs(dashDuration - duration) > 3) {
         throw fail('mismatch', 'B 站返回的音轨不属于当前视频，已拒绝；请重试')
       }
-      if (dashDuration > 1800) throw fail('too-long', '这个视频超过 30 分钟，无法用语音转写')
       const tracks = pickAudio(dash)
       if (!tracks.length) throw fail('no-audio', 'B 站没有给这支视频提供可直接读取的音轨，无法用语音转写')
       const addresses = []

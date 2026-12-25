@@ -1,7 +1,8 @@
 /* global RECEIVER, showToast */
 const localSpeech = (() => {
-  const maxDuration = 1800
-  const maxMediaBytes = 128 * 1024 * 1024
+  // 视频转写按 110 秒分段上传，时长不再由语音接口的单次上限限制。
+  // 仅整文件兼容路径设 512 MiB 上限，避免异常地址把扩展内存拖垮。
+  const maxMediaBytes = 512 * 1024 * 1024
   // 只有抖音和 B 站的视频会走语音转写。下载地址来自各自播放接口，
   // 这里仍限定媒体站域名，避免把任意地址当成音轨去下载。
   // B 站的 PCDN 域名会轮换；追不上时播放接口还会给出 *.bilivideo.com 的备用地址。
@@ -48,12 +49,20 @@ const localSpeech = (() => {
 
   async function cachedVideo(key, load) {
     if (videoJobs.has(key)) return videoJobs.get(key)
-    const job = (async () => {
+    const run = async () => {
       const saved = await transcriptCache(key)
       if (saved) return saved
       const transcript = await load()
-      return transcript ? transcriptCache(key, transcript) : null
-    })().finally(() => videoJobs.delete(key))
+      if (!transcript) return null
+      const complete = await transcriptCache(key, transcript)
+      if (globalThis.indexedDB) {
+        try { await (await import('./video-transcript-parts.js')).forgetParts(key) } catch {}
+      }
+      return complete
+    }
+    // 同一视频被侧栏和收藏队列同时打开时，只转写一次。
+    const job = (globalThis.navigator?.locks
+      ? navigator.locks.request('coread-video-' + key, run) : run()).finally(() => videoJobs.delete(key))
     videoJobs.set(key, job)
     return job
   }
@@ -71,8 +80,8 @@ const localSpeech = (() => {
     return response.json()
   }
 
-  async function prepare() {
-    const status = await request('status')
+  async function prepare(status = null) {
+    status ??= await request('status')
     if (status.ready) return true
     if (typeof window !== 'undefined' && typeof window.CoreadOpenSpeechRecognition === 'function') {
       window.CoreadOpenSpeechRecognition()
@@ -81,8 +90,8 @@ const localSpeech = (() => {
     return false
   }
 
-  async function transcribe(media) {
-    if (media.byteLength > maxMediaBytes) throw Error('媒体文件超过 128 MiB。')
+  async function decodeRecording(media) {
+    if (media.byteLength > maxMediaBytes) throw Error('媒体文件超过 512 MiB。')
     const context = new AudioContext()
     let audio
     try {
@@ -92,7 +101,7 @@ const localSpeech = (() => {
     } finally {
       await context.close()
     }
-    if (!audio.duration || audio.duration > maxDuration) throw Error('可识别 30 分钟以内的音频。')
+    if (!audio.duration) throw Error('这段音频没有可识别的时长。')
     const mono = new OfflineAudioContext(1, Math.ceil(audio.duration * 16000), 16000)
     const source = mono.createBufferSource()
     source.buffer = audio
@@ -103,12 +112,16 @@ const localSpeech = (() => {
     for (let i = 0; i < samples.length; i++) {
       pcm.setInt16(i * 2, Math.round(Math.max(-1, Math.min(1, samples[i])) * 32767), true)
     }
-    const result = await request('transcribe', pcm.buffer, 'application/octet-stream')
+    return pcm.buffer
+  }
+
+  async function transcribe(media) {
+    const result = await request('transcribe', await decodeRecording(media), 'application/octet-stream')
     if (!result.text) throw Error('这段音频里没有识别到人声。')
     return result
   }
 
-  async function downloadVideo(address, site) {
+  async function prepareVideoAddress(address, site) {
     const label = site === 'bilibili' ? 'B 站' : '抖音'
     const url = new URL(address)
     // B 站 PCDN 的音频地址自带端口（实测 8082 / 4483），所以只对抖音要求默认端口。
@@ -119,6 +132,11 @@ const localSpeech = (() => {
     }
     const prepared = await chrome.runtime.sendMessage({ action: 'coreadPrepareVideoDownload', site })
     if (!prepared?.ok) throw Error('下载来源信息未能设置，请重新加载 CoRead 扩展。' + (prepared?.error || ''))
+    return { label, url }
+  }
+
+  async function downloadVideo(address, site) {
+    const { label, url } = await prepareVideoAddress(address, site)
     let response
     try {
       response = await fetch(url, { credentials: 'omit', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(90_000) })
@@ -131,7 +149,7 @@ const localSpeech = (() => {
       await response.body?.cancel()
       if (response.status !== 200) throw Error(label + '媒体下载失败：HTTP ' + response.status + '（服务器返回的状态编号）。')
       if (!response.body) throw Error(label + '媒体下载未返回文件内容。')
-      throw Error(label + '媒体文件大小为 ' + declaredBytes + ' 字节，超过 134217728 字节（128 MiB）限制。')
+      throw Error(label + '媒体文件大小为 ' + declaredBytes + ' 字节，超过 536870912 字节（512 MiB）限制。')
     }
     const reader = response.body.getReader()
     const chunks = []
@@ -141,7 +159,7 @@ const localSpeech = (() => {
         const { value, done } = await reader.read()
         if (done) break
         length += value.length
-        if (length > maxMediaBytes) throw Error(label + '媒体文件超过 128 MiB。')
+        if (length > maxMediaBytes) throw Error(label + '媒体文件超过 512 MiB。')
         chunks.push(value)
       }
       return await new Blob(chunks).arrayBuffer()
@@ -150,12 +168,12 @@ const localSpeech = (() => {
     }
   }
 
-  async function videoText(tabId, url, key) {
-    return cachedVideo(key, () => readVideoText(tabId, url, key))
+  async function videoText(tabId, url, key, options = {}) {
+    return cachedVideo(key, () => readVideoText(tabId, url, key, options))
   }
 
-  async function readVideoText(tabId, url, key) {
-    if (/^video_BV/.test(key)) return readBiliVideoText(tabId, url, key)
+  async function readVideoText(tabId, url, key, options) {
+    if (/^video_BV/.test(key)) return readBiliVideoText(tabId, url, key, options)
     const id = key.match(/^video_dy_(\d{15,25})$/)?.[1]
     const [entry] = await chrome.scripting.executeScript({
       target: { tabId }, args: [url, id],
@@ -177,17 +195,14 @@ const localSpeech = (() => {
       if (!result?.media) throw Error(result?.error || '抖音的播放页和独立视频页都未返回可读取的音频。')
       media = result.media
     }
-    if (media.duration > maxDuration) throw Error('这个视频超过 30 分钟。')
-    if (!await prepare()) return null
-    return { ...await transcribeAddresses(media, 'douyin'), title: media.title, cover: media.cover || '',
-      duration: Number(media.duration) || 0 }
+    return transcribeAddresses(media, 'douyin', key, options)
   }
 
   /**
    * B 站视频没有可用字幕时走这里：向当前视频页要播放接口里的独立音轨，
    * 再交给和抖音同一条下载、解码、识别流程。
    */
-  async function readBiliVideoText(tabId, url, key) {
+  async function readBiliVideoText(tabId, url, key, options) {
     const match = key.match(/^video_(BV[0-9A-Za-z]+)(?:_p([1-9]\d*))?$/)
     if (!match) throw Error('B 站视频编号无效')
     const bvid = match[1]
@@ -203,18 +218,68 @@ const localSpeech = (() => {
     if (!media?.ok || !Array.isArray(media.addresses) || !media.addresses.length) {
       throw Error(media?.error || 'B 站没有给这支视频提供可直接读取的音轨。')
     }
-    if (Number(media.duration) > maxDuration) throw Error('这个视频超过 30 分钟。')
-    if (!await prepare()) return null
-    return { ...await transcribeAddresses(media, 'bilibili'), title: media.title, cover: media.cover || '',
-      duration: Number(media.duration) || 0 }
+    return transcribeAddresses(media, 'bilibili', key, options)
   }
 
-  async function transcribeAddresses(media, site) {
+  async function transcribeAddresses(media, site, key, options) {
+    const status = await request('status')
+    if (!status.ready) {
+      if (!options) throw Error('请先在「模型 API 配置」的语音识别页准备好识别方式（DeepSeek API 或本地模型）')
+      await prepare(status)
+      return null
+    }
+    const duration = Number(media.duration) || 0
+    const provider = status.provider === 'local' ? 'local' : 'deepseek'
+    const legacy = !status.videoChunkSeconds
+    if (legacy && duration > 1800) throw Error('长视频转写需要更新并重启 CoRead 主程序。')
+    if (duration > 1800 && provider !== 'local' && options?.confirmCloud &&
+        !await options.confirmCloud(duration)) return null
+
+    let resume
+    if (!legacy && globalThis.indexedDB) {
+      const { videoParts } = await import('./video-transcript-parts.js')
+      resume = await videoParts(key, provider)
+    }
     const addresses = new Set([...(media.addresses || []), media.address])
     const errors = new Set()
+    const info = { title: media.title, cover: media.cover || '', duration }
     for (const address of addresses) {
       if (!address?.startsWith('https://')) continue
-      try { return await transcribe(await downloadVideo(address, site)) } catch (failure) { errors.add(failure.message) }
+      const texts = []
+      const segments = []
+      let started = false
+      const onChunk = async (buffer, start) => {
+        started = true
+        const send = () => request('video-chunk/' + provider, buffer, 'application/octet-stream')
+        const result = await (resume ? resume(buffer, start, send) : send())
+        if (result.text) texts.push(result.text)
+        for (const segment of result.segments || []) {
+          segments.push({ ...segment, start: segment.start + start, end: segment.end + start })
+        }
+        options?.progress?.(start + buffer.byteLength / 32000, duration)
+      }
+      try {
+        if (legacy || typeof AudioDecoder === 'undefined') {
+          const mediaBytes = await downloadVideo(address, site)
+          if (legacy) {
+            started = true
+            return { ...info, ...await transcribe(mediaBytes) }
+          }
+          const pcm = await decodeRecording(mediaBytes)
+          const size = 110 * 32000
+          for (let i = 0; i < pcm.byteLength; i += size) await onChunk(pcm.slice(i, i + size), i / 32000)
+        } else {
+          const { url } = await prepareVideoAddress(address, site)
+          const { transcribeVideoUrl } = await import('./video-stream-transcriber.js')
+          await transcribeVideoUrl(url.toString(), { onChunk, expectedDuration: duration })
+        }
+        if (!texts.length) throw Error('这段音频里没有识别到人声。')
+        return { ...info, text: texts.join('\n'), segments }
+      } catch (failure) {
+        // 识别开始后换另一个音源可能重复计费。只在第一段之前自动换地址。
+        if (started) throw failure
+        errors.add(failure.message.replace(/https?:\/\/\S+/g, '媒体地址'))
+      }
     }
     throw Error(errors.size ? [...errors].join('；') : '暂未取得这条视频的音频地址，请刷新视频后重试')
   }
@@ -328,8 +393,7 @@ const localSpeech = (() => {
     return cachedVideo(key, async () => {
       const site = videoSiteOfKey(key)
       if (!site) throw Error('无法识别视频来源')
-      if (!(await request('status')).ready) throw Error('请先在「模型 API 配置」的语音识别页准备好识别方式（DeepSeek API 或本地模型）')
-      return { ...await transcribeAddresses(media, site), title: media.title }
+      return transcribeAddresses(media, site, key)
     })
   }
 

@@ -7,7 +7,7 @@ test('下载失败分别报告服务器状态、声明大小和空内容，多�
   let cancelled = 0
   const responses = [
     { status: 403, body: { cancel: async () => { cancelled++ } }, headers: { get: () => '10' } },
-    { status: 200, body: { cancel: async () => { cancelled++ } }, headers: { get: () => '134217729' } },
+    { status: 200, body: { cancel: async () => { cancelled++ } }, headers: { get: () => '536870913' } },
     { status: 200, body: null, headers: { get: () => null } },
   ]
   const context = vm.createContext({
@@ -28,7 +28,7 @@ test('下载失败分别报告服务器状态、声明大小和空内容，多�
   await assert.rejects(speech.transcribeVideo({ addresses: [1, 2, 3].map(n => 'https://test.douyinvod.com/' + n) },
     'video_dy_7699690218581364965'), error => {
     assert.match(error.message, /HTTP 403/)
-    assert.match(error.message, /134217729 字节/)
+    assert.match(error.message, /536870913 字节/)
     assert.match(error.message, /未返回文件内容/)
     return true
   })
