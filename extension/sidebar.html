@@ -3152,6 +3152,45 @@ color-scheme: light;
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .nv-item:has(.nv-recommendation) {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      row-gap: 8px;
+    }
+    .nv-recommendation {
+      grid-column: 1 / -1;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 3px 8px;
+      min-width: 0;
+      font-size: 12px;
+      line-height: 1.35;
+    }
+    .nv-recommendation-head { font-weight: 600; }
+    .nv-recommendation-head.recommend { color: var(--co-accent-text); }
+    .nv-recommendation-head.reject { color: var(--co-text-3); }
+    .nv-recommendation-comment {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      color: var(--co-text-2);
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.55;
+    }
+    .nv-deep {
+      grid-column: 2;
+      grid-row: 1;
+      align-self: center;
+      border: 0;
+      background: transparent;
+      color: var(--co-accent-text);
+      cursor: pointer;
+      font-size: 12px;
+      padding: 2px 0;
+      white-space: nowrap;
+    }
+    .nv-deep:disabled { color: var(--co-text-4); cursor: default; }
     .nb-web-desc { font-size: 12px; color: var(--co-text-3); line-height: 24px; margin-top: 8px; }
     .nb-web-act {
       margin-top: 8px;

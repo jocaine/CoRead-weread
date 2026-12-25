@@ -1012,6 +1012,7 @@ try { document.getElementById('rc-del-btn').innerHTML = ICON_TRASH } catch {}
 let _replyAnnotationsSupported = false
 let _onwardSupported = false
 let _guidedReadingSupported = false
+let _videoRecommendationSupported = false
 let _noteReadingSupported = false
 let _backendAlive = false   // 轮询结果：接收端答不答得上来（决定能不能发送）
 let _sseOpen = false        // SSE 连接：回复能不能实时推过来（决定灯够不够绿）
@@ -1064,6 +1065,7 @@ async function pingOnce() {
     _replyAnnotationsSupported = r.ok && info?.replyAnnotationsVersion === 2
     _onwardSupported = r.ok && info?.onwardReadingVersion === 1
     _guidedReadingSupported = r.ok && info?.guidedReadingVersion === 1
+    _videoRecommendationSupported = r.ok && info?.videoRecommendationVersion === 1
     _noteReadingSupported = r.ok && info?.noteReadingVersion === 1
     setBackendAlive(r.ok)
   } catch {
@@ -3634,7 +3636,7 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
       : failed
         ? '这次代读失败了' + (String(v.lastError || '').trim() ? '：' + String(v.lastError).trim().slice(0, 80) : '')
           + '（打开原页面可重新发起代读）'
-        : (unreadResult ? '代读结果尚未浏览' : v.latestId ? '打开最近一次代读结果' : '这份代读还没有结果')
+        : (unreadResult ? '代读结果尚未浏览' : v.latestId ? '打开最近一次代读结果' : v.recommendation ? '点「深度代读」继续' : '这份代读还没有结果')
     // 缩略图（4:3）：有封面用封面；没有（或加载失败）**直接写"暂无封面"**——
     // 用户明确否掉了"看起来像正在加载"的两版（色块+首字、渐变+播放键）。
     const thumb = document.createElement('span')
@@ -3697,14 +3699,16 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
       meta.classList.add('pending')
       const sec = Math.max(0, Math.round((Date.now() - Number(v.pendingSince || Date.now())) / 1000))
       const progress = v.progress && Number(v.progress.total) > 0 ? v.progress : null
-      metaText.textContent = progress
-        ? '● ' + readingProgressLabel(progress) + (sec >= 60 ? `（${Math.floor(sec / 60)} 分钟）` : '')
-        : '● 正在代读…' + (sec >= 3 ? ` 已 ${sec} 秒` : '')
+      metaText.textContent = v.recommendationPending
+        ? '● 正在获取推荐度…' + (sec >= 3 ? ` 已 ${sec} 秒` : '')
+        : progress
+          ? '● ' + readingProgressLabel(progress) + (sec >= 60 ? `（${Math.floor(sec / 60)} 分钟）` : '')
+          : '● 正在代读…' + (sec >= 3 ? ` 已 ${sec} 秒` : '')
     } else if (failed) {
       // 一次都没成功的行（2026-12）：和运行态一样用"●"占住元信息行，但换成失败的字和色。
       // 不写作者/字数——那是"读完了"的信息，摆在失败旁边会让人以为只是打不开内容。
       meta.classList.add('failed')
-      metaText.textContent = '● 代读失败' + (fmtBookDate(v.failedAt || v.updatedAt) ? ' · ' + fmtBookDate(v.failedAt || v.updatedAt) : '')
+      metaText.textContent = (v.recommendationFailed ? '● 推荐失败' : '● 代读失败') + (fmtBookDate(v.failedAt || v.updatedAt) ? ' · ' + fmtBookDate(v.failedAt || v.updatedAt) : '')
     } else {
       metaText.textContent = [
         owner,
@@ -3735,7 +3739,7 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
       retryBtn.type = 'button'
       retryBtn.className = 'nv-retry'
       retryBtn.textContent = '重试'
-      retryBtn.title = '用已保存的正文重新代读，不用回原页面'
+      retryBtn.title = v.recommendationFailed ? '使用已保存的字幕重新获取推荐度' : '用已保存的正文重新代读，不用回原页面'
       retryBtn.addEventListener('click', (e) => { e.stopPropagation(); retryVideoReading(v, retryBtn) })
       meta.append(retryBtn)
     }
@@ -3743,6 +3747,28 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
     if (!v.favoritePhase && !_videoSending.has(v.key)) meta.append(del)
     main.append(title, meta)
     row.append(thumbWrap, main)
+    const recommendation = v.recommendation
+    if (recommendation && Number.isFinite(recommendation.score)) {
+      const rec = document.createElement('div')
+      rec.className = 'nv-recommendation'
+      const head = document.createElement('span')
+      head.className = recommendation.recommended ? 'nv-recommendation-head recommend' : 'nv-recommendation-head reject'
+      head.textContent = `AI 推荐度 ${recommendation.score}/100 · ${recommendation.recommended ? '推荐' : '不推荐'}`
+      const comment = document.createElement('span')
+      comment.className = 'nv-recommendation-comment'
+      comment.textContent = recommendation.comment
+      rec.append(head, comment)
+      if (!failed) {
+        const deep = document.createElement('button')
+        deep.type = 'button'
+        deep.className = 'nv-deep'
+        deep.textContent = v.pending ? '正在深度代读…' : v.latestId > v.recommendationId ? '查看代读' : '深度代读'
+        deep.disabled = !!v.pending
+        deep.addEventListener('click', event => { event.stopPropagation(); void startDeepVideoReading(v) })
+        rec.append(deep)
+      }
+      row.append(rec)
+    }
     listEl.appendChild(row)
   }
   if (revealNewReading) listEl.scrollTop = 0
@@ -3937,7 +3963,10 @@ function paintVideoCard() {
   // 这支视频正在代读（服务端 pending）→ 按钮变成"正在代读…"且不可点：
   // 用户实报"点完不知道有没有在工作"，所以运行态要一直挂在入口上。
   const key = videoConversationKey(src)
-  const running = !!(key && videoPendingInfo(key)?.pending)
+  const pendingInfo = key && videoPendingInfo(key)
+  const running = !!pendingInfo?.pending
+  const recommendationPending = !!pendingInfo?.recommendationPending
+  const recommendation = pendingInfo?.recommendation
   const preparing = _videoSending.get(key)?.preparing
   if (purpose && !isArticle && src.kind !== 'note') {
     // 同一视频的进度刷新不动正在输入的文字；换视频或换分集不带走上次的问题。
@@ -3945,10 +3974,11 @@ function paintVideoCard() {
       purpose.dataset.key = key
       purpose.value = ''
     }
-    purpose.hidden = !key || !!preparing || running
+    purpose.hidden = !key || !!preparing || running || !!recommendation
   }
   act.hidden = false
-  act.textContent = preparing || (running ? '正在代读…'
+  act.textContent = preparing || (recommendationPending ? '正在获取推荐度…' : running ? '正在代读…'
+      : recommendation ? (pendingInfo.failed ? '重试深度代读' : pendingInfo.latestId > pendingInfo.recommendationId ? '查看代读' : '深度代读')
       : src.kind === 'article' ? '代读这篇图文'
         : src.kind === 'note' ? (src.site === 'douyin' ? '代读这篇图文' : '代读整条笔记') : '代读整个视频')
   act.disabled = !!preparing || running
@@ -4273,6 +4303,10 @@ async function startVideoReading() {
     if (!_guidedReadingSupported || (isNote && !_noteReadingSupported)) {
       throw Error('请先从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用代读。')
     }
+    const recommendationMode = !isArticle && !isNote
+    if (recommendationMode && !_videoRecommendationSupported) {
+      throw Error('当前主程序还不支持视频推荐，请更新并重启 CoRead 后重试。')
+    }
     if (needsAsr) {
       row.preparing = '正在转写视频声音…'
       paintVideoHistory()
@@ -4345,26 +4379,21 @@ async function startVideoReading() {
       }
     }
     const title = videoLabel(src)
-    Object.assign(row, { title, cover: src.cover, preparing: '正在提交代读…' })
+    Object.assign(row, { title, cover: src.cover, preparing: recommendationMode ? '正在获取推荐度…' : '正在提交代读…' })
     paintVideoHistory()
     paintVideoCard()
     const resp = await fetch(`${RECEIVER}/chat`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        content: (isArticle || isDouyinNote ? '图文代读' : isNote ? '笔记代读' : '视频代读') + '\n\n' + title,
+        content: (recommendationMode ? '视频推荐' : (isArticle || isDouyinNote ? '图文代读' : isNote ? '笔记代读' : '视频代读')) + '\n\n' + title,
         bookId: key,
         bookTitle: title,
-        // B 站图文没有现成字幕，整篇正文由主程序按链接取（这份能力本来就在 reading-source 里）。
-        guidedReading: isArticle
+        [recommendationMode ? 'videoRecommendation' : 'guidedReading']: isArticle
           ? { version: 1, input: src.url, scope: 'article', sourceUrl: src.url }
           : {
-            version: 1,
-            input: '',
-            // 正文由扩展侧取好传进来：主程序不抓网页（视频页抓不到字幕）
-            scope: isNote ? 'note' : 'video',
+            version: 1, input: '', scope: isNote ? 'note' : 'video',
             ...(intent ? { intent } : {}),
-            text: src.text,
-            title,
+            text: src.text, title,
             sourceUrl: src.douyinId
               ? 'https://www.douyin.com/' + (isNote ? 'note/' : 'video/') + src.douyinId
               : src.url,
@@ -4374,7 +4403,7 @@ async function startVideoReading() {
     const receipt = await resp.json().catch(() => null)
     if (!resp.ok) throw Error(receipt?.error || `请求失败（HTTP ${resp.status}）`)
     if (intent && purposeField.dataset.key === key && purposeField.value.trim() === intent) purposeField.value = ''
-    Object.assign(row, { preparing: '', pending: true, pendingSince: receipt?.timestamp || Date.now() })
+    Object.assign(row, { preparing: '', pending: true, recommendationPending: recommendationMode, pendingSince: receipt?.timestamp || Date.now() })
     refreshVideoHistory()
   } catch (e) {
     showToast(String((e && e.message) || '代读未能提交，请重试。'), true)
@@ -4406,6 +4435,7 @@ async function retryVideoReading(item, button) {
     Object.assign(item, {
       pending: true,
       pendingSince: Number(result.timestamp) || Date.now(),
+      recommendationPending: !!item.recommendationFailed,
       failed: false,
       lastError: '',
     })
@@ -4417,7 +4447,37 @@ async function retryVideoReading(item, button) {
     showToast(String((e && e.message) || '重试未提交，请稍后再试。'), true)
   }
 }
-document.getElementById('nb-video-act')?.addEventListener('click', () => startVideoReading())
+
+async function startDeepVideoReading(item) {
+  const { key, recommendationId, latestId } = item
+  if (!key || item.pending || _videoSending.has(key) || videoPendingInfo(key)?.pending) return
+  if (latestId > recommendationId) return openVideoReadingResult(latestId, item.title)
+  if (item.failed) return retryVideoReading(item)
+  const row = { ...item, preparing: '正在提交深度代读…' }
+  _videoSending.set(key, row)
+  try {
+    paintVideoHistory()
+    paintVideoCard()
+    const response = await fetch(RECEIVER + '/video-conversations', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'deep-read', key, recommendationId }),
+    })
+    const result = await response.json().catch(() => null)
+    if (!response.ok || !result?.ok) throw Error(result?.error || '深度代读未提交，请稍后重试。')
+    Object.assign(row, { preparing: '', pending: true, pendingSince: result.timestamp })
+  } catch (e) {
+    showToast(String(e.message || '深度代读未提交，请稍后重试。'), true)
+  } finally {
+    if (!row.pending) _videoSending.delete(key)
+    void refreshVideoHistory()
+  }
+}
+document.getElementById('nb-video-act')?.addEventListener('click', () => {
+  const key = videoConversationKey(_videoSource)
+  const item = key && videoPendingInfo(key)
+  if (item?.recommendation) void startDeepVideoReading(item)
+  else void startVideoReading()
+})
 document.getElementById('speech-mic')?.addEventListener('click', event => {
   startVoiceInput()
 })
