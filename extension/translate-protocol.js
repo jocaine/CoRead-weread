@@ -15,6 +15,22 @@ export const TRANSLATE_CHAT_PATH = '/translate/chat'
 export const TRANSLATE_STATUS_PATH = '/translate/status'
 
 /**
+ * 翻译/识图请求的等待上限（2026-12-24）。
+ *
+ * 普通翻译/识图 60 秒够用；「精译」不关思考，2500 字左右的原文实测要 36–60 秒以上
+ * （2026-12-24 用户现场：2559 字精译跑满 60 秒被本机服务按超时掐断，重试 36.6 秒成功）。
+ * 思考 token 和答案共用输出额度，输入越长越慢，所以精译单独放到 180 秒。
+ *
+ * 分成两个时限是因为两者只该在自己的路上生效：普通翻译不该因为上游卡死陪等 3 分钟，
+ * 精译也不该被普通翻译的 60 秒误杀。扩展比本机服务多等 GRACE 毫秒，避免本机服务
+ * 还没来得及报超时，扩展先放弃。
+ */
+export const TRANSLATE_CHAT_TIMEOUT_MS = 60_000
+export const PRECISE_TRANSLATE_CHAT_TIMEOUT_MS = 180_000
+export const TRANSLATE_CHAT_MAX_TIMEOUT_MS = 300_000
+export const TRANSLATE_CHAT_TIMEOUT_GRACE_MS = 15_000
+
+/**
  * 向本机服务报到一次（POST /hello），把**扩展 ID** 交给它。
  *
  * 为什么需要：托盘右键的「打开 CoRead 阅读器」要打开 chrome-extension://<ID>/reader.html，

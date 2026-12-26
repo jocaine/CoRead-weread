@@ -29,7 +29,10 @@ import {
   RETRY_PROMPT,
   RETRY_RECOGNIZE_PROMPT,
   STORE_KEYS,
+  PRECISE_TRANSLATE_CHAT_TIMEOUT_MS,
   TRANSLATE_CHAT_PATH,
+  TRANSLATE_CHAT_TIMEOUT_GRACE_MS,
+  TRANSLATE_CHAT_TIMEOUT_MS,
   TRANSLATE_STATUS_PATH,
   TRANSLATE_SYSTEM_PROMPT,
   TRANSLATE_SYSTEM_PROMPT_OCR,
@@ -46,8 +49,11 @@ import {
   relocateSnippet,
 } from './translate-protocol.js'
 
-/** 等本机服务回话的时限：本机服务自己给上游 60 秒，这里必须比它长。 */
-const RECEIVER_CHAT_TIMEOUT_MS = 75_000
+/**
+ * 等本机服务回话的时限 = 请求里带给本机服务的上游时限 + 宽限。
+ * 本机服务按同一份 `timeoutMs` 计时；这里必须比它长，否则会先于本机服务放弃
+ * （精译现在给上游 180 秒，这里等 195 秒；普通翻译仍是 60 + 15 秒）。
+ */
 /** 旧版把含 API Key 的整份配置缓存在扩展本地；现在不再需要，启动时清掉遗留副本。 */
 const LEGACY_CONFIG_KEY = 'stConfig'
 const MAX_TEXT_CHARS = 6000
@@ -378,9 +384,9 @@ async function getTranslateStatus() {
  * 返回 { ok:true, status, body } = 本机服务已拿到上游的 HTTP 响应（成功与否看 status）；
  * 返回 { ok:false, error } = 本机服务没跑、请求被拒、或根本没连上上游。
  */
-async function postTranslateChat(payload) {
+async function postTranslateChat(payload, timeoutMs = TRANSLATE_CHAT_TIMEOUT_MS) {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), RECEIVER_CHAT_TIMEOUT_MS)
+  const timer = setTimeout(() => controller.abort(), timeoutMs + TRANSLATE_CHAT_TIMEOUT_GRACE_MS)
   let resp
   try {
     resp = await fetch(RECEIVER_URL + TRANSLATE_CHAT_PATH, {
@@ -429,7 +435,10 @@ let jsonModeRejected = false
  *   的实测里，关思考对难句会**不稳定**（同一段两次跑出一对一错）；false 时省略 thinking
  *   字段，模型会先推一遍再答，短段约 5 秒、1900 字长段约 25 秒。只有「精译」传 false。
  */
-async function chat({ content, system = '', maxTokens = 8192, jsonMode = true, noThinking = true }) {
+async function chat({
+  content, system = '', maxTokens = 8192, jsonMode = true, noThinking = true,
+  timeoutMs = TRANSLATE_CHAT_TIMEOUT_MS,
+}) {
   // 降级顺序见 translate-protocol.js 的 planChatAttempts（纯函数、有单测）：
   // 第一发按调用方的要求（精译要的就是 noThinking:false = 不传 thinking 字段）；
   // 本来关着思考的，才需要第二发去试"开思考"。
@@ -440,7 +449,10 @@ async function chat({ content, system = '', maxTokens = 8192, jsonMode = true, n
   let okAt = -1
   for (let i = 0; i < attempts.length; i++) {
     const opt = attempts[i]
-    resp = await postTranslateChat({ content, system, maxTokens, jsonMode: opt.jsonMode, noThinking: opt.noThinking })
+    resp = await postTranslateChat(
+      { content, system, maxTokens, jsonMode: opt.jsonMode, noThinking: opt.noThinking, timeoutMs },
+      timeoutMs,
+    )
     if (!resp.ok) return resp
     body = resp.body
     if (resp.status >= 200 && resp.status < 300) { okAt = i; break }
@@ -576,6 +588,8 @@ async function translateText(msg) {
 
   const fromOcr = typeof msg?.fromOcr === 'boolean' ? msg.fromOcr : msg?.source === 'retranslate'
   const precise = msg?.precise === true
+  // 精译不关思考，长段实测会超过普通翻译的 60 秒上限（2026-12-24），单独放宽。
+  const timeoutMs = precise ? PRECISE_TRANSLATE_CHAT_TIMEOUT_MS : TRANSLATE_CHAT_TIMEOUT_MS
   const system = fromOcr ? TRANSLATE_SYSTEM_PROMPT_OCR : TRANSLATE_SYSTEM_PROMPT
   const content = buildTranslateContent({ text, bookTitle: msg?.bookTitle })
   const r = await chat({
@@ -583,6 +597,7 @@ async function translateText(msg) {
     system,
     noThinking: !precise,
     maxTokens: precise ? PRECISE_MAX_TOKENS : 8192,
+    timeoutMs,
   })
   if (!r.ok) return r
   try {
@@ -597,6 +612,7 @@ async function translateText(msg) {
     system: system + '\n上一次没有按格式返回。这次只输出那一个 JSON 对象，不要任何解释、前缀或代码块。',
     noThinking: !precise,
     maxTokens: precise ? PRECISE_MAX_TOKENS : 8192,
+    timeoutMs,
   })
   if (retry.ok) {
     try {
