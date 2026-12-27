@@ -4893,6 +4893,34 @@ function bfBookCardHtml(book) {
   '</article>'
 }
 
+/** 结果分组键：Z-Library 按命中的镜像源分（book.mirror），其他书源按书源分。 */
+function bfGroupOf(book) {
+  if (book && book.source === 'zlib' && book.mirror) {
+    return { key: 'zlib:' + book.mirror, label: 'Z-Library · 镜像 ' + book.mirror }
+  }
+  return { key: 'source:' + String((book && book.source) || ''), label: bfSourceLabel(book) }
+}
+
+/** 结果列表：带镜像源信息时按镜像源分组（组内保持原顺序）；没有镜像信息时保持原来的平铺卡片。 */
+function bfListHtml(books) {
+  const hasMirror = books.some(book => book && book.source === 'zlib' && book.mirror)
+  if (!hasMirror) return '<div class="bf-list" role="list">' + books.map(bfBookCardHtml).join('') + '</div>'
+  const groups = []
+  const byKey = new Map()
+  for (const book of books) {
+    const g = bfGroupOf(book)
+    let group = byKey.get(g.key)
+    if (!group) { group = { label: g.label, books: [] }; byKey.set(g.key, group); groups.push(group) }
+    group.books.push(book)
+  }
+  return '<div class="bf-list bf-list-grouped">' + groups.map(group =>
+    '<section class="bf-group" aria-label="' + escAttr(group.label) + '">' +
+      '<h4 class="bf-group-title">' + esc(group.label) + '</h4>' +
+      '<div class="bf-group-list" role="list">' + group.books.map(bfBookCardHtml).join('') + '</div>' +
+    '</section>'
+  ).join('') + '</div>'
+}
+
 function bfPageItems(current, total) {
   if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1)
   const items = [1]
@@ -4965,7 +4993,7 @@ function renderBookFinderResults() {
     ? '第 ' + _bookFinderPage + ' 页 · 本页 ' + books.length + ' 本'
     : books.length + ' 本'
   root.innerHTML = '<p class="bf-count" role="status">' + countText + '</p>' +
-    '<div class="bf-list" role="list">' + books.map(bfBookCardHtml).join('') + '</div>' + pagerHtml
+    bfListHtml(books) + pagerHtml
 }
 
 function renderBookFinderScreen() {
@@ -5163,6 +5191,37 @@ function closeBookFinder() {
   document.getElementById('nb-find-btn')?.focus()
 }
 
+// Z-Library 登录态：浏览器在某个 Z-Library 站点登录后，把账号 Cookie 交给后端（后端会记住）。
+// 这里只负责「去哪些域名找登录 Cookie」，所以范围比下载用的 6 个镜像宽（用户可能在官方主站登录）；
+// 对应的 host_permissions 在 manifest.json 里。只取账号相关的 4 个 Cookie 名，不把整站 Cookie 交出去。
+const BF_ZLIB_AUTH_DOMAINS = [
+  'fuckanthropic.ru', 'z-lib.by', 'zlib.ch', 'zlib.re', 'z-lib.rest', 'intl.su',
+  'z-library.sk', 'z-lib.sk', '1lib.sk', 'z-lib.fm', 'z-lib.gd', 'z-library.qa',
+  'z-library.im', 'z-library.gy', 'z-library.website', 'zlib.li', '101su.ru',
+  'z-lib.gl', 'go-to-library.sk', 'welib.gl', 'library-access.sk',
+]
+const BF_ZLIB_AUTH_COOKIE_RE = /^(remix_userid|remix_userkey|zlibrary_session|remind_me)$/
+async function bfReadZlibAuthCookies() {
+  const api = (typeof chrome !== 'undefined' && chrome && chrome.cookies && typeof chrome.cookies.getAll === 'function') ? chrome.cookies : null
+  if (!api) return []
+  // 按 cookie 的域分组：同一个名字在不同域上可能一组是新的、一组是旧的，不能混在一起覆盖。
+  const groups = new Map()
+  for (const domain of BF_ZLIB_AUTH_DOMAINS) {
+    let list = []
+    try { list = await api.getAll({ domain }) } catch { list = [] }
+    for (const cookie of (Array.isArray(list) ? list : [])) {
+      const name = String((cookie && cookie.name) || '')
+      const value = String((cookie && cookie.value) || '')
+      if (!BF_ZLIB_AUTH_COOKIE_RE.test(name) || !value) continue
+      const scope = String((cookie && cookie.domain) || domain).replace(/^\./, '').toLowerCase()
+      if (!scope) continue
+      if (!groups.has(scope)) groups.set(scope, {})
+      groups.get(scope)[name] = value
+    }
+  }
+  return [...groups].map(([domain, cookies]) => ({ domain, cookies }))
+}
+
 async function importBookFinderBook(bookId) {
   const books = (_bookFinderData && Array.isArray(_bookFinderData.books)) ? _bookFinderData.books : []
   const book = books.find(item => String(item.id) === String(bookId || ''))
@@ -5173,9 +5232,13 @@ async function importBookFinderBook(bookId) {
   try {
     const downloads = Array.isArray(book.downloads) ? book.downloads : []
     const download = downloads.find(item => item && item.url)
+    const zlibAuth = book.source === 'zlib' ? await bfReadZlibAuthCookies() : []
+    const payload = { source: book.source, id: book.id, title: book.title || '', downloadUrl: (download && download.url) || '' }
+    // Z-Library 的导入总是带 zlibAuth（没有就是空数组）：后端据此区分「新版扩展查过但没找到」和「旧版扩展没查」。
+    if (book.source === 'zlib') payload.zlibAuth = zlibAuth
     const response = await fetch(RECEIVER + '/book-finder/import', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source: book.source, id: book.id, title: book.title || '', downloadUrl: (download && download.url) || '' }),
+      body: JSON.stringify(payload),
     })
     const data = await response.json().catch(() => null)
     if (!response.ok || !data || data.ok === false) throw Error((data && data.error) || '导入没有完成，请稍后再试。')
