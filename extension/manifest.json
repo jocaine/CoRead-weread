@@ -119,7 +119,7 @@
   },
   "web_accessible_resources": [
     {
-      "resources": ["reader-appearance.js", "guided-reading.html", "guided-reading.css", "guided-reading-page.js", "guided-reading-model.js", "reading-delete.js", "reading-source-units.js", "reading-source-preview.js", "onward-handoff-model.js", "onward-handoff-view.js", "source-popover-position.js"],
+      "resources": ["reader-appearance.js", "guided-reading.html", "guided-reading.css", "guided-reading-page.js", "guided-reading-model.js", "reading-delete.js", "reading-source-preview.js", "onward-handoff-view.js", "shared/guided-reading-model.js", "shared/onward-handoff-model.js", "shared/reading-source-preview.js", "shared/source-popover-position.js"],
       "matches": ["https://weread.qq.com/*", "https://www.marxists.org/*", "https://www.bilibili.com/*"]
     },
     {
