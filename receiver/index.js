@@ -28,7 +28,8 @@ import {
   searchAllSources, listSourcesForUi, saveCustomSourcesRaw, loadCustomSources,
   resolveCustomDownload, isAllowedGutenbergDownload, fetchImportBytes, findPresetSource,
 } from '../agent/lib/book-sources.js'  // 找书：书源注册表（内置书格/古腾堡 + data\\config\\book-sources.json 自定义书源）
-import { isZlibDownloadUrl, fetchZlibDownloadBytes } from '../agent/lib/zlib.js'  // 找书：Z-Library 镜像搜索/下载（下载需自动过浏览器检查）
+import { isZlibDownloadUrl, fetchZlibDownloadBytes, hasZlibAuthCookies, normalizeZlibAuthCandidates, checkZlibAuth } from '../agent/lib/zlib.js'  // 找书：Z-Library 镜像搜索/下载（下载需自动过浏览器检查）
+import { loadZlibAuth, saveZlibAuth } from '../agent/lib/zlib-auth.js'  // 找书：记住浏览器里登录 Z-Library 后的账号 Cookie
 import { readRules, writeRules, MAX_RULES, handleCommand as handleAgreement, isLegacyProse, AGREEMENT_PREVIEW_QUESTION, agreementFingerprint } from '../agent/lib/agreement.js'
 import { localEmbeddingStatus } from '../agent/lib/local-embedding.js'
 import { MAX_CANDIDATES } from '../agent/lib/graph-vector-search.js'
@@ -57,6 +58,10 @@ import { normalizeReplyAnnotations } from '../agent/lib/reply-annotations.js'
 import { getReadingDocument, changeReadingNote, listReadingSummaries, manageReading, readingConversationAnnotation } from '../agent/lib/guided-reading-document.js'
 import { normalizeReadingAnchors } from '../extension/shared/guided-reading-model.js'
 import { syncVideoMeta, syncVideoViewed } from '../agent/lib/video-meta.js'
+
+// 启动即读回上次记住的 Z-Library 登录态（没有文件 = 匿名下载，没问题）。
+const _zlibAuth = loadZlibAuth()
+if (_zlibAuth.ok) console.log('[找书] 已读回 Z-Library 登录态（' + _zlibAuth.names.join('、') + '）')
 
 function readingSummary(message) {
   const r = message.payload?.guidedReading
@@ -2573,6 +2578,39 @@ const server = http.createServer(async (req, res) => {
           if (!isZlibDownloadUrl(downloadUrl)) {
             reply(400, { ok: false, error: 'Z-Library 下载地址不合法。' }); return
           }
+          // 扩展若带来浏览器里已登录 Z-Library 的账号 Cookie，先记住（落盘 + 立即对后续请求生效）。
+          // 新版扩展总会带 zlibAuth（没找到就是 []）；没有这个字段说明请求来自旧版扩展。
+          if (data && data.zlibAuth && typeof data.zlibAuth === 'object') {
+            try {
+              const candidates = normalizeZlibAuthCandidates(data.zlibAuth)
+              if (!candidates.length) {
+                console.log('[找书] Z-Library 导入：扩展查过登录态但没找到账号 Cookie（来源 ' + (origin || '?') + '）')
+              } else {
+                // 扩展按域送来多组候选：用 Z-Library 的当前用户接口验证哪组真的登录着，避免旧域名的过期 Cookie 覆盖新的。
+                const host = new URL(downloadUrl).hostname.toLowerCase()
+                let chosen = null
+                let anyChecked = false
+                for (const group of candidates) {
+                  const check = await checkZlibAuth(group.cookies, host)
+                  if (check.checked) anyChecked = true
+                  if (check.ok) { chosen = group; break }
+                  console.log('[找书] Z-Library 登录态候选 domain=' + (group.domain || '?') + '：' + (check.checked ? '校验无效' : '校验接口不可用') + (check.error ? '（' + check.error + '）' : ''))
+                }
+                // 校验接口不可用（网络/反爬）时不能把 Cookie 丢掉：先用第一组，让下载流程自己试。
+                if (!chosen && !anyChecked) chosen = candidates[0]
+                if (chosen) {
+                  const savedAuth = saveZlibAuth(chosen.cookies)
+                  if (savedAuth.ok) console.log('[找书] 已记住 Z-Library 登录态（' + savedAuth.names.join('、') + '；domain=' + (chosen.domain || '?') + '；来源 ' + (origin || '?') + '）')
+                } else {
+                  console.log('[找书] Z-Library 登录态全部校验无效（' + candidates.length + ' 组：' + candidates.map(item => item.domain || '?').join('、') + '）；请在运行 CoRead 的同一个浏览器里登录 Z-Library')
+                }
+              }
+            } catch (error) {
+              console.log('[找书] 保存 Z-Library 登录态失败：' + String((error && error.message) || error))
+            }
+          } else {
+            console.log('[找书] Z-Library 导入：请求里没有 zlibAuth，扩展是旧版或侧栏没重新打开（来源 ' + (origin || '?') + '）')
+          }
           preloaded = await fetchZlibDownloadBytes(downloadUrl)
           nameBase = title || '未命名'
         } else if (sourceId === 'gutenberg-zh') {
@@ -2607,8 +2645,13 @@ const server = http.createServer(async (req, res) => {
         console.log(`[找书] 已导入书库《${name}》${(bytes.length / 1048576).toFixed(1)}MB (${format})`)
         reply(200, { ok: true, hash, bookId: READER_BOOK_PREFIX + hash, name, format, size: bytes.length })
       } catch (e) {
-        console.log('  [找书] 导入失败：' + String((e && e.message) || e))
-        reply(400, { ok: false, error: String((e && e.message) || e) })
+        const errText = String((e && e.message) || e)
+        console.log('  [找书] 导入失败：' + errText)
+        let replyText = errText
+        if (String((data && data.source) || '').trim() === 'zlib' && !hasZlibAuthCookies() && /额度已用完/.test(errText)) {
+          replyText += '（未检测到登录态：请在运行 CoRead 插件的同一个浏览器里登录 Z-Library 镜像后重试）'
+        }
+        reply(400, { ok: false, error: replyText })
       }
       return
 

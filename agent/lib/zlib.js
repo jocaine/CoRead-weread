@@ -9,9 +9,13 @@
 //       extension="epub" filesize="2.09 MB" year="..." language="..." ...>，书卡内
 //       <div slot="title">、<div slot="author">；download 是可直接下载的相对地址。
 // 下载：GET <mirror>/dl/TOKEN → 302 到 cdl.ncdn.ec 的公开 CDN → 电子书文件（实测匿名可用）。
-// 匿名每日大概 5 次额度；用完后返回的不是文件（HTML 提示），由调用方报错提示。
+// 匿名下载额度按 IP 计（所有镜像共用同一套后端）≈ 5 次/日；用完后返回的不是文件（HTML 提示）。
+// 同一本书的 /dl/TOKEN 在各镜像间通用，所以下载时当前镜像失败/额度提示会自动并发试其余镜像
+// （每镜像独立会话；若连续几个镜像都报额度用完就提前结束，不再逐个等超时）。
 //
-// 镜像会换域名：候选列表下面维护，先并发试通一个；下载地址只接受这些镜像主机 + /dl/TOKEN。
+// 镜像会换域名：候选列表下面维护，先试当前镜像，失败再并发试其余候选；
+// 每本书记为它命中的镜像（mirror 字段），界面按镜像源分组显示；
+// 下载地址只接受这些镜像主机 + /dl/TOKEN。
 
 import { createHash } from 'crypto'
 import { publicReadingUrl } from './reading-source.js'
@@ -28,6 +32,91 @@ export const ZLIB_MIRROR_HOSTS = new Set(ZLIB_MIRRORS.map(base => new URL(base).
 export const ZLIB_MAX_BYTES = 300 * 1024 * 1024
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 CoRead/2.0'
 const CHALLENGE_CACHE = new Map()
+
+// 已登录 Z-Library 的账号 Cookie（由浏览器扩展从已登录的镜像页读取后交给后端保存）。
+// 核心凭证是 remix_userid + remix_userkey；少数镜像用 zlibrary_session / remind_me。
+// 只发给 ZLIB_MIRROR_HOSTS 里的镜像（不发 CDN），不写日志。
+const AUTH_COOKIE_RE = /^(remix_userid|remix_userkey|zlibrary_session|remind_me)$/i
+let authCookies = new Map()
+
+/** 从对象 {name:value} 或 [{name,value}] 数组里挑出账号相关 Cookie。 */
+function pickAuthCookies(input) {
+  const next = new Map()
+  const add = (rawName, rawValue) => {
+    if (next.size >= 8) return
+    const name = String(rawName || '').trim()
+    if (!AUTH_COOKIE_RE.test(name)) return
+    const value = String(rawValue == null ? '' : rawValue).replace(/[\r\n;]/g, '').trim()
+    if (!value) return
+    next.set(name, value.slice(0, 2048))
+  }
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (!item) continue
+      if (typeof item === 'string') { const i = item.indexOf('='); if (i > 0) add(item.slice(0, i), item.slice(i + 1)) }
+      else add(item.name, item.value)
+    }
+  } else if (input && typeof input === 'object') {
+    for (const [name, value] of Object.entries(input)) add(name, value)
+  }
+  return next
+}
+
+/** 设置登录态 Cookie（对象 {name:value} 或 [{name,value}] 数组）。返回实际收下的 Cookie 名。 */
+export function setZlibAuthCookies(input) {
+  const next = pickAuthCookies(input)
+  // 没有任何可识别的账号 Cookie 时保留原有登录态（避免清空/误传把已记住的丢掉）。
+  if (!next.size) return []
+  authCookies = next
+  return [...next.keys()]
+}
+
+export function clearZlibAuthCookies() { authCookies = new Map() }
+export function getZlibAuthCookies() { return Object.fromEntries(authCookies) }
+export function hasZlibAuthCookies() { return authCookies.size > 0 }
+
+/** 把扩展送来的候选登录 Cookie 规整成 [{domain, cookies:{name:value}}]。
+ *  新版扩展按域名分组（同一名字在不同域可能有新有旧，不能简单合并覆盖）；也兼容旧的对象/数组。 */
+export function normalizeZlibAuthCandidates(input) {
+  if (Array.isArray(input) && input.some(item => item && typeof item === 'object' && item.cookies && typeof item.cookies === 'object')) {
+    const out = []
+    const seen = new Set()
+    for (const item of input) {
+      if (!item || typeof item !== 'object' || !item.cookies || typeof item.cookies !== 'object') continue
+      const map = pickAuthCookies(item.cookies)
+      if (!map.size) continue
+      const domain = String(item.domain || '').trim().toLowerCase().slice(0, 100)
+      const key = domain + '|' + [...map.entries()].map(([k, v]) => k + '=' + v).join('&')
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({ domain, cookies: Object.fromEntries(map) })
+    }
+    return out
+  }
+  const map = pickAuthCookies(input)
+  return map.size ? [{ domain: '', cookies: Object.fromEntries(map) }] : []
+}
+
+/** 拿候选 Cookie 去问 Z-Library 的「当前用户」接口，确认这组登录态是不是真的有效。
+ *  返回 { ok, checked }：checked=false 表示接口没给出可判定的 JSON（网络/反爬），不代表凭证无效。 */
+export async function checkZlibAuth(cookies, host, { fetchImpl = globalThis.fetch, timeoutMs = 8000 } = {}) {
+  const map = pickAuthCookies(cookies)
+  if (!map.size || !host || typeof fetchImpl !== 'function') return { ok: false, checked: false }
+  try {
+    const res = await fetchImpl('https://' + String(host) + '/eapi/user/profile', {
+      headers: { 'User-Agent': UA, Accept: 'application/json', Cookie: cookieHeader(map) },
+      signal: AbortSignal.timeout(Math.max(1, Number(timeoutMs) || 8000)),
+    })
+    const text = await res.text()
+    let json = null
+    try { json = JSON.parse(text) } catch {}
+    if (!json || typeof json !== 'object') return { ok: false, checked: false }
+    const ok = json.success === 1 || json.success === true || !!(json.user && typeof json.user === 'object')
+    return { ok, checked: true, ...(ok && json.user && json.user.id != null ? { userId: json.user.id } : {}), ...(json.error ? { error: String(json.error).slice(0, 80) } : {}) }
+  } catch {
+    return { ok: false, checked: false }
+  }
+}
 
 export function makeZlibSession() {
   return { base: '', jar: new Map(), verifiedAt: 0 }
@@ -116,6 +205,9 @@ function decodeAttr(attrs, name) {
 /** 解析 Z-Library 搜索结果页里的 <z-bookcard>。 */
 export function parseZlibSearch(html, pageUrl, { limit = 4 } = {}) {
   const pageSize = Math.min(20, Math.max(1, Math.trunc(Number(limit) || 4)))
+  // 命中的镜像主机（结果页最终地址）：每条书都带上，界面按镜像源分组。
+  let mirror = ''
+  try { mirror = new URL(pageUrl).hostname.toLowerCase() } catch {}
   const out = []
   const seen = new Set()
   for (const m of String(html || '').matchAll(/<z-bookcard\b([^>]*)>([\s\S]*?)<\/z-bookcard>/gi)) {
@@ -143,7 +235,7 @@ export function parseZlibSearch(html, pageUrl, { limit = 4 } = {}) {
     const formats = ext ? [ext.toUpperCase()] : []
     const importable = ['epub', 'pdf', 'mobi'].includes(ext)
     out.push({
-      source: 'zlib', sourceLabel: 'Z-Library',
+      source: 'zlib', sourceLabel: 'Z-Library', mirror,
       id: 'zlib:' + token, rawId: token,
       title: title.slice(0, 200),
       author: author.slice(0, 120),
@@ -181,7 +273,12 @@ async function rawRequest(session, url, { fetchImpl, signal, timeoutMs, accept, 
     'Accept-Language': 'zh-CN,zh;q=0.9',
     Accept: accept || 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
   }
-  if (withCookies && session.jar.size) headers.Cookie = cookieHeader(session.jar)
+  if (withCookies) {
+    // 已保存的账号 Cookie + 本次会话（挑战 c_token 等）。会话里的同名值更新时以会话为准。
+    const merged = new Map(authCookies)
+    for (const [k, v] of session.jar) merged.set(k, v)
+    if (merged.size) headers.Cookie = cookieHeader(merged)
+  }
   let response
   try {
     response = await fetchImpl(url, { redirect: 'manual', headers, signal: combined })
@@ -258,25 +355,106 @@ export async function searchZlibBooks(query, { limit = 4, page = 1, fetchImpl = 
   session.base = winner.session.base
   session.jar = winner.session.jar
   session.verifiedAt = winner.session.verifiedAt
-  return { books: winner.books, next: winner.next, totalPages: winner.totalPages }
+  let mirror = ''
+  try { mirror = new URL(winner.session.base).hostname.toLowerCase() } catch {}
+  return { books: winner.books, next: winner.next, totalPages: winner.totalPages, mirror }
 }
 
-/** 服务端下载 Z-Library 的 /dl/TOKEN：自动过验证并跟随 302 到公开 CDN，返回文件字节。 */
-export async function fetchZlibDownloadBytes(downloadUrl, { fetchImpl = globalThis.fetch, signal, timeoutMs = 60000, session = defaultSession, maxBytes = ZLIB_MAX_BYTES } = {}) {
+/** 服务端下载 Z-Library 的 /dl/TOKEN：自动过验证并跟随 302 到公开 CDN，返回文件字节。
+ *  当前镜像返回额度提示/失败时，拿同一 token 并发试其余候选镜像（每个镜像用全新 Cookie 会话）；
+ *  镜像只是入口，额度按 IP 共用——所以连续 3 个镜像都报额度用完就提前结束，
+ *  并发上限 4、单个备选镜像最多等 12 秒、备选阶段总预算 24 秒，避免“正在导入”卡几分钟。 */
+export async function fetchZlibDownloadBytes(downloadUrl, { fetchImpl = globalThis.fetch, signal, timeoutMs = 60000, session = defaultSession, maxBytes = ZLIB_MAX_BYTES, mirrors = ZLIB_MIRRORS } = {}) {
   if (!isZlibDownloadUrl(downloadUrl)) throw Error('Z-Library 下载地址不合法。')
   if (typeof fetchImpl !== 'function') throw Error('当前环境没有可用的联网功能。')
-  const host = new URL(downloadUrl).hostname.toLowerCase()
-  if (session.base && new URL(session.base).hostname.toLowerCase() !== host) {
-    // 换镜像了：Cookie 本来就是各镜像自己的，清掉重新过验证即可。
-    session.jar = new Map()
-    session.base = new URL(downloadUrl).origin
+  const first = new URL(downloadUrl)
+  const token = first.pathname.split('/').pop()
+  const candidates = [first.href]
+  for (const base of (Array.isArray(mirrors) ? mirrors : [])) {
+    try {
+      const origin = new URL(base).origin
+      if (origin === first.origin) continue
+      const candidate = new URL('/dl/' + token, origin).href
+      if (!candidates.includes(candidate)) candidates.push(candidate)
+    } catch {}
   }
-  const page = await fetchWithChallenge(session, downloadUrl, { fetchImpl, signal, timeoutMs, accept: 'application/octet-stream,*/*', withCookies: true, maxBytes })
-  if (page.status < 200 || page.status >= 300) throw Error('Z-Library 下载失败（HTTP ' + page.status + '）。')
-  const type = String(page.headers.get('content-type') || '').toLowerCase()
-  if (type.includes('text/html')) {
-    // 匿名每日额度用完/需要登录时，镜像会重定向到说明页而不是文件。
-    throw Error('Z-Library 这次没有给出电子书文件：可能今日匿名下载额度已用完，请明天再试或登录 Z-Library 账号。')
+  const ac = new AbortController()
+  const onOuterAbort = () => ac.abort()
+  if (signal) {
+    if (signal.aborted) ac.abort()
+    else signal.addEventListener('abort', onOuterAbort, { once: true })
   }
-  return { bytes: page.buf, finalUrl: page.url }
+  const adopt = local => {
+    session.base = local.base
+    session.jar = local.jar
+    session.verifiedAt = Date.now()
+  }
+  // 每个镜像各自一份 Cookie（挑战解和登录态都分域名），不能拿上一个镜像的会话去发。
+  const attempt = async (candidate, ms) => {
+    const local = makeZlibSession()
+    local.base = new URL(candidate).origin
+    try {
+      const page = await fetchWithChallenge(local, candidate, { fetchImpl, signal: ac.signal, timeoutMs: ms, accept: 'application/octet-stream,*/*', withCookies: true, maxBytes })
+      const type = String(page.headers.get('content-type') || '').toLowerCase()
+      if (page.status >= 200 && page.status < 300 && !type.includes('text/html')) {
+        return { ok: true, bytes: page.buf, finalUrl: page.url, mirror: new URL(local.base).hostname.toLowerCase(), session: local }
+      }
+      // 匿名每日额度用完/需要登录时，镜像会重定向到说明页（text/html）而不是文件。
+      return { ok: false, quota: type.includes('text/html'), error: Error('Z-Library 下载失败（HTTP ' + page.status + '）。') }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      return { ok: false, quota: false, error }
+    }
+  }
+  const quotaError = () => Error('Z-Library 这次没有给出电子书文件：可能今日匿名下载额度已用完（额度按 IP 计，换镜像不会增加），请明天再试或登录 Z-Library 账号。')
+  try {
+    if (signal?.aborted) throw Error('Z-Library 下载已取消。')
+    // 先试结果自带的镜像；它成功就结束，不打包打扰其他镜像。
+    const primary = await attempt(candidates[0], timeoutMs)
+    if (primary.ok) {
+      adopt(primary.session)
+      return { bytes: primary.bytes, finalUrl: primary.finalUrl, mirror: primary.mirror }
+    }
+    let quotaHits = primary.quota ? 1 : 0
+    let lastError = primary.error
+    const fallback = candidates.slice(1)
+    if (fallback.length) {
+      // 备选镜像并发试：上限 4 个，单个最多 12 秒，总预算 24 秒；连续 3 个报额度用完就提前结束。
+      let cursor = 0
+      let winner = null
+      const deadline = Date.now() + 24000
+      const timer = setTimeout(() => ac.abort(), 24000)
+      try {
+        const worker = async () => {
+          for (;;) {
+            if (ac.signal.aborted || winner) return
+            if (Date.now() > deadline) return
+            const index = cursor++
+            if (index >= fallback.length) return
+            const result = await attempt(fallback[index], Math.min(12000, timeoutMs))
+            if (result.ok) {
+              if (!winner) { winner = result; ac.abort() }
+              return
+            }
+            if (result.quota) {
+              quotaHits++
+              if (quotaHits >= 3) ac.abort()
+            }
+            if (result.error) lastError = result.error
+          }
+        }
+        await Promise.all(Array.from({ length: Math.min(4, fallback.length) }, () => worker()))
+      } finally {
+        clearTimeout(timer)
+      }
+      if (winner) {
+        adopt(winner.session)
+        return { bytes: winner.bytes, finalUrl: winner.finalUrl, mirror: winner.mirror }
+      }
+    }
+    if (quotaHits > 0) throw quotaError()
+    throw lastError || Error('Z-Library 这次没有响应。')
+  } finally {
+    signal?.removeEventListener?.('abort', onOuterAbort)
+  }
 }
