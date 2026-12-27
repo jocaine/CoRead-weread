@@ -12,6 +12,8 @@
 import { verifyReleaseSignature, signatureUrlFor } from './release-verify.js'
 
 const releaseBase = 'https://coread-real.oss-cn-beijing.aliyuncs.com/releases/'
+const releaseHost = 'coread-real.oss-cn-beijing.aliyuncs.com'
+const releaseHeaderRuleId = 1724010
 const versionPattern = /^\d+\.\d+\.\d+$/
 const sha256Pattern = /^[0-9a-f]{64}$/
 
@@ -50,6 +52,41 @@ export function selectDesktopUpdate(release, desktop) {
   const installed = desktop?.desktopVersion
   if (versionPattern.test(installed) && compareVersions(manifest.version, installed) <= 0) return null
   return { ...manifest, installed: versionPattern.test(installed) }
+}
+
+/**
+ * 给本扩展发往发布源的请求带上可识别的 User-Agent（CoRead-Client/<版本>）。
+ *
+ * 为什么需要它：OSS 桶的 Bucket Policy 只对带这个 UA 的请求放行整包（zip），
+ * 用户在浏览器地址栏直接打开链接时带的是浏览器自己的 UA，会被拒绝。
+ * 规则只在本次浏览器会话内有效，且只匹配本扩展发起的请求（initiatorDomains），
+ * 不影响用户在网页里访问同一个域名。chrome.downloads.download 的请求也吃这条规则。
+ */
+export async function prepareDesktopDownload() {
+  const version = String(globalThis.chrome?.runtime?.getManifest?.().version || '')
+  const extensionId = String(globalThis.chrome?.runtime?.id || '')
+  if (!versionPattern.test(version) || !extensionId) throw new Error('读不到扩展版本号，无法准备下载请求')
+  const rules = globalThis.chrome?.declarativeNetRequest
+  if (!rules?.updateSessionRules) throw new Error('当前浏览器不支持下载请求标识，请升级 Chrome 或 Edge 后重试')
+  try {
+    await rules.updateSessionRules({
+      removeRuleIds: [releaseHeaderRuleId],
+      addRules: [{
+        id: releaseHeaderRuleId,
+        priority: 1,
+        action: { type: 'modifyHeaders', requestHeaders: [
+          { header: 'User-Agent', operation: 'set', value: 'CoRead-Client/' + version },
+        ] },
+        condition: {
+          initiatorDomains: [extensionId],
+          requestDomains: [releaseHost],
+          resourceTypes: ['xmlhttprequest', 'other'],
+        },
+      }],
+    })
+  } catch (error) {
+    throw new Error('无法设置下载请求标识：' + (error?.message || '浏览器拒绝了网络规则'))
+  }
 }
 
 // 某个扩展版本对应的配套清单地址：releases/extensions/<扩展版本>.json

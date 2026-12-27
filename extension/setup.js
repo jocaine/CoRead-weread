@@ -1,6 +1,6 @@
 import { readDesktopStatus } from './desktop-connection.js'
 import { reportExtensionToHost, RECEIVER_URL } from './translate-protocol.js'
-import { compareVersions, fetchDesktopRelease, selectDesktopUpdate } from './desktop-update.js'
+import { compareVersions, fetchDesktopRelease, prepareDesktopDownload, selectDesktopUpdate } from './desktop-update.js'
 import { extensionReleaseNotes } from './release-notes.js'
 
 const title = document.getElementById('title')
@@ -11,6 +11,7 @@ const retry = document.getElementById('retry')
 const installDownload = document.getElementById('install-download')
 const installStatus = document.getElementById('install-status')
 const installOpen = document.getElementById('install-open')
+const showInstall = document.getElementById('show-install')
 const checkUpdate = document.getElementById('check-update')
 const updateStatus = document.getElementById('update-status')
 const updateSection = document.getElementById('update')
@@ -19,6 +20,11 @@ const updateDownloadStatus = document.getElementById('update-download-status')
 const updateOpen = document.getElementById('update-open')
 const { os } = await chrome.runtime.getPlatformInfo()
 const extensionVersion = chrome.runtime.getManifest().version
+// 这台浏览器之前连上过本机 CoRead 没有：决定离线页主按钮是「下载」还是「启动」。
+let knownDesktop = false
+try {
+  knownDesktop = Boolean((await chrome.storage.local.get('setupDesktopSeen'))?.setupDesktopSeen)
+} catch {}
 
 const since = new URLSearchParams(location.search).get('since')
 const sinceIsVersion = Boolean(since && /^\d+\.\d+\.\d+$/.test(since))
@@ -87,6 +93,8 @@ async function downloadRelease(release, statusEl, openButton) {
   const label = 'CoRead ' + release.version + '（' + formatSize(release.size) + ' MB）'
   statusEl.textContent = '正在下载 ' + label + '…'
   openButton.hidden = true
+  // 先让发往发布源的请求带上本扩展的标识，否则整包会被 OSS 的 Bucket Policy 拒绝（403）。
+  await prepareDesktopDownload()
   let id
   try {
     id = await chrome.downloads.download({
@@ -236,10 +244,15 @@ if (os !== 'win') {
       desktop = await readDesktopStatus()
       if (previous !== undefined && Boolean(previous) === Boolean(desktop) &&
           previous?.desktopVersion === desktop?.desktopVersion) return
+      if (desktop && !knownDesktop) {
+        knownDesktop = true
+        try { await chrome.storage.local.set({ setupDesktopSeen: true }) } catch {}
+      }
       title.textContent = desktop ? 'CoRead 已连接' : '连接 CoRead'
       status.textContent = desktop
         ? (desktop.desktopVersion ? 'Windows 程序 ' + desktop.desktopVersion : '本机程序已启动，当前版本无法识别。')
-        : '还没有连上这台电脑上的 CoRead。装过的话，点「启动 CoRead」；第一次用，先下载并解压。'
+        : knownDesktop ? 'CoRead 现在没有运行。' : '还没有连上这台电脑上的 CoRead。'
+      if (!desktop && offline.hidden) offline.dataset.mode = knownDesktop ? 'known' : 'new'
       offline.hidden = Boolean(desktop)
       ready.hidden = !desktop
       if (desktop) {
@@ -257,6 +270,10 @@ if (os !== 'win') {
   installDownload.addEventListener('click', () => { void downloadInstall() })
   updateDownload.addEventListener('click', () => { void downloadUpdate() })
   retry.addEventListener('click', refresh)
+  showInstall?.addEventListener('click', () => {
+    offline.dataset.mode = 'new'
+    installDownload.focus()
+  })
   document.addEventListener('visibilitychange', refresh)
   setInterval(refresh, 3000)
   void refresh()

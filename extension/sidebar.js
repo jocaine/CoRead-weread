@@ -1291,6 +1291,12 @@ async function loadState() {
     if (data.manualBook && typeof data.manualBook.base === 'string') {
       _manualBook = { base: data.manualBook.base, bookTitle: String(data.manualBook.bookTitle || '').trim() }
     }
+    // 恢复的选中引用必须属于当前上下文：启动时上下文可能先被阅读器推上来了，
+    // 旧书的 selectedRef 不能直接带进来（否则新书里会显示另一本书的"当前引用"）。
+    if (selectedAnn) {
+      const effBase = effectiveBookBase()
+      if (effBase && baseBookId(selectedAnn.bookId) !== effBase) selectedAnn = null
+    }
   } catch {}
   if (_readingEmbedContext) {
     _freeMode = isFreeConvKey(_readingEmbedContext.base)
@@ -1343,12 +1349,12 @@ async function applyPendingRefSearch() {
 // 触发来源：receiver 的 annotation-select SSE 事件，或 content.js 的直接消息（coreadSetRefApply）。
 function applySetRef(ann) {
   if (!ann || !ann.selectedText) return
-  addRecentAnn(ann)
+  // 不在这里自动选中：addRecentAnn 的默认选中只对"当前书"生效，避免混入旧书
+  addRecentAnn(ann, { select: false })
   // AI-001：当前书（有效上下文，含手动选书）之外的引用不强制选中（加入列表即可），
-  // 避免聊天误绑定旧书
+  // 避免聊天误绑定旧书；也**不要清掉当前书已有的选中引用**。
   const effBase = effectiveBookBase()
-  if (effBase && baseBookId(ann.bookId) !== effBase) {
-    selectedAnn = null
+  if (!effBase || baseBookId(ann.bookId) !== effBase) {
     saveState()
     renderRefUI()
     return
@@ -1681,8 +1687,10 @@ function addRecentAnn(ann, opts = {}) {
   RECENT_ANNS.unshift(ann)
   if (RECENT_ANNS.length > MAX_RECENT) RECENT_ANNS.length = MAX_RECENT
 
-  // 自动选中最新标注；历史回放（select:false）时跳过，避免覆盖已恢复/已取消的选中状态
-  if (opts.select !== false) {
+  // 自动选中最新标注；历史回放（select:false）时跳过，避免覆盖已恢复/已取消的选中状态。
+  // 只选当前书的：别的书的划线同步/弹窗提问进来时不能把当前引用抢走。
+  const effBase = effectiveBookBase()
+  if (opts.select !== false && effBase && baseBookId(ann.bookId) === effBase) {
     if (selectedAnn && sameRef(selectedAnn, ann)) {
       selectedAnn = ann
     } else if (!selectedAnn) {
@@ -1797,9 +1805,16 @@ function renderCurrentRef() {
 
   // 无有效上下文（未检测到阅读书籍、未手动选书）：隐藏引用卡片，消息区由
   //「无书默认界面」接管——不再残留显示上一本书的选中引用（2026-10）
-  if (!effectiveBookBase()) {
+  const effBase = effectiveBookBase()
+  if (!effBase) {
     card.classList.remove('on')
     return
+  }
+  // 兜底不变量：其他书的选中引用绝不在这本书里显示（换书/启动时序都靠各条写入路径防，
+  // 这里再挡一道，任何路径漏清都不会把上一本书的引文挂到新书上）。
+  if (selectedAnn && baseBookId(selectedAnn.bookId) !== effBase) {
+    selectedAnn = null
+    saveState()
   }
 
   // 没有标注时隐藏卡片
@@ -2884,8 +2899,6 @@ let _booksFailed = false   // 上次读取书籍失败；连接状态另由 _bac
 let _booksLoading = false  // 正在拉取（首屏没缓存时显示「加载中…」）
 let _nbShown = false       // 无书界面上一轮是否可见：只在「隐藏 → 显示」那一刻拉一次
 let _nbRenderKey = null    // 上次渲染的书单指纹：没变就不重建 DOM（见 renderNoBookList）
-const NB_SEARCH_MIN = 6    // 书多于这个数才显示搜索框（书少时它只是白占一行）
-
 // ── 找书（2026-12）：无书页里的独立入口，打开后占据 #no-book-view 那一格 ──
 let _bookFinderOpen = false
 let _bookFinderStatus = 'idle'      // idle | loading | done | error
@@ -3706,11 +3719,9 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
     countEl.textContent = all.length ? String(all.length) : ''
     countEl.hidden = !all.length
   }
-  // 有视频就显示搜索框（2026-12 用户要求"放最上面"后反馈看不见——按数量的阈值在视频页签
-  // 太苛刻：只有一两支时也得看得见入口）。一本书那种"少了不占地方"的规则不适用于这里。
-  const showSearch = all.length > 0
-  if (searchEl) searchEl.hidden = !showSearch
-  const q = (showSearch && searchEl ? searchEl.value : '').trim().toLowerCase()
+  // 视频页签也始终显示搜索框（2026-12 用户要求）：没有记录时也保留入口，不按数量隐藏。
+  if (searchEl) searchEl.hidden = false
+  const q = (searchEl ? searchEl.value : '').trim().toLowerCase()
   const items = q ? all.filter(v => v.preparing || v.pending || String(v.title || '').toLowerCase().includes(q)) : all
   if (!all.length) {
     listEl.hidden = true
@@ -4790,12 +4801,10 @@ function renderNoBookList() {
   const searchEl = document.getElementById('nb-search')
   const countEl = document.getElementById('nb-books-count')
   const total = _bookPickerList.length
-  // 书少时不显示搜索框（一行白白占掉一本书的位置）
-  const showSearch = total > NB_SEARCH_MIN
-  if (searchEl) searchEl.hidden = !showSearch
+  // 书籍页始终显示搜索框（2026-12 用户实报"搜索框没了"）：不再按书籍数量隐藏。
+  if (searchEl) searchEl.hidden = false
   if (countEl) { countEl.textContent = total ? String(total) : ''; countEl.hidden = !total }
-  // 搜索框藏起来时它里面的旧关键词不参与过滤——否则重新进界面会被静默滤空
-  const q = (showSearch && searchEl ? searchEl.value : '').trim().toLowerCase()
+  const q = (searchEl ? searchEl.value : '').trim().toLowerCase()
   const list = q
     ? _bookPickerList.filter(b => String(b.bookTitle || '').toLowerCase().includes(q))
     : _bookPickerList
@@ -5024,8 +5033,8 @@ async function searchBookFinder() {
   _bookFinderStatus = 'loading'
   _bookFinderError = ''
   _bookFinderData = null
-  _bookFinderImportingId = ''
-  _bookFinderImportMessage = null
+  // 正在导入的那本可能还在后台下载：别清导入状态（清了按钮会重新可点、回来也看不到进度）
+  if (!_bookFinderImportingId) _bookFinderImportMessage = null
   _bookFinderPool = []
   _bookFinderNextCursor = ''
   _bookFinderBatches = []
@@ -5149,8 +5158,8 @@ function bfClearSearch() {
   _bookFinderStatus = 'idle'
   _bookFinderError = ''
   _bookFinderData = null
-  _bookFinderImportingId = ''
-  _bookFinderImportMessage = null
+  // 导入是后台任务：正在导入时清搜索词不清导入状态（否则同一本再出现会被当成没导过）
+  if (!_bookFinderImportingId) _bookFinderImportMessage = null
   _bookFinderPool = []
   _bookFinderNextCursor = ''
   _bookFinderBatches = []
@@ -5182,8 +5191,8 @@ function closeBookFinder() {
   _bookFinderOpen = false
   _bookFinderSeq++
   if (_bookFinderStatus === 'loading') _bookFinderStatus = 'idle'
-  _bookFinderImportingId = ''
-  _bookFinderImportMessage = null
+  // 返回只收起面板，不取消导入：后台的下载/入库请求照常跑完，进度与结果留在卡片上，
+  // 下次打开找书还能看到（用户实报：返回再回来，"正在导入"不见了）。
   _bookFinderPageLoading = false
   _bookFinderPageError = ''
   _bookFinderPageTarget = 0
@@ -8790,10 +8799,16 @@ async function loadHistory(opts) {
         return !histAnnKeys.has(key)
       })
     }
-    // 首次启动（本地从未保存选中状态）：默认选中最新的一条标注
-    if (!_selectionStateRestored && !selectedAnn && RECENT_ANNS.length) {
-      selectedAnn = RECENT_ANNS[0]
-      saveState()
+    // 首次启动（本地从未保存选中状态）：默认选中最新的一条标注，但**只限当前这本书**。
+    // 这里原来直接取 RECENT_ANNS[0]（全库最新）——刚导入并打开一本新书时，历史回放会把
+    // 上一本书的引用自动选成新书的"当前引用"（用户实报）。
+    const fallbackBase = effectiveBookBase()
+    if (!_selectionStateRestored && !selectedAnn && fallbackBase) {
+      const first = RECENT_ANNS.find(a => baseBookId(a.bookId) === fallbackBase)
+      if (first) {
+        selectedAnn = first
+        saveState()
+      }
     }
   } catch { loadFailed = true }
   // 划线共读"设为当前引用"：无论 /history 是否成功都尝试应用待选引用。
@@ -10533,7 +10548,7 @@ function setVoiceBusy(busy) {
 }
 
 const SPEECH_PROTOCOL_HINTS = {
-  auto: '自动：DeepSeek 官方地址走它自己的语音接口，其余按 OpenAI 兼容接口试；认不出请手动选。',
+  auto: '自动：DeepSeek 官方地址用其语音接口，其余按 OpenAI 兼容尝试。',
   deepseek: '走服务商自己的 DeepSeek 语音接口（/v1/tools/asr），不需要识别模型。',
   openai: '走 OpenAI 兼容的 /audio/transcriptions 接口，需要填写识别模型（如 whisper-1）。',
   custom: '按自定义请求模板发送，body 里用 {{audio}} 带音频（base64 WAV）。',
@@ -10579,7 +10594,8 @@ function renderSpeechSettings(status) {
     }
   }
   const remote = document.getElementById('speech-remote-settings')
-  if (remote) remote.hidden = provider === 'local'
+  const chatMissing = provider === 'deepseek' && !status.apiConfigured
+  if (remote) remote.hidden = provider === 'local' || chatMissing
   const followPanel = document.getElementById('speech-follow-panel')
   if (followPanel) followPanel.hidden = provider !== 'deepseek'
   const localPanel = document.getElementById('speech-local-panel')
@@ -10588,7 +10604,7 @@ function renderSpeechSettings(status) {
   if (customFields) customFields.hidden = provider !== 'custom'
   syncSpeechProtocolFields()
   const followRow = document.getElementById('speech-follow-status-row')
-  if (followRow) followRow.hidden = provider !== 'deepseek'
+  if (followRow) followRow.hidden = provider !== 'deepseek' || chatMissing
   if (provider === 'deepseek') paintCapabilityNote('asr')
   const apiStatus = document.getElementById('speech-api-status')
   const apiSummary = document.getElementById('speech-api-summary')
@@ -10596,7 +10612,7 @@ function renderSpeechSettings(status) {
   const savedProvider = status.provider || 'deepseek'
   if (apiStatus) {
     apiStatus.dataset.error = 'false'
-    apiStatus.hidden = provider === 'local'
+    apiStatus.hidden = provider === 'local' || (provider === 'deepseek' && status.apiConfigured)
     if (provider === 'local') {
       apiStatus.textContent = ''
     } else if (provider === 'custom') {
@@ -10608,15 +10624,16 @@ function renderSpeechSettings(status) {
       } else {
         apiStatus.textContent = '保存后按这里填写的地址、Key、模型和接口类型调用。'
       }
+    } else if (chatMissing) {
+      apiStatus.textContent = '尚未配置对话模型，请先填写 API 地址和 Key。'
     } else {
-      apiStatus.textContent = status.apiConfigured
-        ? '当前使用对话模型的语音接口 · ' + (apiHost || '对话模型 API')
-        : '尚未配置对话模型 API。选择「使用对话模型」后，还需要填写对话模型的 API 地址和 Key。'
+      apiStatus.textContent = ''
     }
   }
-  if (apiSummary) apiSummary.textContent = status.apiConfigured
-    ? `沿用对话模型（${apiHost || '对话模型 API'}）的地址和 Key，调用同一服务商的语音识别接口；音频会发送给该服务商，并按其规则计费。`
-    : '沿用对话模型的地址和 Key，调用同一服务商的语音识别接口；音频会发送给该服务商，并按其规则计费。'
+  if (apiSummary) {
+    apiSummary.hidden = chatMissing
+    apiSummary.textContent = `沿用对话模型（${apiHost || '对话模型 API'}）的地址和 Key；音频交给该服务商识别并计费。`
+  }
   const apiLink = document.getElementById('speech-open-chat')
   if (apiLink) {
     apiLink.hidden = provider !== 'deepseek' || status.apiConfigured
@@ -10664,7 +10681,7 @@ function renderSpeechSettings(status) {
   if (recheck) recheck.disabled = voiceSpeechPending || status.downloading
   const followRadio = capabilityInput('asr')
   const save = document.getElementById('speech-save-btn')
-  if (save) save.disabled = voiceSpeechPending || (provider === 'local' && !status.localReady)
+  if (save) save.disabled = voiceSpeechPending || chatMissing || (provider === 'local' && !status.localReady)
     || (provider === 'deepseek' && followRadio?.dataset.capability === 'unsupported')
   const capabilityRecheck = document.getElementById('speech-capability-recheck')
   if (capabilityRecheck) capabilityRecheck.disabled = voiceSpeechPending

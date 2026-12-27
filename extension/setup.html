@@ -8,47 +8,54 @@
 </head>
 <body>
   <main>
-    <header><img src="icons/icon48.png" width="32" height="32" alt=""> CoRead</header>
+    <header><img src="icons/icon128.png" width="64" height="64" alt=""></header>
     <h1 id="title">正在检查连接</h1>
     <p id="status" role="status" aria-live="polite">正在查找这台电脑上的 CoRead。</p>
-    <section id="offline" hidden>
-      <div class="button-row">
-        <a class="primary" href="coread://start">启动 CoRead</a>
-        <a class="text-link" href="coread://open">打开程序文件夹</a>
-      </div>
-      <p class="protocol-note">浏览器询问时选「打开」即可。</p>
-      <div class="first-run">
-        <p class="first-run-title">第一次使用？</p>
-        <p class="first-run-help">下载并解压后，双击一次 <strong class="filename">Start-CoRead.vbs</strong>。以后都在这里启动。</p>
-        <div class="button-row">
-          <button id="install-download" class="secondary" type="button">下载 Windows 程序</button>
+    <section id="offline" hidden data-mode="new">
+      <div class="offline-new">
+        <div class="primary-action">
+          <button id="install-download" class="primary" type="button">下载 Windows 程序</button>
         </div>
-        <p id="install-status" class="feedback reserve" role="status" aria-live="polite"></p>
-        <div class="button-row">
-          <button id="install-open" class="secondary" type="button" hidden>打开 ZIP 所在文件夹</button>
-        </div>
+        <p id="install-status" class="feedback" role="status" aria-live="polite"></p>
+        <button id="install-open" class="secondary" type="button" hidden>打开 ZIP 所在文件夹</button>
+        <p class="setup-note">下载解压后双击 <strong class="filename">Start-CoRead.vbs</strong>，只做这一次。<br>以后直接点「启动 CoRead」，启动后本页会自动连接。</p>
+        <p class="alt-launch"><a class="text-link" href="coread://start">启动 CoRead</a></p>
       </div>
-      <div class="button-row actions">
-        <button id="retry" class="tertiary" type="button">重新检查</button>
+      <div class="offline-known">
+        <div class="primary-action">
+          <a class="primary" href="coread://start">启动 CoRead</a>
+        </div>
+        <p class="setup-note">浏览器询问时选「打开」即可。<br>启动后，本页会自动连接。</p>
+        <div class="quiet-links">
+          <a class="quiet-link" href="coread://open">打开程序文件夹</a>
+          <button id="retry" class="quiet-link" type="button">重新检查</button>
+          <button id="show-install" class="quiet-link" type="button">重新下载 Windows 程序</button>
+        </div>
       </div>
     </section>
     <section id="ready" hidden>
-      <div class="button-row">
+      <div class="primary-action">
         <a class="primary" href="reader.html">打开阅读器</a>
-        <button id="check-update" class="secondary" type="button">检查 Windows 更新</button>
+      </div>
+      <div class="quiet-action">
+        <button id="check-update" class="text-link" type="button">检查 Windows 更新</button>
       </div>
       <p id="update-status" class="feedback" role="status"></p>
       <section id="update" hidden>
-        <div class="button-row">
-          <button id="update-download" class="primary" type="button"></button>
+        <div class="primary-action">
+          <button id="update-download" class="secondary" type="button"></button>
         </div>
-        <p id="update-download-status" class="feedback reserve" role="status" aria-live="polite"></p>
+        <p id="update-download-status" class="feedback" role="status" aria-live="polite"></p>
         <p id="update-steps" class="update-help">点「一键更新」后，CoRead 会自己下载并装回这个文件夹；电脑上会弹出进度窗口，按提示确认即可。只有程序太旧、没有一键更新时，才会改为下载 ZIP，再把 ZIP 拖到原目录的 <strong class="filename">Update-CoRead.cmd</strong> 上。</p>
-        <div class="button-row actions">
-          <button id="update-open" class="secondary" type="button" hidden>打开下载的文件夹</button>
+        <div class="button-row">
+          <button id="update-open" class="quiet-link" type="button" hidden>打开下载的文件夹</button>
         </div>
       </section>
     </section>
+    <!-- 使用帮助：与 sidebar.js 的 HELP_PAGE_URL 同一个在线帮助页，新标签打开。 -->
+    <div class="page-footer">
+      <a class="footer-link" href="https://aipitabox.site/coread/help/" target="_blank" rel="noopener" title="在新标签页打开使用帮助">使用帮助<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 11 11 5M6 5h5v5"/></svg></a>
+    </div>
     <section id="release-notes" hidden>
       <details id="release-notes-details">
         <summary id="release-notes-summary">查看本版更新内容</summary>

@@ -1,64 +1,67 @@
-/* CoRead · 连接与更新页。
-   依据：coread-visual-spec（颜色角色取 sidebar.html 已登记的值）与 Apple HIG
-   （一个主操作、层级靠字号＋字重＋颜色、控件四态、跟随浅/深外观）。
+/* CoRead · 连接与更新页（setup.html）
+   定位：一个独立的整页设置引导（Chrome 扩展标签页），不是侧边栏里的模块。
+   依据：coread-visual-spec 的颜色角色 + Apple HIG——居中单列、一个主操作、
+   靠字号/字重/留白分层、控件五态、跟随浅/深外观；不再用浮在底色上的白卡片。
    注意：扩展页里 Chromium 会把 body 的字号设成 12px Segoe UI，所以字体与字号
    必须显式写在 body 上，不能只写在 :root。 */
 
 :root {
   color-scheme: light dark;
-  /* 第一层 · 原色（取 sidebar.html 已登记的值） */
-  --cr-green-700: #0a7d43;
+  /* 第一层 · 原色 */
+  --cr-green-900: #065a30;
   --cr-green-800: #086b39;
+  --cr-green-700: #0a7d43;
   --cr-green-200: #bfe3cc;
   --cr-green-50: #f0faf3;
-  --cr-warm-shell: #faf9f6;
-  --cr-white: #ffffff;
-  --cr-gray-900: #222222;
-  --cr-gray-300: #e5e5e5;
+  --cr-paper: #faf9f6;
+  --cr-ink: #222222;
+  --cr-ink-2: #55524c;
+  --cr-ink-3: #6f6b63;
+  --cr-line: #e4e1da;
 
-  /* 第二层 · 浅色主题角色 */
-  --page-bg: var(--cr-warm-shell);
-  --card-bg: var(--cr-white);
-  --card-border: var(--cr-gray-300);
-  --shadow: 0 1px 2px rgba(17, 24, 20, .04), 0 12px 32px rgba(17, 24, 20, .06);
-  --text-1: var(--cr-gray-900);
-  --text-2: #555555;
-  --text-3: #6e6e73;
-  --separator: #ececec;
+  /* 第二层 · 角色（浅色）。界面只准用这一层。 */
+  --page-bg: var(--cr-paper);
+  --text-1: var(--cr-ink);
+  --text-2: var(--cr-ink-2);
+  --text-3: var(--cr-ink-3);
+  --hairline: var(--cr-line);
+  --wash: rgba(34, 34, 34, .05);
+  --wash-active: rgba(34, 34, 34, .09);
   --accent-fill: var(--cr-green-700);
   --accent-fill-hover: var(--cr-green-800);
-  --accent-fill-active: #065a30;
+  --accent-fill-active: var(--cr-green-900);
+  --on-accent: #ffffff;
   --accent-text: var(--cr-green-700);
   --accent-text-hover: var(--cr-green-800);
   --accent-soft: var(--cr-green-50);
+  --accent-soft-hover: #e4f4ea;
   --accent-soft-active: var(--cr-green-200);
   --focus-ring: var(--cr-green-700);
 }
 
-/* 深色主题：取值均按本项目底色算过对比度，渲染见本次审计的 after 截图 */
+/* 第三层 · 主题。深色取值按 #101211 / #191c1a 底色算过对比度（WCAG AA）。 */
 @media (prefers-color-scheme: dark) {
   :root {
     --page-bg: #101211;
-    --card-bg: #191c1a;
-    --card-border: #2b312d;
-    --shadow: 0 1px 2px rgba(0, 0, 0, .35), 0 16px 40px rgba(0, 0, 0, .38);
     --text-1: #f5f5f2;
-    --text-2: #b8beb9;
+    --text-2: #c2c6c1;
     --text-3: #9aa39c;
-    --separator: #2b312d;
+    --hairline: #262b27;
+    --wash: rgba(255, 255, 255, .07);
+    --wash-active: rgba(255, 255, 255, .12);
     --accent-fill: #0a7d43;
     --accent-fill-hover: #0b8246;
     --accent-fill-active: #0c8448;
+    --accent-soft: #16271f;
+    --accent-soft-hover: #1b3226;
+    --accent-soft-active: #1e3a2b;
     --accent-text: #64d49a;
     --accent-text-hover: #79dba6;
-    --accent-soft: #16271f;
-    --accent-soft-active: #1e3a2b;
     --focus-ring: #64d49a;
   }
 }
 
 *, *::before, *::after { box-sizing: border-box; }
-/* 关键：button 的 display 不能被作者样式盖掉，否则 hidden 属性失效（见本次审计） */
 [hidden] { display: none !important; }
 
 html { -webkit-text-size-adjust: 100%; }
@@ -66,76 +69,62 @@ html { -webkit-text-size-adjust: 100%; }
 body {
   margin: 0;
   min-height: 100vh;
-  /* 用 padding 而不是 main 的 margin 留顶部空白：margin 会和 body 折叠，页面凭空多出 72px 可滚动高度 */
-  padding: clamp(24px, 8vh, 72px) 16px 32px;
+  padding: 32px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
   background: var(--page-bg);
   color: var(--text-1);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
   font-size: 15px;
-  line-height: 1.6;
+  line-height: 24px;
   -webkit-font-smoothing: antialiased;
 }
 
-main {
-  width: 100%;
-  max-width: 38rem;
-  margin: 0 auto;
-  padding: 32px;
-  background: var(--card-bg);
-  border: 1px solid var(--card-border);
-  border-radius: 12px;
-  box-shadow: var(--shadow);
-}
+/* 居中单列，没有卡片、没有阴影、没有边框：内容和底色就是全部材质。 */
+main { width: 100%; max-width: 26rem; text-align: center; }
 
-header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 24px;
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 24px;
-  color: var(--text-1);
-}
-header img { display: block; flex: none; width: 32px; height: 32px; }
+header { margin-bottom: 20px; }
+header img { display: block; margin: 0 auto; width: 64px; height: 64px; }
 
 h1 {
-  margin: 0 0 8px;
-  font-size: 32px;
-  line-height: 40px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
+  margin: 0 0 6px;
+  font-size: 28px;
+  line-height: 34px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
   color: var(--text-1);
   text-wrap: balance;
 }
 
 p { margin: 0; }
+strong { font-weight: 600; color: var(--text-1); }
+.filename { white-space: nowrap; }
 
 #status {
-  margin: 0 0 24px;
+  margin: 0 auto;
+  max-width: 22rem;
   font-size: 15px;
   line-height: 24px;
   color: var(--text-2);
   text-wrap: pretty;
 }
 
-strong { font-weight: 600; color: var(--text-1); }
-.filename { white-space: nowrap; }
-
-/* ── 按钮：三层级（主操作实心 → 次操作描边 → 轻操作纯文字）────────────── */
-button, .primary {
+/* ── 按钮：一个主操作实心；其余降为淡绿次按钮或纯文字 ───────────────── */
+button, .primary, .secondary {
   appearance: none;
   -webkit-appearance: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-height: 44px;
-  padding: 10px 16px;
+  padding: 10px 20px;
   border: 1px solid transparent;
   border-radius: 8px;
   font-family: inherit;
   font-size: 15px;
-  line-height: 24px;
+  line-height: 22px;
   font-weight: 600;
   text-decoration: none;
   cursor: pointer;
@@ -145,152 +134,187 @@ button, .primary {
 }
 button { background: none; color: inherit; }
 
-.primary { background: var(--accent-fill); border-color: var(--accent-fill); color: #ffffff; }
+.primary { background: var(--accent-fill); border-color: var(--accent-fill); color: var(--on-accent); }
 .primary:hover:not(:disabled) { background: var(--accent-fill-hover); border-color: var(--accent-fill-hover); }
 .primary:active:not(:disabled) { background: var(--accent-fill-active); border-color: var(--accent-fill-active); }
 
-.secondary { background: transparent; border-color: var(--accent-text); color: var(--accent-text); }
-.secondary:hover:not(:disabled) { background: var(--accent-soft); }
+.secondary { background: var(--accent-soft); border-color: transparent; color: var(--accent-text); }
+.secondary:hover:not(:disabled) { background: var(--accent-soft-hover); }
 .secondary:active:not(:disabled) { background: var(--accent-soft-active); }
-
-.tertiary { padding-inline: 12px; background: transparent; color: var(--accent-text); }
-.tertiary:hover:not(:disabled) { background: var(--accent-soft); }
-.tertiary:active:not(:disabled) { background: var(--accent-soft-active); }
 
 button:disabled { cursor: default; opacity: .45; }
 
 :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
-/* ── 离线态：日常从「启动 CoRead」进；第一次使用才走下载与解压 ───────────────── */
-.button-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.primary-action { margin-top: 24px; display: flex; justify-content: center; }
+.quiet-action { margin-top: 6px; display: flex; justify-content: center; }
+
+/* 纯文字操作：视觉上轻，但命中区仍是 44px 高 */
+.text-link, .quiet-link {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 10px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 120ms cubic-bezier(.4, 0, .2, 1), color 120ms cubic-bezier(.4, 0, .2, 1);
+}
+.text-link { color: var(--accent-text); }
+.text-link:hover { color: var(--accent-text-hover); background: var(--accent-soft); }
+.text-link:active { background: var(--accent-soft-active); }
+.text-link:disabled { cursor: default; opacity: .45; }
+
+.quiet-link { color: var(--accent-text); font-weight: 400; }
+.quiet-link:hover { color: var(--accent-text-hover); background: var(--accent-soft); }
+.quiet-link:active { background: var(--accent-soft-active); }
+
+.text-link:focus-visible, .quiet-link:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+/* ── 离线态：没连接过 → 下载；连接过一次 → 启动。
+   同一时间只显示当前该走的那条路，不让用户在两套说明里自己挑。 ─────── */
+#offline[data-mode="new"] .offline-known { display: none; }
+#offline[data-mode="known"] .offline-new { display: none; }
+
+#install-open { margin-top: 8px; }
 
 .feedback {
-  margin: 8px 0 0;
-  font-size: 14px;
-  line-height: 24px;
+  margin: 8px auto 0;
+  max-width: 22rem;
+  font-size: 13px;
+  line-height: 22px;
   color: var(--text-2);
   text-wrap: pretty;
 }
 .feedback:empty { display: none; }
-/* 下载反馈固定占一行：文案出现时不把下面的按钮往下顶 */
-.feedback.reserve { display: block; min-height: 24px; }
-.feedback.reserve:empty { display: block; }
 
-.text-link {
+.setup-note {
+  margin: 20px auto 0;
+  max-width: 24rem;
+  font-size: 13px;
+  line-height: 22px;
+  color: var(--text-2);
+  text-wrap: pretty;
+}
+.alt-launch { margin-top: 6px; display: flex; justify-content: center; }
+
+.quiet-links { margin-top: 8px; display: flex; flex-wrap: wrap; justify-content: center; gap: 0 4px; }
+
+/* ── 已连接态与更新块 ─────────────────────────────────────────── */
+#update-status { margin-top: 10px; }
+
+#update {
+  margin: 24px auto 0;
+  padding-top: 24px;
+  max-width: 22rem;
+  border-top: 1px solid var(--hairline);
+}
+#update .primary-action { margin-top: 0; }
+.update-help {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 22px;
+  color: var(--text-2);
+  text-align: left;
+  text-wrap: pretty;
+}
+#update .button-row { margin-top: 4px; display: flex; justify-content: center; }
+
+/* ── 页脚：使用帮助用强调色；更新内容保持灰色小字。都不抢主操作。 ───── */
+.page-footer { margin-top: 24px; display: flex; justify-content: center; }
+.footer-link {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  gap: 4px;
   min-height: 44px;
   padding: 10px 12px;
   border-radius: 8px;
-  color: var(--accent-text);
-  font-size: 15px;
-  line-height: 24px;
-  font-weight: 600;
-  text-decoration: none;
-  white-space: nowrap;
-  transition: background-color 120ms cubic-bezier(.4, 0, .2, 1), color 120ms cubic-bezier(.4, 0, .2, 1);
-}
-.text-link:hover { background: var(--accent-soft); color: var(--accent-text-hover); }
-.text-link:active { background: var(--accent-soft-active); }
-
-.actions { margin-top: 24px; }
-
-/* ── 已经装过但没启动：coread:// 入口（协议由本机托盘登记，点击后浏览器会先询问一次）──── */
-.protocol-note {
-  display: block;
-  margin-top: 8px;
-  font-size: 12px;
-  line-height: 20px;
-  color: var(--text-3);
-}
-
-/* 第一次使用：只保留「下载 → 解压 → 双击一次」，与上面的日常启动入口分开 */
-.first-run {
-  margin-top: 24px;
-  padding-top: 20px;
-  border-top: 1px solid var(--separator);
-}
-.first-run-title {
-  margin: 0 0 4px;
-  font-size: 14px;
-  line-height: 24px;
-  font-weight: 600;
-  color: var(--text-1);
-}
-.first-run-help {
-  margin: 0 0 12px;
-  font-size: 14px;
-  line-height: 24px;
-  color: var(--text-2);
-  text-wrap: pretty;
-}
-
-/* ── 已连接态与更新块 ─────────────────────────────────────────────────── */
-#update-status { margin-top: 16px; }
-
-#update {
-  margin-top: 24px;
-  padding-top: 24px;
-  border-top: 1px solid var(--separator);
-}
-.update-help {
-  margin: 8px 0 0;
-  font-size: 14px;
-  line-height: 24px;
-  color: var(--text-2);
-  text-wrap: pretty;
-}
-#update .actions { margin-top: 16px; }
-
-/* ── 扩展更新内容：首次安装是安静的可展开说明，不抢主操作 ─────────────── */
-#release-notes {
-  margin-top: 24px;
-  padding-top: 12px;
-  border-top: 1px solid var(--separator);
-}
-#release-notes summary {
-  padding: 12px 0;
-  border-radius: 4px;
   font-size: 13px;
   line-height: 20px;
   font-weight: 600;
   color: var(--accent-text);
-  cursor: pointer;
+  text-decoration: none;
+  transition: background-color 120ms cubic-bezier(.4, 0, .2, 1), color 120ms cubic-bezier(.4, 0, .2, 1);
 }
-#release-notes summary:hover { color: var(--accent-text-hover); }
-.release-notes-body { padding-bottom: 4px; }
-#release-versions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.footer-link svg { flex: none; width: 12px; height: 12px; }
+.footer-link:hover { color: var(--accent-text-hover); background: var(--accent-soft); }
+.footer-link:active { background: var(--accent-soft-active); }
+.footer-link:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+#release-notes { margin-top: 0; }
+#release-notes summary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  list-style: none;
+  font-size: 12px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--text-3);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms cubic-bezier(.4, 0, .2, 1), color 120ms cubic-bezier(.4, 0, .2, 1);
+}
+#release-notes summary::-webkit-details-marker { display: none; }
+#release-notes summary::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-1px) rotate(-45deg);
+  transition: transform 180ms cubic-bezier(.4, 0, .2, 1);
+}
+#release-notes details[open] > summary::before { transform: translateY(1px) rotate(45deg); }
+#release-notes summary:hover { color: var(--text-1); }
+#release-notes summary:hover { background: var(--wash); }
+#release-notes summary:active { background: var(--wash-active); }
+#release-notes summary:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+.release-notes-body { margin-top: 12px; text-align: left; }
+#release-versions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
 #release-versions button {
   min-height: 32px;
   padding: 4px 12px;
   border-radius: 8px;
-  border-color: var(--card-border);
+  border-color: transparent;
   background: transparent;
   color: var(--text-2);
   font-size: 12px;
   line-height: 22px;
   font-weight: 600;
 }
-#release-versions button[aria-pressed="false"]:hover { color: var(--text-1); border-color: var(--text-3); }
-#release-versions button[aria-pressed="true"] {
-  background: var(--accent-soft);
-  border-color: var(--accent-text);
-  color: var(--accent-text);
-}
+#release-versions button[aria-pressed="false"]:hover { background: var(--wash); color: var(--text-1); }
+#release-versions button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
 #release-versions button:active { background: var(--accent-soft-active); }
 #release-changes {
   margin: 12px 0 0;
-  padding-left: 20px;
+  padding-left: 18px;
   color: var(--text-2);
-  font-size: 14px;
-  line-height: 24px;
+  font-size: 13px;
+  line-height: 22px;
 }
 #release-changes li::marker { color: var(--text-3); }
 
 @media (max-width: 480px) {
-  body { padding: 24px 12px; }
-  main { padding: 24px 20px; }
-  h1 { font-size: 28px; line-height: 34px; }
+  body { padding: 32px 20px; }
+  h1 { font-size: 26px; line-height: 32px; }
 }
 
 @media (pointer: coarse) {

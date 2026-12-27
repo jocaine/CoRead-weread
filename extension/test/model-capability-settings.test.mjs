@@ -124,6 +124,19 @@ test('renderModelSource：能力明确不支持时提示原因并阻止保存；
   result['vision-follow'].checked = false
 })
 
+test('语音识别未配置对话模型时只留一句提示，不提前展示接口类型和识别模型', () => {
+  assert.match(html, />去配置对话模型</)
+  assert.doesNotMatch(html, /去对话模型配置 API/)
+  const start = sidebarSource.indexOf('function renderSpeechSettings(')
+  const end = sidebarSource.indexOf('function renderTtsSettings(', start)
+  const code = sidebarSource.slice(start, end)
+  assert.match(code, /const chatMissing = provider === 'deepseek' && !status\.apiConfigured/)
+  assert.match(code, /remote\.hidden = provider === 'local' \|\| chatMissing/)
+  assert.match(code, /apiStatus\.textContent = '尚未配置对话模型，请先填写 API 地址和 Key。'/)
+  assert.match(code, /apiSummary\.hidden = chatMissing/)
+  assert.doesNotMatch(sidebarSource, /还需要填写对话模型的 API 地址和 Key/)
+})
+
 test('语音识别状态归一化：custom 不乱归到 DeepSeek，并带出接口类型与新配置', () => {
   const start = sidebarSource.indexOf('function normalizedVoiceStatus(')
   const end = sidebarSource.indexOf('function voiceHost(', start)

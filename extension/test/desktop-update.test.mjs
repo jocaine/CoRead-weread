@@ -9,7 +9,7 @@ import fs from 'node:fs'
 
 import {
   compareVersions, extensionReleaseUrl, fetchDesktopRelease, packageManifestUrl, parseDesktopRelease,
-  parseExtensionRelease, portablePackageName, selectDesktopUpdate,
+  parseExtensionRelease, portablePackageName, prepareDesktopDownload, selectDesktopUpdate,
 } from '../desktop-update.js'
 
 const sha256 = 'a'.repeat(64)
@@ -149,4 +149,37 @@ test('设置页用扩展自己的版本号去查配套清单', () => {
   assert.match(setup, /const extensionVersion = chrome\.runtime\.getManifest\(\)\.version/)
   assert.equal((setup.match(/fetchDesktopRelease\(extensionVersion\)/g) || []).length, 2)
   assert.doesNotMatch(setup, /fetchDesktopRelease\(\s*\)/)
+})
+
+test('prepareDesktopDownload 只给本扩展发往发布源的请求设置可识别的 User-Agent', async () => {
+  const previous = globalThis.chrome
+  let request = null
+  globalThis.chrome = {
+    runtime: { id: 'test-extension-id', getManifest: () => ({ version: '2.0.8' }) },
+    declarativeNetRequest: { updateSessionRules: async value => { request = value } },
+  }
+  try {
+    await prepareDesktopDownload()
+    assert.deepEqual(request.removeRuleIds, [1724010])
+    const rule = request.addRules[0]
+    assert.equal(rule.id, 1724010)
+    assert.deepEqual(rule.action, {
+      type: 'modifyHeaders',
+      requestHeaders: [{ header: 'User-Agent', operation: 'set', value: 'CoRead-Client/2.0.8' }],
+    })
+    assert.deepEqual(rule.condition.initiatorDomains, ['test-extension-id'])
+    assert.deepEqual(rule.condition.requestDomains, ['coread-real.oss-cn-beijing.aliyuncs.com'])
+    assert.ok(rule.condition.resourceTypes.includes('xmlhttprequest'))
+    assert.ok(rule.condition.resourceTypes.includes('other'), 'chrome.downloads.download 的请求类型是 other')
+  } finally {
+    globalThis.chrome = previous
+  }
+})
+
+test('设置页下载整包前先装好请求标识规则', () => {
+  const setup = fs.readFileSync(new URL('../setup.js', import.meta.url), 'utf8')
+  const prepare = setup.indexOf('await prepareDesktopDownload()')
+  const download = setup.indexOf('chrome.downloads.download(')
+  assert.ok(prepare >= 0, 'setup.js 没有调用 prepareDesktopDownload')
+  assert.ok(download >= 0 && prepare < download, 'prepareDesktopDownload 必须在 chrome.downloads.download 之前调用')
 })

@@ -46,15 +46,19 @@ test('发版工作流：一次发版打两个包，两个 zip 直接挂 Release 
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
   const wf = fs.readFileSync(path.join(root, '.github', 'workflows', 'release.yml'), 'utf8')
   assert.match(wf, /node installer\/pack-store-extension\.cjs/, '工作流要在便携包之后打商店扩展包')
-  assert.doesNotMatch(wf, /upload-artifact/, '不能再把 zip 传成 Actions artifact（下载时会多套一层 zip）')
+  assert.doesNotMatch(wf, /upload-artifact[\s\S]*?path: installer\/build\/out/,
+    '正式发布包不能再传成 Actions artifact（下载时会多套一层 zip）')
+  assert.match(wf, /actions\/upload-artifact@v4[\s\S]*?path: installer\/build\/test\/CoRead-\*-test-\*\.zip/,
+    '只有手动触发的测试包可以传成 Actions artifact')
   // 两个建 Release 的步骤（有版本说明 / 通用说明）都把 build\out 下所有 zip 挂成附件
   const filesLines = wf.match(/^\s*files: installer\/build\/out\/.*$/gm) || []
   assert.equal(filesLines.length, 2, '两个 Release 步骤都要挂附件')
   for (const line of filesLines) assert.match(line, /files: installer\/build\/out\/\*\.zip$/, '应挂上全部 zip（便携包 + 商店包）')
-  // 商店扩展包脚本不再限定"末位奇数"：扩展版本按正常规则进位（可能是偶数）
+  // 版本单双号：前端扩展末位保持奇数，后台末位保持偶数
+  const source = fs.readFileSync(path.join(root, 'installer', 'extension-source.cjs'), 'utf8')
   const store = fs.readFileSync(path.join(root, 'installer', 'pack-store-extension.cjs'), 'utf8')
-  assert.doesNotMatch(store, /13579/, '不能再限定扩展版本末位为奇数')
-  assert.match(store, /扩展版本必须是三段数字/)
+  assert.match(source, /扩展版本必须是三段数字/)
+  assert.match(source, /扩展版本最后一段必须是奇数/, '扩展版本末位必须是奇数')
   assert.match(store, /CreateFromDirectory/, '商店包保持平铺（manifest.json 在 zip 根），商店才认')
   const local = path.join(root, 'installer', 'Build-Release.cmd')
   assert.equal(fs.existsSync(local), true, '本地一次打两个包的入口要在')

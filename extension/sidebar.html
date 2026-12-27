@@ -5285,7 +5285,7 @@ color-scheme: light;
             <label class="segmented-option"><input type="radio" name="speech-provider" value="custom"><span>其他 API</span></label>
           </fieldset>
           <div id="speech-follow-panel">
-            <p class="speech-intro" id="speech-api-summary">沿用对话模型的地址和 Key，调用同一服务商的语音识别接口。</p>
+            <p class="speech-intro" id="speech-api-summary">沿用对话模型的地址和 Key。</p>
             <div id="speech-follow-status-row" class="speech-capability-row">
               <span class="speech-capability" id="speech-follow-capability" role="status"></span>
               <button type="button" class="voice-link" id="speech-capability-recheck">重新检测</button>
@@ -5302,7 +5302,7 @@ color-scheme: light;
             </span>
           </div>
           <p class="voice-status" id="speech-api-status" role="status"></p>
-          <button type="button" class="voice-link" id="speech-open-chat" hidden>去对话模型配置 API</button>
+          <button type="button" class="voice-link" id="speech-open-chat" hidden>去配置对话模型</button>
           <div id="speech-remote-settings">
             <div id="speech-custom-fields" hidden>
               <div class="tts-group">
@@ -5332,7 +5332,7 @@ color-scheme: light;
                 <input type="text" class="api-input" id="speech-model" dir="ltr" placeholder="如 whisper-1" aria-label="语音识别模型" autocomplete="off" spellcheck="false">
               </div>
             </div>
-            <p class="tts-caption" id="speech-protocol-hint">自动：DeepSeek 官方地址走它自己的语音接口，其余按 OpenAI 兼容接口试；认不出请手动选。</p>
+            <p class="tts-caption" id="speech-protocol-hint">自动：DeepSeek 官方地址用其语音接口，其余按 OpenAI 兼容尝试。</p>
             <div id="speech-template-row" hidden>
               <label class="api-label" for="speech-template">自定义请求模板</label>
               <textarea class="api-input" id="speech-template" rows="8" spellcheck="false"></textarea>
