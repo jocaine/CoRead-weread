@@ -1,0 +1,27 @@
+{
+  "Version": "1",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": ["*"],
+      "Action": ["oss:GetObject"],
+      "Resource": [
+        "acs:oss:*:*:coread-real/releases/latest.json",
+        "acs:oss:*:*:coread-real/releases/latest.json.sig",
+        "acs:oss:*:*:coread-real/releases/extensions/*",
+        "acs:oss:*:*:coread-real/releases/packages/*"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Principal": ["*"],
+      "Action": ["oss:GetObject"],
+      "Resource": ["acs:oss:*:*:coread-real/releases/CoRead-*.zip"],
+      "Condition": {
+        "StringLike": {
+          "acs:UserAgent": "CoRead-*"
+        }
+      }
+    }
+  ]
+}

@@ -10,7 +10,7 @@
  * 用同一套替身）：
  *   ① 无书 → 界面可见、书单一本一条（不必先点按钮）；
  *   ② 点一条 → 切到这本书的手动查看，界面收起、消息区回来；
- *   ③ 搜索框只在书多时出现（书少时它只是白占一行）；
+ *   ③ 书籍页始终显示搜索框（不管书多书少、哪怕暂时没有书）；
  *   ④ 本机服务没起来 → 说明 + 「重试」，重试后书单能起来；
  *   ⑤ 旧的「从已读书籍中选择」按钮必须不复存在（防止改版被悄悄退回）。
  *
@@ -35,7 +35,7 @@ function makeEl(id = '') {
     style: {},
     classList: { _s: new Set(), add(c) { this._s.add(c) }, remove(c) { this._s.delete(c) }, toggle(c, on) { if (on === undefined ? !this._s.has(c) : on) this._s.add(c); else this._s.delete(c) }, contains(c) { return this._s.has(c) } },
     hidden: false, disabled: false, checked: false, value: '', textContent: '', title: '', placeholder: '',
-    scrollTop: 0, scrollHeight: 0, isComposing: false,
+    scrollTop: 0, scrollHeight: 0, isComposing: false, labels: [], selectedOptions: [], options: [], className: '',
     _html: '',
     get innerHTML() { return this._html },
     set innerHTML(v) { this._html = String(v); this.children = [] },
@@ -51,6 +51,7 @@ function makeEl(id = '') {
     querySelector() { return makeEl() },
     querySelectorAll() { return [] },
     setAttribute() {}, getAttribute() { return null },
+    before() {}, after() {},
     focus() {}, select() {}, setSelectionRange() {},
     getBoundingClientRect() { return { top: 0, left: 0, width: 100, height: 100 } },
     closest() { return null }, contains() { return false },
@@ -139,7 +140,10 @@ function loadSidebar({ books = [], failFirst = 0 } = {}) {
 
   const ctx = {
     document: doc,
-    window: { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
+    window: {
+      addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }),
+      CoReadVideoUrl: { xhsId: () => null, isVideoUrl: () => false, douyinId: () => '', douyinKind: () => '', biliArticle: () => null },
+    },
     chrome: chromeStub,
     fetch: fetchStub,
     EventSource: EventSourceStub,
@@ -149,6 +153,7 @@ function loadSidebar({ books = [], failFirst = 0 } = {}) {
     clearTimeout() {},
     setInterval: () => 0,
     clearInterval() {},
+    MutationObserver: class { observe() {} disconnect() {} },
     location: { href: 'chrome-extension://test/sidebar.html' },
     navigator: { userAgent: 'node' },
     CoReadGraphView: undefined,
@@ -199,16 +204,21 @@ test('点一条 → 切到这本书的手动查看，无书界面收起', async 
   assert.equal(getById('msgs').style.display, '', '消息区回来显示这本书的历史记录')
 })
 
-test('搜索框只在书多时出现（书少时白占一行）', async () => {
+test('书籍页始终显示搜索框（书少或没有书时也在）', async () => {
   const few = loadSidebar({ books: BOOKS })
   few.X.renderNoBookView()
   await flush()
-  assert.equal(few.getById('nb-search').hidden, true, '2 本书不显示搜索框')
+  assert.equal(few.getById('nb-search').hidden, false, '2 本书显示搜索框')
 
   const many = loadSidebar({ books: [...BOOKS, ...BOOKS, ...BOOKS, ...BOOKS] })
   many.X.renderNoBookView()
   await flush()
   assert.equal(many.getById('nb-search').hidden, false, '8 本书显示搜索框')
+
+  const none = loadSidebar({ books: [] })
+  none.X.renderNoBookView()
+  await flush()
+  assert.equal(none.getById('nb-search').hidden, false, '一本书都没有时也显示搜索框')
 })
 
 test('本机服务没起来：说明 + 「重试」，重试后书单能起来', async () => {
@@ -217,8 +227,8 @@ test('本机服务没起来：说明 + 「重试」，重试后书单能起来',
   await flush()
   const msg = getById('nb-empty')
   assert.equal(msg.hidden, false, '书单位置显示说明')
-  assert.match(msg.innerHTML, /读不到已读书籍/, '一句话说清出了什么事')
-  assert.match(msg.innerHTML, /请确认 CoRead 已启动/, '提示先确认本机服务已启动')
+  assert.match(msg.innerHTML, /暂时无法读取书籍/, '一句话说清出了什么事')
+  assert.match(msg.innerHTML, /请稍后重试/, '提示稍后重试')
   assert.match(msg.innerHTML, /重试/, '给一个重试按钮')
   assert.equal(getById('nb-list').hidden, true, '书单让位给说明')
 

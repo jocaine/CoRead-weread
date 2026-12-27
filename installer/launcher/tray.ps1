@@ -339,14 +339,13 @@ function Update-OnlineLidKeep {
 
 # ── coread:// 链接协议（2026-12）────────────────────────────────────
 # 连接页上的「启动 CoRead」「打开程序文件夹」两个入口走 coread://：浏览器自己不碰本机文件，
-# 只把这个链接交给 Windows；真正干活的是 internal\coread-protocol.vbs（随包分发）。
+# 只把这个链接交给 Windows；真正干活的是同目录的 coread-protocol.vbs（开发在 installer\launcher\，随包在 internal\）。
 # 登记写在 HKCU（当前用户），不需要管理员；每次托盘启动都比对一遍，用户把文件夹挪了位置后
-# 从新位置启动一次，登记就跟着改过来。开发目录不登记（那里没有随包的协议脚本）。
+# 从新位置启动一次，登记就跟着改过来。开发目录也登记：协议脚本会往上找到仓库根的 Start-CoRead.vbs。
 function Register-CoreadProtocol {
-  if (-not $IsPortable) { return }
-  $handler = Join-Path $InternalDir 'coread-protocol.vbs'
+  $handler = Join-Path $PSScriptRoot 'coread-protocol.vbs'
   if (-not (Test-Path -LiteralPath $handler)) {
-    Write-Log 'tray' '缺少 internal\coread-protocol.vbs，跳过 coread:// 协议登记'
+    Write-Log 'tray' ('缺少协议脚本，跳过 coread:// 协议登记：' + $handler)
     return
   }
   try {
@@ -369,7 +368,6 @@ function Register-CoreadProtocol {
     Write-Log 'tray' ("coread:// 链接协议登记失败：" + $_.Exception.Message)
   }
 }
-Register-CoreadProtocol
 
 # 后台任务只做查询，不碰窗口；100ms 定时器只取已完成的结果，不等待。
 # PowerShell 工作空间（独立执行脚本的后台环境）不能共享界面变量，参数显式传入。
@@ -532,6 +530,9 @@ if ($alreadyRunning) {
   }
   exit 0
 }
+
+# 单实例检查通过后再登记 coread://：没抢到锁就退出的第二份副本，不能把链接抢到自己这边。
+Register-CoreadProtocol
 
 # ── “已在运行”的气泡通道（2026-12）────────────────────────────────────
 # 新启动的进程发现已有实例时，不自己弹窗，而是 Set 这个事件后立即退出；

@@ -75,6 +75,9 @@ jobs:
         shell: pwsh
         env:
           COREAD_NODE_MIRROR: ${{ vars.COREAD_NODE_MIRROR }}
+          # 统计服务上传密钥只在打包时注入，不进仓库；在仓库 Secrets 里配置 COREAD_ANALYTICS_KEY。
+          COREAD_ANALYTICS_ENDPOINT: ${{ vars.COREAD_ANALYTICS_ENDPOINT }}
+          COREAD_ANALYTICS_KEY: ${{ secrets.COREAD_ANALYTICS_KEY }}
         run: |
           $isTest = "${{ github.event_name }}" -eq 'workflow_dispatch'
           # 诊断信息必须在调用打包脚本**之前**打印。
@@ -107,7 +110,12 @@ jobs:
 
       # 只有扩展本身升版才另出商店包。更新索引仍然照常发布给兼容的旧扩展。
       - name: 按扩展版本决定是否打包商店附件
+        if: ${{ github.event_name == 'push' }}
         run: node installer/pack-store-extension.cjs --if-new
+
+      - name: 打前端扩展测试包（仅手动触发）
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        run: node installer/pack-store-extension.cjs --test
 
       - name: 校验 tag 与 Windows 后台版本一致
         if: ${{ github.event_name == 'push' }}

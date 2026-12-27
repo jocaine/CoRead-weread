@@ -29,6 +29,9 @@ function compareRelease(version, stable) {
   if (version === stable.version) {
     return { version, stable }
   }
+  if (Number(version.split('.')[2]) % 2 !== 1) {
+    throw Error('扩展版本最后一段必须是奇数（前端奇数、后台偶数）')
+  }
   const previous = stable.version.split('.').map(Number)
   const change = version.split('.').map((n, i) => Number(n) - previous[i]).find(n => n !== 0)
   if (!(change > 0)) throw Error('扩展版本不能低于或重复已发行版本 ' + stable.version)

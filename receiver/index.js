@@ -92,12 +92,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 import {
   CHAT_DB, STREAM_FILE, AGENT_STATE_FILE, TOPIC_STACK_FILE, TOOLBOX_DIR, TOOL_HISTORY_FILE,
   BOOKS_DIR, ANNOTATIONS_FILE, SESSIONS_DIR, DEBUG_LOG, LOGS_DIR, layoutSummary, ensureDirs,
-  sessionStopFile, EXTENSION_ID_FILE, isExtensionId, BUILTIN_DIR, READING_DIR, AGREEMENT_FILE, AGREEMENT_PREVIEW_DIR, AGREEMENT_PREVIEW_CACHE_FILE,
+  sessionStopFile, EXTENSION_ID_FILE, isExtensionId, READING_DIR, AGREEMENT_FILE, AGREEMENT_PREVIEW_DIR, AGREEMENT_PREVIEW_CACHE_FILE,
   QQ_CONFIG_FILE, QQ_NAPCAT_WEBUI_FILE,
   ONLINE_MODE_PREF_FILE, ONLINE_MODE_LID_FILE,
 } from '../agent/lib/paths.js'
-// 内置教程书：随包放在 builtin\，第一次启动时拷进书库（2026-10-21，规矩见该文件头部）
-import { seedGuideBook, seedGuideConversation } from './guide-book.js'
 // QQ 接入（NapCat 直连，2026-12-18）：本机 NapCat 用正向 WebSocket 把私聊事件发过来，
 // CoRead 自己提交到 QQ 专用自由对话并按提问编号取回回答，不再经过 AstrBot。
 import { QqBridge, QqRuntime } from './qq-bridge.js'
@@ -3754,28 +3752,6 @@ const server = http.createServer(async (req, res) => {
     res.end(e.message)
   }
 })
-
-// ── 内置教程书：随包放在 builtin\，首次启动时放进书库 + 写好开场会话 ──────────
-// 为什么放在这里、而不是文件开头：开场会话要写聊天库，而 `_store`（chatStore 的缓存）
-// 在文件靠前的位置才初始化 —— 在它之前调会撞 TDZ（实测报 "Cannot access '_store'
-// before initialization"，被下面的 try/catch 接住，于是"教程在、会话空"，静默失效）。
-// 唯一的时间要求是"开始监听之前跑完"：书库列表一来就要能看到它。
-// 开发目录没有 builtin\ 里的 PDF，这里会静默跳过（reason = 'no-builtin'）。
-{
-  const log = (m) => console.log('[reader] ' + m)
-  seedGuideBook({
-    builtinDir: BUILTIN_DIR,
-    booksDir: BOOKS_DIR,
-    readingDir: READING_DIR,
-    log,
-  })
-  try {
-    seedGuideConversation({ store: chatStore(), readingDir: READING_DIR, log })
-  } catch (e) {
-    // 对话库打不开也不能拖垮本机服务：教程照常能读，只是会话是空的
-    log(`写教程开场会话失败（不影响启动）：${(e && e.message) || e}`)
-  }
-}
 
 let qqRuntime = null
 let qqNapcat = null

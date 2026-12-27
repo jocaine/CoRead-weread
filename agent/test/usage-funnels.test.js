@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createFunnels } from '../lib/usage-funnels.js'
 
 const recipient = 'https://analytics.example.test'
@@ -190,6 +193,24 @@ test('未确认网站的旧页面和过期的授权框都不能开启统计，�
   enable(t.f)
   assert.equal(t.f.consent(false), true)
   assert.equal(t.restart().status().enabled, false)
+})
+
+test('发行包内置统计配置时无需 env 也默认开启，环境变量优先', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'coread-analytics-defaults-'))
+  const defaultsFile = join(dir, 'analytics-defaults.json')
+  writeFileSync(defaultsFile, JSON.stringify({
+    COREAD_ANALYTICS_ENDPOINT: recipient + '/analytics/events', COREAD_ANALYTICS_KEY: 'bundled-key',
+  }))
+  try {
+    const bundled = setup({ env: {}, defaultsFile })
+    assert.equal(bundled.f.status().ready, true)
+    assert.equal(bundled.f.status().recipient, recipient)
+    assert.equal(bundled.f.status().enabled, true)
+    const overridden = setup({ env: { ...env, COREAD_ANALYTICS_ENDPOINT: 'https://other.example.test/events' }, defaultsFile })
+    assert.equal(overridden.f.status().recipient, 'https://other.example.test')
+    const incomplete = setup({ env: { ...env, COREAD_ANALYTICS_KEY: '' }, defaultsFile })
+    assert.equal(incomplete.f.status().ready, false)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('旧授权或收件地址已变更时，不转发待发记录，重新授权使用新编号', async () => {

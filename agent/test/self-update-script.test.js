@@ -264,6 +264,12 @@ test('coread:// 协议交付：处理脚本纯 ASCII 且能被 cscript 编译；
   }
   const tray = fs.readFileSync(path.join(ROOT, 'installer', 'launcher', 'tray.ps1'), 'utf8')
   assert.match(tray, /Register-CoreadProtocol/, '托盘要登记 coread:// 协议')
+  assert.match(tray, /\$handler = Join-Path \$PSScriptRoot 'coread-protocol\.vbs'/, '开发布局也要在 launcher 同目录登记协议')
+  assert.ok(tray.lastIndexOf('Register-CoreadProtocol') > tray.indexOf('if ($alreadyRunning) {'), '单实例检查通过后才登记 coread://，退出的副本不能抢走链接')
+  assert.doesNotMatch(tray, /if \(-not \$IsPortable\) \{ return \}/, '开发布局不能跳过 coread:// 协议登记')
+  assert.match(text, /installer\\launcher/, '协议脚本要写明开发布局位置')
+  assert.match(text, /If fso\.FileExists\(fso\.BuildPath\(parent, "Start-CoRead\.vbs"\)\) Then root = parent/, '协议脚本要从 installer\\launcher 往上找到仓库根')
   assert.match(tray, /打开程序文件夹/, '托盘要有「打开程序文件夹」')
   assert.match(html, /id="check-update"[^>]*>检查 Windows 更新</, '检查更新入口已移到扩展的连接页')
+  assert.match(html, /href="https:\/\/aipitabox\.site\/coread\/help\/"[^>]*>使用帮助/, '连接页要有使用帮助入口')
 })

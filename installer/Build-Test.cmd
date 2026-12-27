@@ -1,7 +1,8 @@
 @echo off
-rem Build a local test package without bumping any version.
-rem Output: installer\build\test\CoRead-<backend version>-test.zip
-rem Extension comes from the current working tree; this is NOT a release.
+rem Build a backend/portable test package without bumping any version.
+rem Output: installer\build\test\CoRead-<backend version>-test-<timestamp>.zip
+rem Extension uses the normal release rule; for an extension-only test package
+rem run Build-Test-Extension.cmd. This is NOT a release.
 rem Extra arguments are passed to pack-portable-zip.ps1, e.g. -NodeDir <dir>.
 rem ASCII-only on purpose: cmd.exe reads .cmd with the system ANSI code page.
 setlocal

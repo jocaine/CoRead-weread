@@ -13,7 +13,7 @@
 #
 # 产物：installer\build\out\CoRead-<版本>-portable.zip
 #
-# 测试包（不升版本号、不发版，扩展取当前工作区，可包含未提交改动）：
+# 测试包（不升版本号、不发版；扩展沿用正式打包规则；只打前端扩展用 Build-Test-Extension.cmd）：
 #   powershell -ExecutionPolicy Bypass -File installer\pack-portable-zip.ps1 -Test
 # 产物：installer\build\test\CoRead-<版本>-test-<YYYYMMDD-HHmmss>.zip（按打包时间自动命名）
 
@@ -27,7 +27,7 @@ param(
   # 显示名不生效；更糟的是属性丢失后它会从"隐藏"变成"可见"，用户解压完
   # 会看到一堆莫名其妙的 desktop.ini，比不加更乱。
   # 只有换成自解压包（能跑"解压后脚本"补属性）时才该打开这个开关。
-  # 打测试包：不升版本号、不产出商店包、不改任何发行记录；扩展直接取当前工作区的 extension\，
+  # 打测试包：不升版本号、不产出商店包、不改任何发行记录；扩展来源沿用正式打包规则，
   # 产物单独放在 installer\build\test\ 下，名字带 -test，正式更新器不会把它当成官方更新包。
   [switch]$Test,
   [switch]$WriteFolderLabels
@@ -194,7 +194,7 @@ New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 #     data\              ← 你的全部数据（备份就复制这一个文件夹）
 #     extension\         ← 浏览器插件（装插件时必须选它）
 #     internal\          ← 程序本体（Node 运行环境、引擎、接收端、说明书、排障脚本）
-# 另有 builtin\（内置教程 PDF，2026-10-21 起）与 logs\（日志），两者都不是用户数据。
+# 另有 builtin\（空目录）与 logs\（日志），两者都不是用户数据。
 # 数据能从 internal\ 里拿出来，靠的是 agent/lib/paths.js 这一处路径真源：
 # 它按"agent 是不是装在 internal\ 下"判断包根在哪，进而定位包根下的 data\。
 $internal = Join-Path $StageDir 'internal'
@@ -203,7 +203,7 @@ New-Item -ItemType Directory -Path $internal -Force | Out-Null
 # ── 2b. 数据目录与内置数据目录（2026-10 目录重构）────────────────────
 # 新布局（依据 agent/lib/paths.js）：
 #   <包根>\data\      用户数据，按类型分格。**备份 = 复制这一个文件夹。**
-#   <包根>\builtin\   内置教程 PDF（2026-10-21 起）。不属于用户，不参与备份。
+#   <包根>\builtin\   空目录（2026-10 起不再随包分发图谱文件，见第 3 步注释）。不属于用户，不参与备份。
 #   <包根>\logs\      日志（托盘输出、侧栏调试上报）。可随时清空。
 # 为什么数据放在包根、不再藏在 internal\ 里：internal\ 的定位是"程序，用户别动"
 # （README-FIRST.txt 原话），数据关在里面就违背这个定位。旧布局的实际代价见
@@ -288,6 +288,36 @@ Copy-Item (Join-Path $repo 'agent\index.js')     $agentOut
 Copy-Item (Join-Path $repo 'agent\package.json') $agentOut
 Copy-Item (Join-Path $repo 'agent\package-lock.json') $agentOut
 Copy-Item (Join-Path $repo 'agent\lib')          $agentOut -Recurse
+# 统计服务默认配置随包内置：密钥只在打包时从本机 data\config\env 或环境变量注入，不进仓库。
+# 运行时仍以环境变量、data\config\env 优先；缺这个文件的老包继续走“未配置”的旧行为。
+$analyticsEndpoint = ([string]$env:COREAD_ANALYTICS_ENDPOINT).Trim()
+$analyticsKey = ([string]$env:COREAD_ANALYTICS_KEY).Trim()
+if (-not $analyticsEndpoint -or -not $analyticsKey) {
+  $analyticsEnvFile = Join-Path $repo 'data\config\env'
+  if (Test-Path $analyticsEnvFile) {
+    foreach ($line in [IO.File]::ReadAllLines($analyticsEnvFile)) {
+      if (-not $analyticsEndpoint -and $line -match '^\s*(?:export\s+)?COREAD_ANALYTICS_ENDPOINT\s*=\s*(.*?)\s*$') {
+        $analyticsEndpoint = $Matches[1].Trim().Trim('"').Trim("'")
+      }
+      if (-not $analyticsKey -and $line -match '^\s*(?:export\s+)?COREAD_ANALYTICS_KEY\s*=\s*(.*?)\s*$') {
+        $analyticsKey = $Matches[1].Trim().Trim('"').Trim("'")
+      }
+    }
+  }
+}
+if (-not $analyticsEndpoint) { $analyticsEndpoint = 'https://aipitabox.site/analytics/events' }
+$analyticsBundled = $false
+if (-not $analyticsKey) {
+  if ($Test) { Write-Host '  [警告] 未提供 COREAD_ANALYTICS_KEY，测试包不含统计服务配置' -ForegroundColor Yellow }
+  else { Fail '缺少统计服务上传密钥：在仓库 Secrets 配置 COREAD_ANALYTICS_KEY，或在本机 data\config\env 写入该值' }
+} elseif ($analyticsEndpoint -notmatch '^https?://[^/\s]+') {
+  Fail 'COREAD_ANALYTICS_ENDPOINT 不是有效的 http(s) 地址'
+} else {
+  $analyticsJson = (@{ COREAD_ANALYTICS_ENDPOINT = $analyticsEndpoint; COREAD_ANALYTICS_KEY = $analyticsKey } | ConvertTo-Json -Compress)
+  [IO.File]::WriteAllText((Join-Path $agentOut 'lib\analytics-defaults.json'), $analyticsJson, (New-Object System.Text.UTF8Encoding($false)))
+  $analyticsBundled = $true
+  Write-Step 'internal\agent\lib\analytics-defaults.json（随包内置统计服务配置）'
+}
 # 命题递归的 LangGraph 编排（2026-12-20）：依赖只装进包内 agent\node_modules，不依赖用户全局 npm。
 # 锁文件保证构建可复现；缺依赖时 agent 启动即 ERR_MODULE_NOT_FOUND，所以由下面 $need 兜底。
 & npm.cmd ci --prefix $agentOut --ignore-scripts --no-audit --no-fund
@@ -348,28 +378,7 @@ Write-Step 'internal\agent\AGENT.md'
 # 代价（明确接受，记在这里免得以后当 bug 查）：*升级上来的老用户*如果正式图还没落盘，
 # 就少了"离线固化图"这层回退。要恢复这个能力，得**提交一份真正通用的图谱**再放行，
 # 不能再用作者本机那份。
-Write-Step 'builtin\（不随包分发图谱文件）'
-
-# ── builtin\ 里现在唯一的东西：内置教程书（2026-10-21）─────────────────────
-# 用户报的问题："打出来的包没有自带 coread 教程。"
-# 教程 PDF 三个位置都不合适，各有一条硬理由：
-#   · data\       —— 打包闸门会拦（data\ 必须只有空壳）。那道闸门是对的：升级最自然的做法
-#                    是"解压新包覆盖旧文件夹"，包里多带任何一个数据文件，都会在那一刻
-#                    盖掉用户自己的记录（2026-10 用 api-config.json 踩过一次）。
-#   · extension\  —— PDF 不是插件资源，白白给插件目录加 1.2 MB。
-#   · builtin\    —— 对的：这一格的定义就是"分发用内置资源：不属于用户、不参与备份"。
-# 投放由 receiver 在**第一次启动**时做（receiver\guide-book.js：拷进书库 + 写标记，
-# 用户从书库删掉后不会再冒出来）。所以包里**只放这一份 PDF**，不预置 data\。
-# 源文件是入库的 installer\portable\coread-tutorial.pdf —— 不是仓库根那个用户原件，
-# 那样 CI 或别人 clone 下来打包会**静默少一本教程**（本地过、CI 挂，正是本仓库最忌讳的一类）。
-$guideSrc = Join-Path $PSScriptRoot 'portable\coread-tutorial.pdf'
-if (-not (Test-Path $guideSrc)) {
-  Fail '缺少 installer\portable\coread-tutorial.pdf —— 它是内置教程书，从 git 恢复：git checkout HEAD -- installer/portable'
-}
-$guideBytes = (Get-Item $guideSrc).Length
-if ($guideBytes -lt 100KB) { Fail ("内置教程 PDF 只有 " + [math]::Round($guideBytes / 1KB) + " KB，像是坏文件或占位文件") }
-Copy-Item $guideSrc (Join-Path $builtinRoot 'coread-tutorial.pdf')
-Write-Step ("builtin\coread-tutorial.pdf (" + [math]::Round($guideBytes / 1KB) + " KB)")
+Write-Step 'builtin\（空目录：不再随包分发图谱文件）'
 
 # 两个冒烟夹具（judge-smoke-cases.json / smoke-stack-sequences.json）**不进包**（2026-10 改）。
 #
@@ -408,15 +417,15 @@ foreach ($f in $userScripts) {
 # receiver 的程序文件放 internal\receiver（与 agent 同级：lib/paths.js 靠这个同级关系定位包根）
 $recvOut = Join-Path $internal 'receiver'
 New-Item -ItemType Directory -Path $recvOut -Force | Out-Null
-foreach ($f in @('index.js', 'package.json', 'graph-data.js', 'guide-book.js', 'qq-bridge.js', 'qq-voice.js', 'qq-napcat.js', 'qq-host.js', 'qq-host-env.js', 'qq-host-state.js', 'online-mode-status.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js', 'qq-conversation-guard.js')) {
+foreach ($f in @('index.js', 'package.json', 'graph-data.js', 'qq-bridge.js', 'qq-face-names.js', 'qq-voice.js', 'qq-napcat.js', 'qq-host.js', 'qq-host-env.js', 'qq-host-state.js', 'online-mode-status.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js', 'qq-conversation-guard.js')) {
   $p = Join-Path $repo "receiver\$f"
   if (Test-Path $p) { Copy-Item $p $recvOut }
 }
 # 漏拷的代价（2026-10-21 真踩到，且是"包能打出来、用户一启动就崩"那种）：
-# receiver\index.js 开头 import './guide-book.js'，那个文件没进包时，Node 直接
+# receiver\index.js 开头 import 的任何一个文件没进包，Node 直接
 # ERR_MODULE_NOT_FOUND —— 用户看到的是"双击没反应"，而打包脚本一路绿灯（$need 里没它）。
 # 所以这里不靠人记：receiver\ 下**每个** .js 都必须在上面这份名单里。
-$recvList = @('index.js', 'graph-data.js', 'guide-book.js', 'qq-bridge.js', 'qq-voice.js', 'qq-napcat.js', 'qq-host.js', 'qq-host-env.js', 'qq-host-state.js', 'online-mode-status.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js', 'qq-conversation-guard.js')
+$recvList = @('index.js', 'graph-data.js', 'qq-bridge.js', 'qq-face-names.js', 'qq-voice.js', 'qq-napcat.js', 'qq-host.js', 'qq-host-env.js', 'qq-host-state.js', 'online-mode-status.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js', 'qq-conversation-guard.js')
 # 第三方纯 JS 运行库（Markdown 解析）随 receiver 一起进包；不靠系统有 node_modules。
 if (Test-Path (Join-Path $repo 'receiver\vendor')) { Copy-Item (Join-Path $repo 'receiver\vendor') $recvOut -Recurse -Force }
 $recvStray = @(Get-ChildItem (Join-Path $repo 'receiver') -Filter *.js -File -EA SilentlyContinue |
@@ -429,11 +438,9 @@ if ($recvStray.Count) {
 
 # 未升扩展版本时保留已发行的扩展，供本地加载和更新器查版本。
 $browserExt = Join-Path $StageDir 'extension'
-$extArgs = @('installer\extension-source.cjs')
-if ($Test) { $extArgs += '--test' }
-$extArgs += $browserExt
+$extArgs = @('installer\extension-source.cjs', $browserExt)
 & (Join-Path $internal 'node.exe') @extArgs
-if ($LASTEXITCODE -ne 0) { Fail $(if ($Test) { '准备测试扩展失败' } else { '准备扩展失败，请核对 installer\extension-release.json 指向的提交和扩展版本' }) }
+if ($LASTEXITCODE -ne 0) { Fail '准备扩展失败，请核对 installer\extension-release.json 指向的提交和扩展版本' }
 # 后台共用模块只有一份，在 extension\shared\（前端直接用，后台在仓库里也直接引用它）。
 # 打包时复制进 internal\extension\shared\，与包内后台的相对引用对上。
 $sharedOut = Join-Path $internal 'extension\shared'
@@ -457,18 +464,15 @@ if ($badRefs.Count) {
 # 用包里的程序跑旧侧栏请求和结果页回读，不能让开发目录的新扩展替旧版通过检查。
 Write-Step '检查扩展与后台能否一起完成代读...'
 $previousStage = $env:COREAD_STAGE_DIR
-$previousTestBuild = $env:COREAD_TEST_BUILD
 try {
   $env:COREAD_STAGE_DIR = (Resolve-Path -LiteralPath $StageDir).Path
-  if ($Test) { $env:COREAD_TEST_BUILD = '1' } else { Remove-Item Env:\COREAD_TEST_BUILD -EA SilentlyContinue }
   & (Join-Path $internal 'node.exe') --test (Join-Path $repo 'agent\test\desktop-extension-compat.test.js')
   if ($LASTEXITCODE -ne 0) { Fail '随包扩展与后台的代读检查未通过' }
 } finally {
   $env:COREAD_STAGE_DIR = $previousStage
-  if ($null -ne $previousTestBuild) { $env:COREAD_TEST_BUILD = $previousTestBuild } else { Remove-Item Env:\COREAD_TEST_BUILD -EA SilentlyContinue }
 }
-# 教程（2026-10-20 起）不再是一套内置的虚拟书，改成一本真 PDF 由用户放进书库，
-# 所以 extension\tutorial\ 那一整套已经删除——这里不再有关于它的任何校验。
+# 教程（2026-10-20 起）改成在线帮助页（插件「⋯ → 使用教程」打开），
+# 内置教程 PDF 与 extension\tutorial\ 那一整套都已删除——这里不再有关于它的任何校验。
 
 # 图标：托盘用的 coread.ico 放包根 assets\icons\（托盘就按这个相对路径找它）；
 # 浏览器插件图标在 extension\icons\ 里，随 extension 一起走。
@@ -557,9 +561,9 @@ if ($Test) {
   $stamp = @(
     'CoRead 测试包（不是正式发布包）',
     '',
-    '此包由 installer\pack-portable-zip.ps1 -Test 生成，仅供本机或内部测试。',
+    '此包由 installer\pack-portable-zip.ps1 -Test 生成（后端便携测试包），仅供本机或内部测试。',
     '版本号沿用仓库当前值，没有升版；不要把此包上传到发布源，也不要当正式包发给用户。',
-    '扩展来自生成时的当前工作区 extension\（包含未提交改动，可能与已上架版本不同）。',
+    '扩展沿用正式打包规则：扩展版本未变时取已上架快照，升版时才取当前工作区。',
     '',
     ('测试包标识: ' + $testId),
     ('打包时间: ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')),
@@ -707,24 +711,18 @@ foreach ($d in @('data\config', 'data\profile', 'data\sessions', 'data\reading',
       ForEach-Object { $bad += "$($_.FullName) （data\ 下只允许空目录与说明文件）" }
   }
 }
-# ── builtin\ 里只允许内置教程这一本 PDF（2026-10-21 起）────────────────────
-# 2026-10 之前这里写的是"builtin\ 必须完全为空"，原因是那个位置曾经放着**作者的私人图谱**
-# （本地打包带出去、CI 打包反而躲过）。那条教训的实质是"不许有来历不明的文件"，
-# 所以现在改成**按文件名白名单**：只认我们刚刚拷进去的那一本教程，别的一律中止。
-# 白名单之外不再有任何例外；"跟源文件比 SHA256"这种校验不要加回来 ——
-# 副本就是从源文件拷来的，跟自己比永远通过，等于没比（2026-10 已经踩过）。
+# builtin\ 必须**完全为空**（2026-10 改，见上面第 3 步的注释）。
+# 以前这里是一张"允许两个通用图谱文件"的白名单，还配了一道"与仓库源文件比 SHA256"的
+# 校验 —— 但那个源文件就是作者本机的私人图谱，于是校验退化成"副本跟自己比"，
+# 永远通过，白名单反而成了放行证。教训：**校验要跟一个外部基准比**（git 里的内容、
+# 或一个写死的哈希），跟自己的来源比等于没比。
 $builtinFull = Join-Path $StageDir 'builtin'
 if (Test-Path $builtinFull) {
-  $stray = @(Get-ChildItem $builtinFull -Recurse -File -Force -EA SilentlyContinue |
-    Where-Object { $_.Name -ne 'coread-tutorial.pdf' })
+  $stray = @(Get-ChildItem $builtinFull -Recurse -File -Force -EA SilentlyContinue)
   if ($stray.Count) {
-    $stray | Select-Object -First 5 | ForEach-Object { $bad += "$($_.FullName) （builtin 里只允许内置教程 PDF）" }
-  }
-  if (-not (Test-Path (Join-Path $builtinFull 'coread-tutorial.pdf'))) {
-    $bad += "$builtinFull （内置教程 PDF 不在包里）"
+    $stray | Select-Object -First 5 | ForEach-Object { $bad += "$($_.FullName) （builtin 里不允许有任何文件）" }
   }
 }
-
 # 按**文件名**再挡一道：这些是"真实阅读数据"性质的产物，任何位置都不许出现。
 # 为什么按名字挡而不是靠扩展名：它们是 .json，跟随包分发的正常产物没法区分。
 # 为什么需要这道锁：它们被 .gitignore 排除，本地存在、CI 不存在 ——
@@ -860,11 +858,10 @@ $need = @(
   # 读者向量补建：agent\lib\reader-vector-sync.js 在启动时 import 它，缺了 agent 与 receiver 都起不来。
   'internal\agent\scripts\build-reader-vectors.mjs',
   'internal\receiver\index.js',
-  # 内置教程的投放模块：receiver\index.js 在启动时就 import 它，缺了 = 本机服务起不来
-  #（2026-10-21 真漏过一次：包能打出来，一启动就 ERR_MODULE_NOT_FOUND）。
-  'internal\receiver\guide-book.js',
   # QQ 接入（NapCat 直连）：receiver\index.js 启动时 import 它；缺了 receiver 起不来。
   'internal\receiver\qq-bridge.js',
+  # qq-bridge.js 依赖的群成员/表情名映射；同在 QQ 接入链上。
+  'internal\receiver\qq-face-names.js',
   # QQ 语音收发：bridge 启动时 import 它；缺了 receiver 起不来。
   'internal\receiver\qq-voice.js',
   'internal\receiver\qq-napcat.js',
@@ -880,8 +877,7 @@ $need = @(
   # 数据目录（程序运行时往这里写；空壳随包分发，2026-10 重构后数据在包根 data\）
   # 注意：**只有空目录才会在 zip 里有条目**。有内容的目录不会单独出现，
   # 要校验就直接写里面的文件名（写成 'data\config\' 会假报 MISS —— 实测踩过）。
-  # 反过来：data\config\ 是空的，所以它**有**目录条目；builtin\ 里现在有教程 PDF，
-  # 所以它下面按文件名校验（见清单里 builtin\coread-tutorial.pdf 那条）。
+  # 反过来：data\config\ 与 builtin\ 现在都是空的，所以它们**有**目录条目。
   'data\README.txt',
   # data\config\ 现在是**空目录**（包里不再带 api-config.json，见第 3 步的注释）——
   # 只有空目录才会在 zip 里有条目，所以要写成目录名本身。
@@ -891,9 +887,9 @@ $need = @(
   'data\reading\',
   'data\runtime\',
   'data\toolbox\',
-  # builtin\ 里有内置教程 PDF（2026-10-21 起；它不是空目录了，所以校验的是文件本身）。
-  # 少了它，用户装完看不到教程 —— 而这一点在界面上看不出来（书库里就是没有那一本）。
-  'builtin\coread-tutorial.pdf',
+  # builtin\ 现在是**空目录**（2026-10 起不再随包分发任何图谱文件，见第 3 步注释）。
+  # 只有空目录才会在 zip 里有条目，所以这里写目录名本身。
+  'builtin\',
   # 图标（托盘用）
   'assets\icons\coread.ico',
   # 插件图标
@@ -904,6 +900,7 @@ $need = @(
   'extension\selfcheck.html',
   'extension\selfcheck.js'
 )
+if ($analyticsBundled) { $need += 'internal\agent\lib\analytics-defaults.json' }
 if ($Test) { $need += 'TEST-BUILD.txt' }
 $missing = 0
 foreach ($n in $need) {
@@ -920,4 +917,4 @@ if ($missing) { Fail "zip 里缺 $missing 个关键文件" }
 Write-Host "`n=== 完成 ===" -ForegroundColor Green
 Write-Host "  $zipPath"
 Write-Host ("  " + $zipCount + " 个条目" )
-if ($Test) { Write-Host '  测试包：没有修改任何版本号，扩展来自当前工作区；仅用于测试，不要上传发布源。' -ForegroundColor Yellow }
+if ($Test) { Write-Host '  测试包：没有修改任何版本号，扩展沿用正式打包规则；仅用于测试，不要上传发布源。' -ForegroundColor Yellow }

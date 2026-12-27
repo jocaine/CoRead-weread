@@ -1,5 +1,6 @@
 import { createHmac, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { writeFileAtomic } from './atomic-write.js'
 import { FUNNEL_STATE_FILE } from './paths.js'
 import { readEnvFile } from './api-config.js'
@@ -46,12 +47,25 @@ function payload(uid, rows) {
   }
 }
 
+const bundledDefaultsFile = fileURLToPath(new URL('./analytics-defaults.json', import.meta.url))
+// 发行包在打包时写入默认统计服务配置；仓库源码里没有这个文件。环境变量与 data/config/env 仍可覆盖。
+function readBundledDefaults(file) {
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'))
+    return {
+      ...(typeof data?.COREAD_ANALYTICS_ENDPOINT === 'string' && { COREAD_ANALYTICS_ENDPOINT: data.COREAD_ANALYTICS_ENDPOINT }),
+      ...(typeof data?.COREAD_ANALYTICS_KEY === 'string' && { COREAD_ANALYTICS_KEY: data.COREAD_ANALYTICS_KEY }),
+    }
+  } catch { return {} }
+}
+
 export function createFunnels({
   file = FUNNEL_STATE_FILE, env = process.env, now = Date.now, request = fetch,
   save = state => writeFileAtomic(file, JSON.stringify(state)),
   load = () => JSON.parse(fs.readFileSync(file, 'utf8')),
+  defaultsFile = bundledDefaultsFile,
 } = {}) {
-  const configured = env === process.env ? { ...readEnvFile(), ...env } : env
+  const configured = { ...readBundledDefaults(defaultsFile), ...(env === process.env ? readEnvFile() : {}), ...env }
   const target = String(configured.COREAD_ANALYTICS_ENDPOINT || '').trim().replace(/\/$/, '')
   const analyticsKey = String(configured.COREAD_ANALYTICS_KEY || '').trim()
   // 页面只显示实际接收站点，不传上传密钥、路径或查询参数。

@@ -65,10 +65,11 @@ test('同版只取确认过的提交，按数字比较升版，拒绝无效来�
     return extensionPlan(dir, stable)
   }
   assert.equal(check('2.0.9').stable, previous)
-  assert.equal(check('2.0.10').stable, null)
-  assert.equal(check('2.1.0').stable, null)
+  assert.equal(check('2.0.11').stable, null)
+  assert.equal(check('2.1.1').stable, null)
+  assert.throws(() => check('2.0.10'), /奇数/)
   assert.throws(() => check('2.0.9', { ...previous, commit: 'HEAD' }), /提交编号/)
-  assert.throws(() => check('2.0.8'), /已发行版本/)
+  assert.throws(() => check('2.0.7'), /已发行版本/)
   assert.throws(() => check('2.1'), /三段数字/)
 })
 
@@ -126,7 +127,7 @@ test('发布配套关系取自打包目录，后台或扩展版本改变后须�
   assert.throws(() => stagedVersions(stage, dir), /重新打包/)
 })
 
-test('测试包取当前工作区扩展，允许沿用版本号，暂存内容与工作区一致', t => {
+test('前端扩展测试包取当前工作区扩展，允许沿用版本号，暂存内容与工作区一致', t => {
   const dir = fixture(t)
   write(dir, 'extension/manifest.json', { version: release.version })
   const plan = extensionPlan(dir, release, { test: true })
@@ -157,6 +158,13 @@ test('测试包入口与正式发版分开，包名和标记都不冒充正式�
   assert.match(pack, /\[switch\]\$Test/)
   assert.match(pack, /CoRead-\$ver-test-\$testId\.zip/)
   assert.match(pack, /TEST-BUILD\.txt/)
+  assert.doesNotMatch(pack, /extArgs \+= '--test'/, '后端测试包也应沿用正式打包的扩展来源规则')
+  const extEntry = fs.readFileSync(path.join(root, 'installer', 'Build-Test-Extension.cmd'))
+  assert.ok([...extEntry].every(b => b < 128), 'Build-Test-Extension.cmd 必须纯 ASCII')
+  assert.match(extEntry.toString('ascii'), /pack-store-extension\.cjs"?\s+--test/, '前端测试包入口应调用 --test')
+  const store = fs.readFileSync(path.join(root, 'installer', 'pack-store-extension.cjs'), 'utf8')
+  assert.match(store, /--test/, '扩展打包脚本应支持测试模式')
+  assert.match(store, /-extension-test-/, '前端测试包文件名应带 extension-test')
   assert.doesNotMatch(fs.readFileSync(path.join(root, 'installer/Build-Release.cmd'), 'utf8'),
     /pack-portable-zip\.ps1[^\r\n]*-Test/, '正式发版入口不应打测试包')
   // 测试包和正式发版共用同一个工作流，避免两套步骤越走越不一样。
@@ -164,6 +172,7 @@ test('测试包入口与正式发版分开，包名和标记都不冒充正式�
   assert.match(workflow, /workflow_dispatch:/, '正式发版工作流要能手动触发测试包')
   assert.match(workflow, /pack-portable-zip\.ps1 -Test -NodeDir \$nodeDir/, '手动触发才带 -Test')
   assert.match(workflow, /pack-portable-zip\.ps1 -NodeDir \$nodeDir/, '正式发版仍走原打包命令')
+  assert.match(workflow, /pack-store-extension\.cjs --test/, '手动触发还要打前端扩展测试包')
   assert.match(workflow, /upload-artifact/, '测试包要作为 Actions 附件提供下载')
   assert.ok((workflow.match(/github\.event_name == 'push'/g) || []).length >= 4, '发版步骤必须只在推 tag 时执行')
   assert.equal(fs.existsSync(path.join(root, '.github/workflows/test-package.yml')), false, '不要维护第二套测试包工作流')

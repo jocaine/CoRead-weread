@@ -175,7 +175,10 @@ async function buildAndUploadDelta({ client, bucketUrl, manifest, files, stageDi
     if (!versionPattern.test(prevVersion) || prevVersion === manifest.version) { console.log('差量：没有更早的已发布版本，本次不发差量包'); return null }
     console.log('差量：基线 = ' + prevVersion + '（' + prevFile + '）')
     const prevZip = path.join(work, prevFile)
-    const response = await fetch(bucketUrl + '/' + prefix + prevFile)
+    // 整包在 OSS 侧按 User-Agent 放行（见 bucket-policy.json）；发版脚本自己下载上一版算差量时也要带标识。
+    const response = await fetch(bucketUrl + '/' + prefix + prevFile, {
+      headers: { 'User-Agent': 'CoRead-Publisher' },
+    })
     if (!response.ok) throw new Error('下载上一个版本 zip 失败：HTTP ' + response.status)
     await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(prevZip))
     const prevExtract = path.join(work, 'prev')

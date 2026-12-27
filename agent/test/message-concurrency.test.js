@@ -204,6 +204,29 @@ test('已有搜索词和滚动位置时，代读任务仍以普通列表行出�
   assert.equal(search.value, '早前收藏')
 })
 
+test('视频页签没有任何代读记录时也显示搜索框', () => {
+  const sidebar = readFileSync(new URL('../../extension/sidebar.js', import.meta.url), 'utf8')
+  const source = sidebar.slice(sidebar.indexOf('function videoListRows('), sidebar.indexOf('async function deleteVideoConversation('))
+  const list = { hidden: false, innerHTML: '', scrollTop: 0 }
+  const search = { value: '', hidden: true }
+  const msg = { hidden: true, className: '', innerHTML: '' }
+  const count = { hidden: false, textContent: '' }
+  const ctx = vm.createContext({
+    document: {
+      getElementById: id => ({ 'nb-video-list': list, 'nb-video-search': search, 'nb-empty': msg, 'nb-books-count': count }[id]),
+      createElement: () => ({}),
+    },
+    window: {}, _nbTab: 'video', _videoHistory: [], _videoSending: new Map(), _videoSource: null,
+    _videoHistoryFailed: false, _videoHistoryLoading: false,
+    syncVideoEmptyCopy() {}, renderVideoSites() { return '' },
+  })
+  vm.runInContext(source + '\npaintVideoHistory()', ctx)
+  assert.equal(search.hidden, false, '一条记录都没有时搜索框也要显示')
+  assert.equal(list.hidden, true, '列表仍让位给空态')
+  assert.match(msg.innerHTML, /还没有代读记录/)
+})
+
+
 test('抖音和 B 站视频在语音转写完成前就显示代读进度', async () => {
   const sidebar = readFileSync(new URL('../../extension/sidebar.js', import.meta.url), 'utf8')
   const code = sidebar.slice(sidebar.indexOf('function videoListRows('), sidebar.indexOf('function paintVideoHistory('))

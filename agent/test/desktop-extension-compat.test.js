@@ -58,21 +58,16 @@ test('后台兼容仍接收更新的每一版浏览器扩展', async t => {
     const { version } = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'))
     const plan = extensionSource.extensionPlan(repo)
     assert.equal(version, plan.version, '随包扩展版本不符')
-    // 测试包故意随包当前工作区的扩展（未升版本），不要求与上架快照逐字节一致；
-    // 兼容检查仍只验证已发行的扩展版本，当前工作区扩展由扩展单测覆盖。
-    const testBuild = process.env.COREAD_TEST_BUILD === '1'
-    if (!testBuild) {
-      if (plan.stable) {
-        // 相同版本必须真正来自已发行代码，不能拿改过的页面替旧版过关。
-        const expected = pages.get(version)
-        const files = fs.readdirSync(expected, { recursive: true }).sort()
-        assert.deepEqual(fs.readdirSync(dir, { recursive: true }).sort(), files, '随包扩展文件清单不符')
-        for (const file of files) {
-          if (fs.statSync(path.join(expected, file)).isFile()) checkCopy(expected, dir, file)
-        }
+    if (plan.stable) {
+      // 相同版本必须真正来自已发行代码，不能拿改过的页面替旧版过关。
+      const expected = pages.get(version)
+      const files = fs.readdirSync(expected, { recursive: true }).sort()
+      assert.deepEqual(fs.readdirSync(dir, { recursive: true }).sort(), files, '随包扩展文件清单不符')
+      for (const file of files) {
+        if (fs.statSync(path.join(expected, file)).isFile()) checkCopy(expected, dir, file)
       }
-      pages.set(version, dir)
     }
+    pages.set(version, dir)
     const shared = path.join(programs, 'extension', 'shared')
     const repoShared = path.join(repo, 'extension', 'shared')
     for (const file of fs.readdirSync(shared)) checkCopy(repoShared, shared, file)
@@ -151,6 +146,7 @@ async function checkVersion(t, browser, extensionVersion) {
     const env = vm.createContext({
       document: { getElementById: id => elements[id] }, _videoPageUrl: video.url, _nbTab: 'video', _freeMode: false,
       _videoLoading: false, _videoSource: video, _videoSending: new Map(), _videoTabId: 10,
+      _videoRecommendationSupported: true,
       ...connection, RECEIVER: '',
       effectiveBookBase() {}, syncVideoEmptyCopy() {}, biliArticle() {}, isDouyinNoteUrl() {}, xhsNoteId() {},
       videoLabel: src => src.title, videoPendingInfo: key => env._videoSending.get(key),
@@ -165,21 +161,34 @@ async function checkVersion(t, browser, extensionVersion) {
     await env.startVideoReading()
     assert.equal(requests.length, 1)
     const [message] = requests
-    assert.equal(message.guidedReading.version, 1)
-    assert.equal(message.guidedReading.scope, 'video')
-    assert.equal(message.guidedReading.text, video.text)
-    assert.equal(message.guidedReading.input, '')
-    assert.ok(!('intent' in message.guidedReading))
+    let guided
+    if (message.videoRecommendation) {
+      // 新版扩展先提交推荐度，深度代读由 /video-conversations 的 deep-read 触发；后台仍用同一份字幕。
+      const rec = message.videoRecommendation
+      assert.equal(rec.version, 1)
+      assert.equal(rec.scope, 'video')
+      assert.equal(rec.text, video.text)
+      assert.equal(rec.input, '')
+      guided = { version: 1, input: '', scope: 'video', text: rec.text, title: rec.title, sourceUrl: rec.sourceUrl }
+    } else {
+      guided = message.guidedReading
+      assert.equal(guided.version, 1)
+      assert.equal(guided.scope, 'video')
+      assert.equal(guided.text, video.text)
+      assert.equal(guided.input, '')
+      assert.ok(!('intent' in guided))
+    }
+    const submitted = { ...message, guidedReading: guided }
     // 执行接收端真正保存请求的部分。曾在这里丢过字幕，直接把请求交给代读函数查不出来。
     const start = receiverCode.indexOf('const readingAnchors =', receiverCode.indexOf("url === '/chat'"))
     const end = receiverCode.indexOf('let replyAnnotations', start)
     assert.ok(start >= 0 && end > start)
-    const saved = vm.runInNewContext(receiverCode.slice(start, end) + '\nguidedReading', { data: message })
+    const saved = vm.runInNewContext(receiverCode.slice(start, end) + '\nguidedReading', { data: submitted })
     assert.equal(saved?.scope, 'video')
     assert.equal(saved.text, video.text)
     assert.equal(saved.title, video.title)
     assert.equal(saved.input, '')
-    return { ...message, guidedReading: JSON.parse(JSON.stringify(saved)) }
+    return { ...submitted, guidedReading: JSON.parse(JSON.stringify(saved)) }
   }
 
   async function read(start, options) {
@@ -215,7 +224,7 @@ async function checkVersion(t, browser, extensionVersion) {
     const label = {}
     let subtitle
     vm.runInNewContext(page.slice(start, end), {
-      result, embedded: false, isVideo: result.reading.scope === '整个视频', SRC: '字幕',
+      result, sourceOnly: result.sourceOnly === true, embedded: false, isVideo: result.reading.scope === '整个视频', SRC: '字幕',
       $: id => id === 'reader-tab-label' ? label : { append() {} },
       make: () => ({ append() {} }), safeUrl: () => '', contentBlock: block => { subtitle = block },
     })

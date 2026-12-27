@@ -9,7 +9,7 @@
 | `receiver/package.json` 的 `version` | Windows 后台程序版本 | 便携包 zip 名字（`pack-portable-zip.ps1`）、发版 tag 校验（GitHub Actions）、扩展 `/ping` 读到的 `desktopVersion`、自动更新清单 `latest.json` |
 | `extension/manifest.json` 的 `version` | 浏览器扩展版本 | Chrome 判断插件要不要更新、扩展的更新说明 |
 
-**推 tag 时，tag 必须等于 `v` + `receiver/package.json` 的 version。** 后台版本最后一段还必须是偶数（`pack-portable-zip.ps1` 的校验）。
+**推 tag 时，tag 必须等于 `v` + `receiver/package.json` 的 version。** 版本单双号规则：**前端扩展版本最后一段保持奇数，后台版本最后一段保持偶数**（`extension-source.cjs` 与 `pack-portable-zip.ps1` 各自校验）。例如扩展 `2.1.1`、后台 `2.1.0`。
 
 ### 怎么进位
 
@@ -52,18 +52,38 @@
 
 本地双击 `installer\Build-Release.cmd`，产物在 `installer\build\out\`。扩展未升版时跳过商店包，目录里的历史包保留。单独执行 `node installer/pack-store-extension.cjs` 可显式重建同版商店包。
 
+### 统计服务配置随包内置
+
+便携包打包时会把统计服务地址和上传密钥写入 `internal\agent\lib\analytics-defaults.json`，用户首次启动且没关闭过统计时默认开启。密钥只在打包时注入，不提交进仓库：
+
+- **本地打包**：读取本机 `data\config\env` 的 `COREAD_ANALYTICS_ENDPOINT` / `COREAD_ANALYTICS_KEY`，同名环境变量优先。
+- **GitHub Actions 发版**：在仓库 Settings → Secrets and variables → Actions 添加 Secret `COREAD_ANALYTICS_KEY`（必填，否则正式包打包中止）；接收地址默认 `https://aipitabox.site/analytics/events`，可用 Variable `COREAD_ANALYTICS_ENDPOINT` 覆盖。
+- 测试包缺密钥时只警告、继续打包，包内不含统计配置。
+
 ### 打测试包（不升版本号、不发版）
 
-日常测试、给别人试新功能时用测试包，不要为此改任何版本号：
+前端、后端可以分开打测试包，都不改任何版本号：
+
+**后端便携测试包**（完整包，测后台改动）
 
 - 双击 `installer\Build-Test.cmd`，或运行 `powershell -ExecutionPolicy Bypass -File installer\pack-portable-zip.ps1 -Test`
-- 每次测试包按打包时间自动命名：`CoRead-<版本>-test-<YYYYMMDD-HHmmss>.zip`（包内顶层目录同名）；同一秒内重复打包会自动加 `-2`、`-3`，不会覆盖已有测试包
-- 不改 `receiver/package.json`、`extension/manifest.json`、`installer/extension-release.json`，也不生成商店包、不上传任何发布源
-- 扩展直接取当前工作区的 `extension\`（包含未提交改动），所以测界面改动不需要先升扩展版本
-- 包根会多一张 `TEST-BUILD.txt`，写明这是测试包、测试包标识、打包时间、Git 提交与未提交改动
-- 文件名和官方更新器规则（`CoRead-<版本>-portable.zip`）不同，拖给 `Update-CoRead.cmd` 会被拒绝；测试包只能手动解压到单独的文件夹运行。需要保留数据时，把旧安装的 `data\` 整个复制进去
+- 产物：`installer\build\test\CoRead-<后台版本>-test-<YYYYMMDD-HHmmss>.zip`，包内顶层目录同名
+- 结构和正式便携包一致（`internal\` + `extension\`）；扩展沿用正式打包规则：扩展版本未变时取已上架快照，扩展升版时才取当前工作区
+- 包根 `TEST-BUILD.txt` 写明测试包标识、打包时间、Git 提交与未提交改动；同一秒重复打包会自动加 `-2`、`-3`
+
+**前端扩展测试包**（只有扩展，小包，测界面/扩展改动）
+
+- 双击 `installer\Build-Test-Extension.cmd`，或运行 `node installer\pack-store-extension.cjs --test`
+- 产物：`installer\build\test\CoRead-<扩展版本>-extension-test-<YYYYMMDD-HHmmss>.zip`
+- 内容是当前工作区 `extension\` 的文件（`manifest.json` 在 zip 根），不改扩展版本、不生成也不覆盖商店包
+- 解压到单独文件夹，在 Chrome 扩展页点「加载已解压的扩展程序」选那个文件夹
+
+共同点：
+
+- 不改 `receiver/package.json`、`extension/manifest.json`、`installer/extension-release.json`，不生成商店包、不上传任何发布源
+- 文件名和官方更新器规则（`CoRead-<版本>-portable.zip`）不同，拖给 `Update-CoRead.cmd` 会被拒绝；只能手动解压使用。后端测试包需要保留数据时，把旧安装的 `data\` 整个复制进去
 - 测试包里的版本号仍是当前仓库版本，所以官方更新检查会把它当成这个版本（不会自动升到正式版；以后正式版出了更高版本，检查更新会提示）
-- 也可以在 GitHub Actions 的 `Release` 工作流里手动点 `Run workflow` 打测试包：它和正式发版是**同一个工作流、同一套检出和打包步骤**，只按触发方式分流——手动触发时打包命令多一个 `-Test`，按运行机时间命名，跳过 tag 校验、OSS 上传和建 Release，只把 `CoRead-<版本>-test-<时间>.zip` 作为该次运行的附件保留 7 天（外层是 GitHub 打包的 zip，里面才是测试包）。工作流文件推到默认分支后才有手动按钮；手动运行永远不会发版
+- 也可以在 GitHub Actions 的 `Release` 工作流里手动点 `Run workflow` 打测试包：和正式发版是**同一个工作流、同一套检出和打包步骤**，手动触发时跳过 tag 校验、OSS 上传和建 Release，同时打出上面两个测试包，作为该次运行的附件保留 7 天（外层是 GitHub 打包的 zip，里面才是测试包）。工作流文件推到默认分支后才有手动按钮；手动运行永远不会发版
 - 本地 `installer\build\test\` 里的测试包会一直累积，确认不要了就手动删旧 zip；GitHub 附件 7 天后自动清理
 
 ### 推送发版标签
@@ -218,7 +238,7 @@ node installer\publish\index.mjs --key C:\Users\<你>\.coread\release-signing-ke
 | `-NodeDir <目录>` | 用一个已含 `node.exe` 的目录，**不联网下载**（CI 用这个） |
 | `-NodeVersion v24.15.0` | 指定要下载的 Node 版本 |
 | `-OutDir <目录>` | 换输出目录 |
-| `-Test` | 打测试包：不升版本号，扩展取当前工作区，输出到 `installer\build\test\`（也可直接双击 `Build-Test.cmd`） |
+| `-Test` | 打后端便携测试包：不升版本号，扩展沿用正式打包规则，输出到 `installer\build\test\CoRead-<版本>-test-<时间>.zip`（也可直接双击 `Build-Test.cmd`；前端扩展测试包用 `Build-Test-Extension.cmd`） |
 | `-WriteFolderLabels` | 生成 desktop.ini 中文显示名（**仅对自解压包有意义**，zip 解压会丢属性，见下） |
 
 ### 打出来的包里有什么

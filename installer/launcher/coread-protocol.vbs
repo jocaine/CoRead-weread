@@ -10,7 +10,7 @@
 ' any non-ASCII byte in .bat/.vbs files, so keep this file plain ASCII.
 Option Explicit
 
-Dim args, fso, here, root, rest, cut, shell, cmd
+Dim args, fso, here, root, rest, cut, shell, cmd, parent
 Set args = WScript.Arguments
 If args.Count < 1 Then WScript.Quit 0
 
@@ -23,9 +23,14 @@ If cut > 0 Then rest = Left(rest, cut - 1)
 rest = Replace(rest, "/", "")
 
 Set fso = CreateObject("Scripting.FileSystemObject")
-' This file lives in <package root>\internal\coread-protocol.vbs.
+' Portable: <package root>\internal\coread-protocol.vbs -> root is one level up.
+' Dev:      <repo root>\installer\launcher\coread-protocol.vbs -> root is two levels up.
 here = fso.GetParentFolderName(WScript.ScriptFullName)
 root = fso.GetParentFolderName(here)
+If Not fso.FileExists(fso.BuildPath(root, "Start-CoRead.vbs")) Then
+  parent = fso.GetParentFolderName(root)
+  If fso.FileExists(fso.BuildPath(parent, "Start-CoRead.vbs")) Then root = parent
+End If
 
 Set shell = CreateObject("WScript.Shell")
 Select Case rest
