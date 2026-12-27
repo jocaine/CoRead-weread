@@ -38,7 +38,7 @@ function makeEl(id = '') {
 
 const json = (value, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => value })
 
-function loadSidebar({ fetchImpl, sendMessage } = {}) {
+function loadSidebar({ fetchImpl, sendMessage, cookies } = {}) {
   const html = fs.readFileSync(HTML, 'utf8')
   const ids = new Set([...html.matchAll(/id="([A-Za-z0-9_-]+)"/g)].map(m => m[1]))
   const cache = new Map()
@@ -72,6 +72,7 @@ function loadSidebar({ fetchImpl, sendMessage } = {}) {
   const ctx = {
     document: doc, window: windowStub, fetch: fetchStub, EventSource: class { close() {} }, AbortController, URL, URLSearchParams,
     chrome: {
+      cookies: cookies || { getAll: async () => [] },
       storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} }, onChanged: { addListener() {} } },
       tabs: { query: async () => [], sendMessage: async () => null, onActivated: { addListener() {} }, onUpdated: { addListener() {} } },
       runtime: { sendMessage: sendMessage || (async () => ({ ok: true, notReader: true })), onMessage: { addListener() {} }, getURL: p => 'chrome-extension://test/' + p, id: 'test' },
@@ -396,7 +397,7 @@ test('导入成功：消息贴在对应卡片里，带 hash 在阅读器打开�
   const ok = await app.X.importBookFinderBook('zlib:TOKEN1')
   assert.equal(ok, true)
   assert.equal(calls.length, 1)
-  assert.deepEqual(calls[0].body, { source: 'zlib', id: 'zlib:TOKEN1', title: '三体全集', downloadUrl: 'https://zh.fuckanthropic.ru/dl/TOKEN1' })
+  assert.deepEqual(calls[0].body, { source: 'zlib', id: 'zlib:TOKEN1', title: '三体全集', downloadUrl: 'https://zh.fuckanthropic.ru/dl/TOKEN1', zlibAuth: [] })
   const opens = sent.filter(message => message && message.action === 'openReaderBook')
   assert.equal(opens.length, 1)
   assert.equal(opens[0].base, 'rd_' + HASH)
@@ -409,6 +410,45 @@ test('导入成功：消息贴在对应卡片里，带 hash 在阅读器打开�
   assert.match(app.X.getState().importMessage.text, /已导入/)
   assert.equal(app.X.getState().importMessage.id, 'zlib:TOKEN1')
 })
+
+test('导入中返回找书：请求不中止，再进来仍显示正在导入，完成后照常打开阅读器', async () => {
+  let releaseImport
+  const importGate = new Promise(resolve => { releaseImport = resolve })
+  const sent = []
+  const app = loadSidebar({
+    sendMessage: async message => { sent.push(message); return { ok: true } },
+    fetchImpl: async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/book-finder/search')) return json({ ok: true, source: 'multi', query: '三体', total: 2, books: BOOKS.slice(0, 2) })
+      if (u.endsWith('/book-finder/import')) {
+        await importGate
+        return json({ ok: true, hash: 'b'.repeat(64), bookId: 'rd_' + 'b'.repeat(64), name: '三体全集.epub' })
+      }
+      return json({})
+    },
+  })
+  app.X.setSupported(true); app.X.setAlive(true)
+  app.getById('bf-query').value = '三体'
+  await app.X.searchBookFinder()
+  const pending = app.X.importBookFinderBook('zlib:TOKEN1')
+  await new Promise(r => setImmediate(r))
+  assert.equal(app.X.getState().importingId, 'zlib:TOKEN1', '导入已经开始')
+  app.X.closeBookFinder()
+  assert.equal(app.X.getState().importingId, 'zlib:TOKEN1', '点返回不清掉进行中的导入')
+  await app.X.openBookFinder()
+  let out = app.getById('bf-results').innerHTML
+  assert.match(out, /正在导入…/, '再进来卡片仍显示正在导入')
+  assert.match(out, /正在下载并存入书库/, '进度说明还在')
+  assert.match(out, /data-bf-import="zlib:TOKEN1" disabled/, '导入中按钮保持禁用，不能重复点')
+  releaseImport()
+  assert.equal(await pending, true)
+  out = app.getById('bf-results').innerHTML
+  assert.match(out, /bf-message ok/)
+  assert.match(out, /已导入《三体全集\.epub》/)
+  assert.equal(sent.filter(m => m && m.action === 'openReaderBook').length, 1, '完成后只打开一次阅读器')
+  assert.equal(app.X.getState().importingId, '')
+})
+
 
 test('导入失败：提示后端原因，不打开阅读器', async () => {
   const sent = []
@@ -425,10 +465,59 @@ test('导入失败：提示后端原因，不打开阅读器', async () => {
   await app.X.searchBookFinder()
   const ok = await app.X.importBookFinderBook('zlib:TOKEN1')
   assert.equal(ok, false)
-  assert.equal(sent.length, 0)
+  assert.equal(sent.filter(message => message && message.action === 'openReaderBook').length, 0, '导入失败不打开阅读器')
   const out = app.getById('bf-results').innerHTML
   assert.match(out, /bf-message err/)
   assert.match(out, /匿名下载额度已用完/)
   assert.equal(app.X.getState().importingId, '')
   assert.equal(app.X.getState().importMessage.id, 'zlib:TOKEN1')
+})
+
+test('搜索结果按镜像源分类：Z-Library 结果按命中的镜像域名分组显示', async () => {
+  const books = [
+    { ...BOOKS[1], id: 'zlib:T1', mirror: 'z-lib.by' },
+    { ...BOOKS[1], id: 'zlib:T2', title: '三体 第二本', mirror: 'zlib.ch' },
+    { ...BOOKS[1], id: 'zlib:T3', title: '三体 第三本', mirror: 'z-lib.by' },
+  ]
+  const app = loadSidebar({ fetchImpl: async url => String(url).endsWith('/book-finder/search')
+    ? json({ ok: true, source: 'multi', query: '三体', total: 3, books })
+    : json({}) })
+  app.X.setSupported(true)
+  app.getById('bf-query').value = '三体'
+  await app.X.searchBookFinder()
+  const out = app.getById('bf-results').innerHTML
+  assert.match(out, /class="bf-group-title">Z-Library · 镜像 z-lib\.by</)
+  assert.match(out, /class="bf-group-title">Z-Library · 镜像 zlib\.ch</)
+  assert.equal((out.match(/class="bf-group"/g) || []).length, 2, '两个镜像各一组')
+  assert.ok(out.indexOf('镜像 z-lib.by') < out.indexOf('镜像 zlib.ch'), '组顺序按首次出现')
+  assert.equal((out.match(/<article class="bf-card" role="listitem">/g) || []).length, 3, '书一本不少')
+})
+
+test('导入 Z-Library 书时把浏览器里已登录的账号 Cookie 交给后端', async () => {
+  const calls = []
+  const app = loadSidebar({
+    cookies: { getAll: async ({ domain }) => String(domain).includes('z-lib.by') ? [
+      { name: 'remix_userid', value: '42', domain: '.z-lib.by' },
+      { name: 'remix_userkey', value: 'secret-key', domain: '.z-lib.by' },
+      { name: '_ga', value: 'x', domain: '.z-lib.by' },
+    ] : [] },
+    fetchImpl: async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/book-finder/search')) return json({ ok: true, source: 'multi', query: '三体', total: 1, books: [BOOKS[1]] })
+      if (u.endsWith('/book-finder/import')) {
+        calls.push(JSON.parse(init.body))
+        return json({ ok: true, hash: 'c'.repeat(64), bookId: 'rd_' + 'c'.repeat(64), name: '三体全集.epub' })
+      }
+      return json({})
+    },
+  })
+  app.X.setSupported(true)
+  app.getById('bf-query').value = '三体'
+  await app.X.searchBookFinder()
+  const ok = await app.X.importBookFinderBook('zlib:TOKEN1')
+  assert.equal(ok, true)
+  assert.deepEqual(calls[0].zlibAuth, [
+    { domain: 'z-lib.by', cookies: { remix_userid: '42', remix_userkey: 'secret-key' } },
+  ])
+  assert.ok(!JSON.stringify(calls[0]).includes('_ga'), '无关 Cookie 不交出去')
 })
