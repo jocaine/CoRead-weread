@@ -17,7 +17,7 @@ import { visibleSelectionBounds, placeSelectionTip } from './selection-tip-posit
  * 译文与进度存在 chrome.storage.local，按文件内容哈希关联：同一份 PDF 再打开就还在。
  */
 import * as pdfjsLib from './vendor/pdfjs/pdf.min.mjs'
-import { readerFormat, READER_MIME } from './reader-format.js'
+import { readerFormat, READER_MIME } from './shared/reader-format.js'
 import {
   offsetsAcrossPages,
   rangeFromOffsets,

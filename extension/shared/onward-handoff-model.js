@@ -42,7 +42,3 @@ export function validOnwardHandoff(value, content) {
     return checked.content === content ? checked.handoff : null
   } catch { return null }
 }
-
-export function handoffPartsInSelection(handoff, start, end) {
-  return handoff.parts.filter(p => p.start < end && p.end > start)
-}

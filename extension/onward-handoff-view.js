@@ -1,6 +1,6 @@
 import { sourceReferenceCopy } from './reading-source-preview.js'
-import { placeSourcePopover, revealSourceHighlight } from './source-popover-position.js'
-import { validOnwardHandoff } from './onward-handoff-model.js'
+import { placeSourcePopover, revealSourceHighlight } from './shared/source-popover-position.js'
+import { validOnwardHandoff } from './shared/onward-handoff-model.js'
 
 const sourcePreviewFor = new WeakMap()
 

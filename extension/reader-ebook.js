@@ -1,4 +1,4 @@
-import { readerFormat } from './reader-format.js'
+import { readerFormat } from './shared/reader-format.js'
 
 const WIDTH = 720
 const MAX_ENTRY = 64 * 1024 * 1024

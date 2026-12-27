@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { deflateRawSync } from 'node:zlib'
-import { readerFormat } from '../reader-format.js'
+import { readerFormat } from '../shared/reader-format.js'
 import { epubLoader } from '../reader-ebook.js'
 
 // A standard ZIP fixture with a central directory, including compressed Unicode text.

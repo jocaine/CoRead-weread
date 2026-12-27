@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { sourcePopoverBox } from '../source-popover-position.js'
+import { sourcePopoverBox } from '../shared/source-popover-position.js'
 
 const viewport = { width: 390, height: 440 }
 const size = { width: 366, height: 360 }

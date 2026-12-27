@@ -8,6 +8,8 @@
  * 按需注入的经典脚本，不能 import 模块，因此不依赖本文件。
  */
 
+export { TRANSLATE_SYSTEM_PROMPT, TRANSLATE_SYSTEM_PROMPT_OCR } from './shared/translate-protocol.js'
+
 export const RECEIVER_URL = 'http://127.0.0.1:7239'
 // 翻译/识图的模型请求统一交给本机服务（2026-12）：扩展只把内容发给它，不再直连模型域名，
 // 也就不需要 host permission，更不需要把 API Key 读进扩展。
@@ -131,22 +133,6 @@ export const RECOGNIZE_PROMPT = [
  * PDF 文字层抽出来的原文没有识别误差，**不能**带这句——否则模型会去"纠正"人名、术语和旧拼法
  * （2026-10-24 修的就是这个：重译原先一律当 OCR 处理）。
  */
-const TRANSLATE_RULES = [
-  '你是为中文读者翻译的译者，目标语言是简体中文。',
-  '用户消息里用【待译文字】和【待译文字结束】标出的是要翻译的正文；书名只用于理解语境，不要翻译书名。',
-  '1. 先读懂整句（必要时连同上文）再下笔；不要一个词一个词对照着译。原文本来就是中文时不要改写句子，只把繁体字转成简体。',
-  '2. 译成自然、通顺的现代汉语：按中文的语序和节奏重组句子，该拆的长句拆开，该提前的成分提前；',
-  '   不要保留英文的语序、从句嵌套和破折号插入语——原文用破折号插进来的补充说明，按中文习惯改成短句、括号或顺承。',
-  '3. 术语、人名、地名在同一段译文里首次出现时，可在译名后用括号注出原文，如「世俗现实（säkulare Wirklichkeit）」；前后译法保持一致。',
-  '4. 不增、不减、不改写原意：不要添加原文没有的判断、因果或评价，也不要漏掉信息；原文的论证、语气和修辞要保留。',
-  '5. 保持原文的段落划分；一段之内不要按原文的行宽断行。',
-]
-const TRANSLATE_OUTPUT_RULE = '6. 只输出一个 JSON 对象，格式为 {"translation":"…"}。不要输出解释、前后缀或 Markdown 代码块。'
-/** 原文是 OCR 认出来的才有这一条（扫描件 / 框选识别）。不编号：它说的是"输入从哪来"，不是第 6 条要求。 */
-const TRANSLATE_OCR_RULE = '另：这段原文来自截图识别，可能有错字、断行或漏字。明显的识别错误可以按上下文改正；但不要改动原文的用词和风格，也不要凭空补内容。'
-
-export const TRANSLATE_SYSTEM_PROMPT = [...TRANSLATE_RULES, TRANSLATE_OUTPUT_RULE].join('\n')
-export const TRANSLATE_SYSTEM_PROMPT_OCR = [...TRANSLATE_RULES, TRANSLATE_OCR_RULE, TRANSLATE_OUTPUT_RULE].join('\n')
 
 /** 首次解析失败后的补救 prompt：把模型上一次的输出贴回去，要求只吐 JSON。 */
 export const RETRY_PROMPT = [
@@ -243,14 +229,6 @@ export function parseRelocateReply(raw) {
   return out
 }
 
-export function normalizeApiBase(base) {
-  return String(base ?? '').trim().replace(/\/+$/, '')
-}
-
-export function chatCompletionsUrl(apiBase) {
-  return normalizeApiBase(apiBase) + '/chat/completions'
-}
-
 /**
  * 请求失败时"去掉什么再试一次"的顺序（纯函数，单测钉住）。
  *
@@ -277,44 +255,6 @@ export function planChatAttempts({
   if (startNoThinking) attempts.push({ jsonMode: wantJson, noThinking: false })
   if (wantJson) attempts.push({ jsonMode: false, noThinking: false })
   return attempts
-}
-
-/**
- * 组一次 chat/completions 的请求体。
- *
- * 两个默认开着的开关，都是 2026-11 为「重译结果格式不正确」这个报错加的
- * （实测模型 deepseek-v4-flash，同一段 136 字原文）：
- *
- *   jsonMode     response_format=json_object。上游会把输出约束成 JSON，思考也从
- *                1068 token 降到 582。我们的每条 prompt 本来就只要 JSON，没有理由不开。
- *   noThinking   thinking={"type":"disabled"}。翻译是机械活，思考对结果没帮助，代价却极大：
- *                开思考 8.1 秒 / 输出 1099 token（其中思考占 1068），关掉 0.75 秒 / 29 token。
- *                更要命的是 max_tokens 是**两者共用**的额度 —— 思考一旦吃满（实测见过
- *                思考 token 正好 2048 = 额度上限），finish_reason 变成 length、
- *                content 是空的，答案根本没生成。
- *
- * 不认 thinking 字段的上游会让请求 400，调用方（translate-background 的 chat）
- * 会去掉这个字段重发一次，之后本会话都不再发。
- */
-export function buildChatBody({
-  model, content, system = '', maxTokens = 8192, temperature = 0.2, jsonMode = true, noThinking = true,
-}) {
-  // system 只放**文字规则**：图片必须留在 user 消息里（见 buildImageContent），
-  // 所以图片翻译那条路永远不传 system。system 为空时消息形态与改动前逐字一致。
-  const messages = []
-  const sys = String(system ?? '').trim()
-  if (sys) messages.push({ role: 'system', content: sys })
-  messages.push({ role: 'user', content })
-
-  const body = {
-    model,
-    temperature,
-    max_tokens: maxTokens,
-    messages,
-  }
-  if (jsonMode) body.response_format = { type: 'json_object' }
-  if (noThinking) body.thinking = { type: 'disabled' }
-  return body
 }
 
 /**

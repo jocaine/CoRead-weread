@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildOnwardHandoff } from '../onward-handoff-model.js'
+import { buildOnwardHandoff } from '../shared/onward-handoff-model.js'
 import { renderOnwardHandoff, selectionWithinOnwardSource } from '../onward-handoff-view.js'
 
 // 只实现渲染与选区读取用到的 DOM 表面，足以验证「浮层里的原文选区 → 保存结果里的位置」。

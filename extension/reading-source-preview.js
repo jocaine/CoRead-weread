@@ -1,3 +1,5 @@
+export { sentenceSourceAnchors } from './shared/reading-source-preview.js'
+
 export function sourceReferenceCopy({ video = false, handoff = false, preview = false, context = false } = {}) {
   const material = video ? '字幕' : '原文'
   const voice = handoff ? '交代' : '讲解'
@@ -7,27 +9,6 @@ export function sourceReferenceCopy({ video = false, handoff = false, preview = 
     detail: preview ? '这是从接读位置开始的后文，用来说明接下来读什么。'
       : `黄色标出与这句${voice}对应的内容。${context ? '其余文字是前后文。' : ''}`,
   }
-}
-
-// 用等长空格替换内部标记，保留备注使用的文字位置，同时找出可见句子的完整起止。
-export function sentenceSourceAnchors(text, limit) {
-  text = String(text || '')
-  const plain = text.replaceAll('[原文]', '    ')
-  const spans = [...plain.matchAll(/[^。！？!?…；;\n]+[。！？!?…；;]?/gu)]
-    .map(m => ({ start: m.index + m[0].length - m[0].trimStart().length, end: m.index + m[0].trimEnd().length }))
-    .filter(s => s.end > s.start)
-  const out = []
-  for (const [hit, match] of [...text.matchAll(/\[原文\]/g)].entries()) {
-    if (hit >= limit) break
-    let at = match.index - 1
-    while (at >= 0 && /\s/.test(plain[at])) at--
-    const span = spans.find(s => at >= s.start && at < s.end)
-    if (!span) continue
-    const previous = out.find(s => s.start === span.start && s.end === span.end)
-    if (previous) previous.hits.push(hit)
-    else out.push({ ...span, hits: [hit] })
-  }
-  return out
 }
 
 export function sourcePreviewParts(text, ranges, context = 90) {

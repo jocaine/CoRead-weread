@@ -1,4 +1,4 @@
-import { placeSourcePopover, revealSourceHighlight } from './source-popover-position.js'
+import { placeSourcePopover, revealSourceHighlight } from './shared/source-popover-position.js'
 import { sentenceSourceAnchors, sourcePreviewParts, sourceReferenceCopy } from './reading-source-preview.js'
 import { confirmReadingDelete } from './reading-delete.js'
 import { noteInBlock, notesInReadingOrder, emphasisHtml, tocEntries } from './guided-reading-model.js'
