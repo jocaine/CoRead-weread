@@ -928,3 +928,4 @@ dialog h2 { font-size: 17px; font-weight: 600; margin: 0 0 14px; }
 :root[data-appearance="night"] #source-reader-scroll::-webkit-scrollbar-thumb { background-color: var(--ink-3); }
 :root[data-appearance="night"] .source-cite { --cite-band: rgba(255,255,255,.08); }
 :root[data-appearance="night"] .source-cite:is(:hover, :focus-visible) { --cite-band: rgba(255,255,255,.14); }
+.source-only .view-switch { display: none; }

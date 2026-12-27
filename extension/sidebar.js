@@ -19,6 +19,8 @@ function reportExtensionToHost() {
 }
 
 const RECEIVER = 'http://127.0.0.1:7239'
+// 使用教程（帮助页）：托管在官网，从「⋯ → 使用教程」打开（2026-12-27）。
+const HELP_PAGE_URL = 'https://aipitabox.site/coread/help/'
 // 专页里的对话固定属于该代读；阅读其他标签页不改变它的归属。
 const _readingEmbedContext = (() => {
   if (!String(location.href).includes('readingConversation=')) return null
@@ -1013,6 +1015,7 @@ let _replyAnnotationsSupported = false
 let _onwardSupported = false
 let _guidedReadingSupported = false
 let _videoRecommendationSupported = false
+let _bookFinderSupported = false
 let _noteReadingSupported = false
 let _backendAlive = null    // null 表示首次检查还没结束，首次失败也要立即显示连接帮助
 let _sseOpen = false        // SSE 连接：回复能不能实时推过来（决定灯够不够绿）
@@ -1053,11 +1056,6 @@ function setBackendAlive(alive) {
       maybeLoadBookHistory()
     }
   }
-  // 本机服务刚起来：补一次"图里有几个点"的基线（见 initGraphCoachBaseline）。
-  // 少了它，先开侧栏后启动 CoRead 的用户永远等不到第一个知识点的引导。
-  if (alive && !was) {
-    initGraphCoachBaseline()
-  }
 }
 
 function setSseOpen(open) {
@@ -1078,6 +1076,7 @@ async function pingOnce() {
     _onwardSupported = r.ok && info?.onwardReadingVersion === 1
     _guidedReadingSupported = r.ok && info?.guidedReadingVersion === 1
     _videoRecommendationSupported = r.ok && info?.videoRecommendationVersion === 1
+    _bookFinderSupported = r.ok && Number(info?.bookFinderVersion) >= 3
     _noteReadingSupported = r.ok && info?.noteReadingVersion === 1
     setBackendAlive(r.ok)
   } catch {
@@ -2887,6 +2886,25 @@ let _nbShown = false       // 无书界面上一轮是否可见：只在「隐�
 let _nbRenderKey = null    // 上次渲染的书单指纹：没变就不重建 DOM（见 renderNoBookList）
 const NB_SEARCH_MIN = 6    // 书多于这个数才显示搜索框（书少时它只是白占一行）
 
+// ── 找书（2026-12）：无书页里的独立入口，打开后占据 #no-book-view 那一格 ──
+let _bookFinderOpen = false
+let _bookFinderStatus = 'idle'      // idle | loading | done | error
+let _bookFinderData = null          // { query, source:'multi', total, sources, books:[{ id, source, title, formats, size, downloads, pageUrl }] }
+let _bookFinderError = ''
+let _bookFinderSeq = 0             // 请求代号：换一次搜索/关闭后，旧响应不能覆盖新界面
+// 直接导入（2026-12）：正在导入的书 id、导入结果提示（id 指向哪张卡片）。
+let _bookFinderImportingId = ''
+let _bookFinderImportMessage = null          // null | { id, text, kind: '' | 'ok' | 'err' }
+// 分页（2026-12 用户定调）：按 1 2 3… 页码翻页，界面每页固定只放 10 本（后端一次可能返回一批，这里再切页）。
+const BOOK_FINDER_PAGE_SIZE = 10
+let _bookFinderPool = []          // 已从后端取回的全部书，按批次顺序排好
+let _bookFinderNextCursor = ''    // 后端下一批的游标（空 = 没有更多批次）
+let _bookFinderBatches = []       // 后端返回的批次（保留 sources/query 等信息）
+let _bookFinderPage = 1
+let _bookFinderPageLoading = false
+let _bookFinderPageError = ''
+let _bookFinderPageTarget = 0      // 正在加载的目标页（用于提示「正在加载第 N 页…」）
+
 // ── 无书默认界面 ──────────────────────────────────────────────────────────────
 // 显示/隐藏 + 同步禁用聊天输入（无书时发消息没有归属书，历史回放无从展示，
 // 直接禁用输入让行为规范）
@@ -2896,9 +2914,10 @@ function renderBottomSlot(noBook) {
   const footer = document.getElementById('footer')
   const disconnected = !_backendAlive
   const showReadingShortcut = !!noBook && _nbTab === 'video'
-  const showReaderBar = !!noBook && !disconnected && !showReadingShortcut && !_booksFailed
+  const finderOpen = !!noBook && _bookFinderOpen
+  const showReaderBar = !!noBook && !disconnected && !showReadingShortcut && !_booksFailed && !finderOpen
   if (readerBar) readerBar.hidden = !showReaderBar
-  if (footer) footer.hidden = disconnected || showReaderBar || showReadingShortcut
+  if (footer) footer.hidden = disconnected || showReaderBar || showReadingShortcut || finderOpen
 }
 
 function renderNoBookView() {
@@ -2909,7 +2928,12 @@ function renderNoBookView() {
   const showList = !!_backendAlive && noBook
   const showChat = !!_backendAlive && !noBook
   const noFreeConversation = _freeMode && !_freeKey
-  if (view) view.hidden = !showList
+  // 找书面板只属于无书界面。离开无书（有书/自由模式/断线）就收起，下次进来不自动弹回。
+  if (!showList) _bookFinderOpen = false
+  const finderOpen = showList && _bookFinderOpen
+  if (view) view.hidden = !showList || finderOpen
+  const finder = document.getElementById('book-finder')
+  if (finder) finder.hidden = !finderOpen
   const connection = document.getElementById('nb-connection')
   // 首轮检查还没返回（null）时也先显示连接提示，别让整个侧栏只剩顶栏。
   if (connection) connection.hidden = _backendAlive === true
@@ -3084,7 +3108,7 @@ function buildBookItem(b) {
     (readerBook ? `<button class="bi-open" title="用 CoRead 阅读器打开">读</button>` : '') +
     // 垃圾桶删的是**记录**，不是那个 PDF 文件——这一点对所有书都成立，所以说明统一。
     // 阅读器里的书要删原件得去阅读器「书库」（见 deleteBook 的注释：两个界面各代表一样东西）
-    `<button class="bi-del" title="删除这本书的讨论记录（PDF 原件留在阅读器书库里）">${ICON_TRASH}</button>`
+    `<button class="bi-del" title="删除这本书的讨论记录（原件留在阅读器书库里）">${ICON_TRASH}</button>`
   // 阅读器里的书：整行点击 = 去读（那才是用户点它时想干的事）；
   // 微信读书的书：整行点击仍然是看讨论记录（那些书在微读里打开，这里没有原文可读）
   item.addEventListener('click', () => { readerBook ? openInReader(b) : pickBook(b) })
@@ -3158,17 +3182,14 @@ function setNbTab(tab, { auto = false } = {}) {
 
 /**
  * 视频页签的界面状态：收起网页阅读源卡，
- * 顶部那张状态卡也整张让位 —— 视频空态由书单区那张居中的卡说完，两张卡说同一件事太啰嗦。
- *
- * ⚠️ 这里藏状态卡是安全的，因为页签行在 DOM 里排在它**之前**（.nb-tabbar 是
- * #no-book-view 的第一个元素）。2026-12 踩过：页签原先排在状态卡后面，一藏卡，
- * 上面少了 85px，下面的页签跟着往上一跳 —— 用户看到的就是"点视频页签，页签换位置了"。
- * 以后要往顶部塞东西，只能塞在页签行的**下面**。
+ * 视频空态由书单区那张居中的卡说明。页签行固定在 DOM 最前，内容增减不影响它的位置。
  */
 function applyNbTabState() {
   const video = _nbTab === 'video'
   const favoriteShortcut = document.getElementById('nb-favorite-shortcut')
   if (favoriteShortcut) favoriteShortcut.hidden = !video
+  const finderRow = document.getElementById('nb-finder-row')
+  if (finderRow) finderRow.hidden = video
   if (video) {
     const webCard = document.getElementById('nb-web-card')
     if (webCard) webCard.hidden = true
@@ -3182,8 +3203,6 @@ function applyNbTabState() {
     if (videoList) videoList.hidden = true
     if (videoSearch) videoSearch.hidden = true
   }
-  const head = document.querySelector('#no-book-view .nb-head')
-  if (head) head.hidden = video
 }
 
 function ensureNbTabs() {
@@ -3553,66 +3572,105 @@ function videoListRows(history, localRows, queue) {
 
 // 点击时立即按视频记住开合状态。评语和深读按钮的点击都不应触发整行的打开操作。
 function videoRecommendationPanel(v, failed) {
-  const { score, recommended, comment, qualityComment, personalComment } = v.recommendation
+  const { score, recommended, comment, qualityComment, personalComment, qualityScore, personalScore } = v.recommendation
   const rec = document.createElement('div')
-  rec.className = 'nv-recommendation'
+  rec.className = 'nv-recommendation' + (recommended ? ' is-positive' : '')
   rec.title = '' // 不继承整行“打开代读结果”的提示
   rec.addEventListener('click', event => event.stopPropagation())
 
-  const parts = [['视频质量', qualityComment], ['对你而言', personalComment]]
+  const qualityLabel = v.recommendation.scope === 'note' ? '内容质量' : '视频质量'
+  const parts = [[qualityLabel, qualityComment], ['对你而言', personalComment]]
     .filter(([, body]) => body?.trim())
   const hasComment = parts.length > 0 || !!comment?.trim()
   const summary = document.createElement(hasComment ? 'button' : 'span')
   summary.className = 'nv-recommendation-summary'
-  const value = document.createElement('span')
-  value.className = 'nv-recommendation-score'
-  value.textContent = String(score)
-  const scale = document.createElement('span')
-  scale.className = 'nv-recommendation-scale'
-  scale.setAttribute('aria-hidden', 'true')
-  const fill = document.createElement('span')
-  fill.style.width = score + '%'
-  if (recommended) fill.className = 'is-recommended'
-  scale.append(fill)
+  // 折叠行只留结论：推荐 / 不推荐。分数、分项和评语都收进展开里，
+  // 列表负责扫；强调色留给右侧唯一的动作。
   const verdict = document.createElement('span')
-  verdict.className = 'nv-recommendation-verdict'
-  verdict.textContent = recommended ? '推荐' : '不推荐'
-  summary.append(value, scale, verdict)
+  verdict.className = 'nv-recommendation-verdict' + (recommended ? ' is-positive' : '')
+  const mark = document.createElement('span')
+  mark.className = 'nv-recommendation-mark'
+  mark.setAttribute('aria-hidden', 'true')
+  mark.innerHTML = recommended
+    ? '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m2.2 6.2 2.3 2.3 5.3-5.2"/></svg>'
+    : '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M2.2 6h7.6"/></svg>'
+  const word = document.createElement('span')
+  word.textContent = recommended ? '推荐' : '不推荐'
+  verdict.append(mark, word)
+  // 结论和箭头同属一组：换行时箭头不会掉到下一行单独站着。
+  const advice = document.createElement('span')
+  advice.className = 'nv-recommendation-advice'
+  advice.append(verdict)
+  summary.append(advice)
   rec.append(summary)
 
   if (hasComment) {
     const arrow = document.createElement('span')
     arrow.className = 'nv-recommendation-chevron'
     arrow.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>'
-    summary.append(arrow)
+    advice.append(arrow)
+    // 展开 / 收起做连续的高度与透明度过渡：外层 0fr↔1fr，内层 overflow:hidden。
+    // hidden 仍由这里逐帧切换（收起时 aria-hidden 同步为 true），测试与无障碍树看到的都是真实状态。
+    const body = document.createElement('div')
+    body.id = 'nv-comment-' + v.key
+    body.className = 'nv-recommendation-body'
+    const clip = document.createElement('div')
+    clip.className = 'nv-recommendation-clip'
     const text = document.createElement(parts.length ? 'dl' : 'p')
-    text.id = 'nv-comment-' + v.key
     text.className = 'nv-recommendation-comment'
     if (!parts.length) text.textContent = comment
-    for (const [label, body] of parts) {
+    for (const [label, bodyText] of parts) {
       const title = document.createElement('dt')
       title.textContent = label
       const detail = document.createElement('dd')
-      detail.textContent = body
+      detail.textContent = bodyText
+      // 分项分放在对应小标题的右边（「视频质量 70 分」），不等到整段评语说完。
+      const dimensionScore = label === qualityLabel ? qualityScore : personalScore
+      if (Number.isInteger(dimensionScore)) {
+        const points = document.createElement('span')
+        points.className = 'nv-recommendation-part-score'
+        points.textContent = `${dimensionScore} 分`
+        points.title = `${label}评分：${dimensionScore}`
+        title.append(points)
+      }
       text.append(title, detail)
     }
-    rec.append(text)
+    // 综合推荐度仍放在评语之后，给整段判断收尾；分项分跟着各自的小标题。
+    const total = document.createElement('p')
+    total.className = 'nv-recommendation-total'
+    total.textContent = `推荐度 ${score} / 100`
+    clip.append(text, total)
+    if (Number(v.recommendationId) > 0) {
+      const source = document.createElement('button')
+      source.type = 'button'
+      source.className = 'nv-source'
+      source.textContent = v.recommendation.scope === 'note' ? '查看原文' : '查看字幕原文'
+      source.title = v.recommendation.scope === 'note' ? '打开这条笔记的原文' : '打开这份推荐依据的字幕原文'
+      source.addEventListener('click', event => {
+        event.stopPropagation()
+        void openVideoReadingResult(v.recommendationId, v.title)
+      })
+      clip.append(source)
+    }
+    body.append(clip)
+    rec.append(body)
     summary.type = 'button'
-    summary.setAttribute('aria-controls', text.id)
-    summary.setAttribute('aria-label', `AI 推荐度 ${score} 分，${recommended ? '推荐' : '不推荐'}，评语`)
+    summary.setAttribute('aria-controls', body.id)
+    summary.setAttribute('aria-label', `推荐度 ${score} / 100，建议：${recommended ? '推荐' : '不推荐'}，评语`)
     const sync = () => {
       const open = _videoRecommendationExpanded.has(v.key)
-      text.hidden = !open
+      body.hidden = !open
+      body.setAttribute('aria-hidden', String(!open))
       summary.setAttribute('aria-expanded', String(open))
       summary.title = open ? '收起评语' : '展开评语'
     }
     sync()
     summary.addEventListener('click', () => {
-      if (text.hidden) _videoRecommendationExpanded.add(v.key)
+      if (body.hidden) _videoRecommendationExpanded.add(v.key)
       else _videoRecommendationExpanded.delete(v.key)
       sync()
       // 只在用户亲手展开时露出被底边挡住的文字，后台刷新不滚动列表。
-      if (!text.hidden) rec.scrollIntoView({ block: 'nearest' })
+      if (!body.hidden) rec.scrollIntoView({ block: 'nearest' })
     })
   }
   if (!failed) {
@@ -3709,8 +3767,12 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
     const failed = !!v.failed && !v.pending && !v.latestId
     const unreadResult = !v.pending && videoResultIsUnread(v.latestId)
     const unreadReply = videoResultIsUnread(v.latestReplyId)
+    // 推荐结果本身也能点开：打开时按推荐结果编号读回当时的字幕 / 笔记原文。
+    // 已经做过深度代读的项仍优先打开最新的代读结果。
+    const recommendationSourceId = !v.pending && Number(v.recommendationId) > 0 ? Number(v.recommendationId) : 0
+    const sourceLabel = v.recommendation?.scope === 'note' ? '原文' : '字幕原文'
     row.classList.toggle('nv-unread', unreadResult || unreadReply)
-    row.dataset.id = v.pending ? '' : String(v.latestId || '')
+    row.dataset.id = v.pending ? '' : String(v.latestId || recommendationSourceId || '')
     row.dataset.key = String(v.key || '')
     // 点开结果页时把标题带过去：新标签页一出现就能显示是哪支视频，而不是笼统的“代读”
     row.dataset.title = String(v.title || '')
@@ -3721,6 +3783,8 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
     const canRetry = failed && Number(v.failedReplyId) > 0
     if (canRetry) row.dataset.replyId = String(v.failedReplyId)
     if (failed) row.dataset.error = String(v.lastError || '')
+    if (failed) row.dataset.failedKind = v.recommendationFailed
+      ? (v.recommendationErrorKind === 'balance' ? 'balance' : 'recommendation') : 'reading'
     // 失败态必须有自己的措辞：这时候既没有上次结果、也不是在跑，说"还没有结果"会让人
     // 以为再等等就有（2026-12 用户实报"这一项点不开"，就是这么被误读的）。
     row.title = v.preparing || v.pending ? '' : unreadReply
@@ -3728,9 +3792,11 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
       : v.favoritePhase
       ? [v.favoritePhase, v.error].filter(Boolean).join(' · ')
       : failed
-        ? '这次代读失败了' + (String(v.lastError || '').trim() ? '：' + String(v.lastError).trim().slice(0, 80) : '')
-          + '（打开原页面可重新发起代读）'
-        : (unreadResult ? '代读结果尚未浏览' : v.latestId ? '打开最近一次代读结果' : v.recommendation ? '点「深度代读」继续' : '这份代读还没有结果')
+        ? (v.recommendationFailed && v.recommendationErrorKind === 'balance'
+          ? '模型 API 余额不足（402 Insufficient Balance），充值后点「重试」重新获取推荐度'
+          : '这次代读失败了' + (String(v.lastError || '').trim() ? '：' + String(v.lastError).trim().slice(0, 80) : '')
+            + '（打开原页面可重新发起代读）')
+        : (unreadResult ? '代读结果尚未浏览' : v.latestId ? '打开最近一次代读结果' : v.recommendation ? '打开' + sourceLabel + '（点右侧「深度代读」可继续代读）' : '这份代读还没有结果')
     // 缩略图（4:3）：有封面用封面；没有（或加载失败）**直接写"暂无封面"**——
     // 用户明确否掉了"看起来像正在加载"的两版（色块+首字、渐变+播放键）。
     const thumb = document.createElement('span')
@@ -3767,9 +3833,20 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
     }
     const main = document.createElement('span')
     main.className = 'nv-main'
-    const title = document.createElement('div')
+    const titleText = String(v.title || words.fallback)
+    // 整行点击只是鼠标捷径；有结果可打开（失败时可说明原因）才把标题做成真按钮，
+    // 键盘 Tab 能到、Enter/Space 能开。没动作的行保持普通文字，不塞一个按了没反应的按钮。
+    const titleCanAct = !v.pending && !_videoSending.has(v.key) && (Number(v.latestId) > 0 || recommendationSourceId > 0 || failed)
+    const title = document.createElement(titleCanAct ? 'button' : 'div')
     title.className = 'nv-title'
-    title.textContent = String(v.title || words.fallback)
+    title.textContent = titleText
+    if (titleCanAct) {
+      title.type = 'button'
+      title.setAttribute('aria-label', Number(v.latestId) > 0
+        ? `打开「${titleText}」的代读结果`
+        : recommendationSourceId > 0 ? `打开「${titleText}」的${sourceLabel}`
+          : `查看「${titleText}」这次代读失败的原因`)
+    }
     // 元信息一行：作者·字数·日期（或代读进度）在左，**来源站点在右**，删除按钮钉在最右端。
     //
     // 来源站是"元信息"，不是标题的一部分。第一版把它放在标题那一行右端（2026-12 用户否掉
@@ -3802,7 +3879,13 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
       // 一次都没成功的行（2026-12）：和运行态一样用"●"占住元信息行，但换成失败的字和色。
       // 不写作者/字数——那是"读完了"的信息，摆在失败旁边会让人以为只是打不开内容。
       meta.classList.add('failed')
-      metaText.textContent = (v.recommendationFailed ? '● 推荐失败' : '● 代读失败') + (fmtBookDate(v.failedAt || v.updatedAt) ? ' · ' + fmtBookDate(v.failedAt || v.updatedAt) : '')
+      const failedLabel = v.recommendationFailed
+        ? (v.recommendationErrorKind === 'balance' ? '● 余额不足' : '● 推荐失败')
+        : '● 代读失败'
+      if (v.recommendationFailed && v.recommendationErrorKind === 'balance') {
+        metaText.title = '模型 API 余额不足，充值后点「重试」重新获取推荐度'
+      }
+      metaText.textContent = failedLabel + (fmtBookDate(v.failedAt || v.updatedAt) ? ' · ' + fmtBookDate(v.failedAt || v.updatedAt) : '')
     } else {
       metaText.textContent = [
         owner,
@@ -3824,7 +3907,7 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
     const del = document.createElement('button')
     del.type = 'button'
     del.className = 'nv-del'
-    del.title = `删除这${words.measure}${words.noun}的代读记录`
+    del.title = `删除这${words.measure}${words.noun}的全部记录`
     del.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>'
     del.addEventListener('click', (e) => { e.stopPropagation(); deleteVideoConversation(v) })
     meta.append(metaText)
@@ -3856,18 +3939,27 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
       retryBtn.type = 'button'
       retryBtn.className = 'nv-retry'
       retryBtn.textContent = '重试'
-      retryBtn.title = v.recommendationFailed ? '使用已保存的字幕重新获取推荐度' : '用已保存的正文重新代读，不用回原页面'
+      retryBtn.title = v.recommendationFailed
+        ? (v.recommendationErrorKind === 'balance'
+          ? '模型 API 余额不足，充值后用已保存的字幕重试获取推荐度'
+          : '使用已保存的字幕重新获取推荐度')
+        : '用已保存的正文重新代读，不用回原页面'
       retryBtn.addEventListener('click', (e) => { e.stopPropagation(); retryVideoReading(v, retryBtn) })
       meta.append(retryBtn)
     }
     meta.append(siteEl)
-    if (!v.favoritePhase && !_videoSending.has(v.key)) meta.append(del)
+    if (!v.favoritePhase && !_videoSending.has(v.key)) {
+      meta.append(del)
+      row.classList.add('nv-has-del') // 粗指针下给常显的删除按钮让出 44px
+    }
     main.append(title, meta)
     row.append(thumbWrap, main)
     const current = listEl.children[index++]
     if (Number.isFinite(v.recommendation?.score)) {
       row.dataset.recommendationId = String(v.recommendationId)
-      row.append(videoRecommendationPanel(v, failed))
+      // 结论按钮留在标题列原来的位置；展开后的评语由面板自己向左铺满整行
+      // （样式见 .nv-recommendation-body），不移动「推荐 / 不推荐」标签。
+      main.append(videoRecommendationPanel(v, failed))
       // 同一任务只更新秒数或进度时，保留评语上的选区和键盘焦点。
       // pendingSince 也是删除按钮要停止的任务编号，换了任务就要换掉旧按钮。
       if (v.pending) {
@@ -3887,8 +3979,11 @@ function paintVideoHistory({ revealNewReading = false } = {}) {
 }
 
 /**
- * 删除一支视频的代读记录（2026-12 用户定调）：**连带它这场对话里的代读结果一起删**。
- * 结果就是该对话里带 guidedReading 的 assistant 消息，所以删整个对话就够了；
+ * 删除列表里的一个视频项（2026-12 用户定调；2026-12-26 按“先推荐、可选深度代读”重新划清）：
+ * 这里是**删整项**，推荐结论、深度代读和这场对话一起删。只删深度代读的入口在结果页的
+ * 「删除代读」，那条路会保留推荐结论，列表项回到“只有推荐”的状态（见 receiver /guided-reading）。
+ *
+ * 整项删除要连带该对话里所有用户可见内容，所以删整个对话就够；
  * 不逐个删结果——那种"删了列表项、结果页还在"的半删法更容易把人绕晕。
  *
  * 正在代读时删除 = **先停止，再删除**（2026-12 用户定调）：删除动作本身只是删库，
@@ -3900,12 +3995,15 @@ async function deleteVideoConversation(item) {
   const words = videoKindWords(item?.key)
   const title = String(item?.title || `这${words.measure}${words.noun}`)
   const pending = !!item?.pending
+  const hasDeepRead = Number(item?.latestId) > 0
   const ok = await showConfirm(
-    pending ? '停止代读并删除这条记录？' : `删除这${words.measure}${words.noun}的代读记录？`,
+    pending ? `停止处理并删除这${words.measure}${words.noun}的全部记录？` : `删除这${words.measure}${words.noun}的全部记录？`,
     pending
-      ? `${words.noun}「${title}」正在代读。删除会先停止这次代读（已经读好的部分不会保留），再把记录一起删掉，不能恢复。`
-      : `${words.noun}「${title}」的代读结果会一起删除，不能恢复。`,
-    { okText: pending ? '停止并删除' : '删除' })
+      ? `${words.noun}「${title}」正在处理。删除会先停止当前任务；已有的推荐结论、深度代读和这场对话都会删除，不能恢复。`
+      : hasDeepRead
+        ? `${words.noun}「${title}」的推荐结论、深度代读和这场对话会一起删除，不能恢复。`
+        : `${words.noun}「${title}」的推荐结论、原文和这场对话会一起删除，不能恢复。`,
+    { okText: pending ? '停止并删除' : '删除全部' })
   if (!ok) return
   // 先发停止信号：只删库不会打断 agent 正在跑的任务（停止在 agent 的下一个检查点生效）。
   // targetTs 用 pendingSince——它就是这轮提问落库的 timestamp，agent 只消费发给这一轮的信号
@@ -3935,7 +4033,7 @@ async function deleteVideoConversation(item) {
     _videoRecommendationExpanded.delete(item.key)
     _videoHistory = (_videoHistory || []).filter((x) => x.key !== item.key)
     paintVideoHistory()
-    showToast(pending ? '已停止代读并删除记录' : `已删除这${words.measure}${words.noun}的代读记录`)
+    showToast(pending ? '已停止处理并删除全部记录' : `已删除这${words.measure}${words.noun}的全部记录`)
   } catch (e) {
     showToast(String((e && e.message) || '删除失败，请重试'), true)
   } finally {
@@ -4426,7 +4524,9 @@ async function startVideoReading() {
     if (!_guidedReadingSupported || (isNote && !_noteReadingSupported)) {
       throw Error('请先从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用代读。')
     }
-    const recommendationMode = !isArticle && !isNote
+    // 视频与图文笔记都先交给推荐逻辑判断：小红书、抖音的笔记不再绕过评分直接深度代读。
+    // B 站图文没有字幕 / 笔记正文那条范围，仍走原来的整篇代读。
+    const recommendationMode = !isArticle
     if (recommendationMode && !_videoRecommendationSupported) {
       throw Error('当前主程序还不支持视频推荐，请更新并重启 CoRead 后重试。')
     }
@@ -4438,7 +4538,7 @@ async function startVideoReading() {
         signal,
         confirmCloud: seconds => showConfirm('转写这段长视频？',
           '约 ' + Math.ceil(seconds / 60) + ' 分钟的音频将分段发送给云端服务，按时长计费。' +
-          '可在「模型 API 配置 → 语音识别」改用本地模型。', { okText: '继续转写' }),
+          '可在「模型配置 → 语音识别」改用本地模型。', { okText: '继续转写' }),
         progress(done, total) {
           if (signal?.aborted) return
           row.preparing = '已转写 ' + fmtDuration(done) + (total ? ' / ' + fmtDuration(total) : '')
@@ -4521,7 +4621,7 @@ async function startVideoReading() {
     const resp = await fetch(`${RECEIVER}/chat`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        content: (recommendationMode ? '视频推荐' : (isArticle || isDouyinNote ? '图文代读' : isNote ? '笔记代读' : '视频代读')) + '\n\n' + title,
+        content: (recommendationMode ? (isNote ? '笔记推荐' : '视频推荐') : (isArticle || isDouyinNote ? '图文代读' : isNote ? '笔记代读' : '视频代读')) + '\n\n' + title,
         bookId: key,
         bookTitle: title,
         [recommendationMode ? 'videoRecommendation' : 'guidedReading']: isArticle
@@ -4609,6 +4709,8 @@ async function startDeepVideoReading(item) {
     })
     const result = await response.json().catch(() => null)
     if (!response.ok || !result?.ok) throw Error(result?.error || '深度代读未提交，请稍后重试。')
+    // 主程序判定当前推荐已有一份完成的代读（去重）：不重复提交，直接打开已有结果。
+    if (result.existingId) { openVideoReadingResult(Number(result.existingId), item.title); return }
     Object.assign(row, { preparing: '', pending: true, pendingSince: result.timestamp })
   } catch (e) {
     showToast(String(e.message || '深度代读未提交，请稍后重试。'), true)
@@ -4646,6 +4748,15 @@ document.getElementById('nb-video-list')?.addEventListener('click', (event) => {
       // 整段塞进 toast 会挤成两行还听不清重点。第一句已经说明了"失败了"这个事实，
       // 后半句该讲的是下一步（重试入口在哪），不是复述程序内部流程。
       const why = String(row.dataset.error || '').trim().split(/[。；]/)[0]
+      if (row.dataset.failedKind === 'balance') {
+        showToast('推荐度获取失败：模型 API 余额不足（402 Insufficient Balance），充值后点「重试」。', true)
+        return
+      }
+      if (row.dataset.failedKind === 'recommendation') {
+        showToast((why ? '这次推荐失败了：' + why + '。' : '这次推荐失败了，还没有推荐度。')
+          + (row.dataset.replyId ? '点这一行上的「重试」可以重新获取推荐度。' : videoRetryHint(row.dataset.key)), true)
+        return
+      }
       showToast((why ? '这次代读失败了：' + why + '。' : '这次代读失败了，没有结果可打开。')
         + (row.dataset.replyId ? '点这一行上的「重试」可以重新代读。' : videoRetryHint(row.dataset.key)), true)
     }
@@ -4696,8 +4807,7 @@ function renderNoBookList() {
   if (key === _nbRenderKey) return
   _nbRenderKey = key
 
-  // 状态消息统一版式：一枚图标 + 一句话 + 可选的一行小字（都比纯文字居中好看，
-  // 也和上面那张状态卡用的是同一枚图标）
+  // 状态消息统一版式：一枚图标 + 一句话 + 可选的一行小字（都比纯文字居中好看）
   const showMsg = (title, sub, opts) => {
     listEl.hidden = true
     if (!msgEl) return
@@ -4727,6 +4837,387 @@ function renderNoBookList() {
   listEl.innerHTML = ''   // 元素随节点一起丢弃，事件监听不会残留
   for (const b of list) listEl.appendChild(buildBookItem(b))
 }
+
+// ── 找书（2026-12 用户定调：只保留苦瓜书盘 + Z-Library；苹果式克制）──────────────
+// 面板只有导航、搜索框、结果。结果不再玩「主卡片 + 副列表互相顶替」：所有书目同一张卡片，
+// 每张卡片自带操作按钮。初始空态给图标 + 一句短指引（不堆段落），搜索框带清除按钮。
+const BF_ICON_DOWNLOAD = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M5 20h14"/></svg>'
+const BF_ICON_EXTERNAL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/></svg>'
+const BF_ICON_BOOK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4.5h11.5A2.5 2.5 0 0 1 19 7v12.5H7.5A2.5 2.5 0 0 1 5 17z"/><path d="M5 17a2.5 2.5 0 0 1 2.5-2.5H19"/><path d="M9 8h6"/></svg>'
+const BF_ICON_SEARCH_EMPTY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m15.6 15.6 4.2 4.2"/><path d="M8.5 10.8h4.6"/></svg>'
+const BF_ICON_ALERT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5"/><path d="M12 16.5h.01"/></svg>'
+const BF_ICON_PAGE_PREV = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.5 6-6 6 6 6"/></svg>'
+const BF_ICON_PAGE_NEXT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg>'
+
+function bfSafeBookUrl(raw) {
+  try {
+    const url = new URL(String(raw || ''))
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : ''
+  } catch { return '' }
+}
+
+function bfSourceLabel(book) {
+  return String((book && (book.sourceLabel || book.source)) || '书源')
+}
+
+function bfBookCardHtml(book) {
+  const id = String(book.id || '')
+  const formats = (Array.isArray(book.formats) ? book.formats : []).map(String).filter(Boolean)
+  const metaParts = []
+  if (formats.length) metaParts.push(formats.join('、'))
+  if (book.size) metaParts.push('文件 ' + book.size)
+  const metaLine = metaParts.join(' · ')
+  const links = []
+  const downloads = Array.isArray(book.downloads) ? book.downloads : []
+  const importing = !!_bookFinderImportingId && String(_bookFinderImportingId) === id
+  if (book.importable) {
+    links.push('<button type="button" class="bf-download" data-bf-import="' + escAttr(id) + '"' + (_bookFinderImportingId ? ' disabled' : '') + '>' + BF_ICON_DOWNLOAD + (importing ? '正在导入…' : '直接导入阅读器') + '</button>')
+  } else {
+    let index = 0
+    for (const download of downloads) {
+      const href = bfSafeBookUrl(download && download.url)
+      if (!href) continue
+      links.push('<a class="bf-download' + (index ? ' bf-download-secondary' : '') + '" href="' + escAttr(href) + '" target="_blank" rel="noopener noreferrer">' + BF_ICON_DOWNLOAD + esc(String((download && download.label) || '打开下载页')) + '</a>')
+      index++
+    }
+  }
+  const pageUrl = bfSafeBookUrl(book.pageUrl)
+  if (pageUrl) links.push('<a class="bf-download bf-download-secondary" href="' + escAttr(pageUrl) + '" target="_blank" rel="noopener noreferrer">' + BF_ICON_EXTERNAL + '原页面</a>')
+  const message = _bookFinderImportMessage && String(_bookFinderImportMessage.id) === id ? _bookFinderImportMessage : null
+  return '<article class="bf-card" role="listitem">' +
+    '<h3 class="bf-title">' + esc(book.title || '未命名中文书') + '</h3>' +
+    '<div class="bf-byline">' + esc(bfSourceLabel(book) + (book.author ? ' · ' + book.author : '')) + '</div>' +
+    (metaLine ? '<div class="bf-meta">' + esc(metaLine) + '</div>' : '') +
+    (links.length ? '<div class="bf-links">' + links.join('') + '</div>' : '') +
+    (message ? '<p class="bf-message' + (message.kind ? ' ' + message.kind : '') + '" role="status">' + esc(message.text) + '</p>' : '') +
+  '</article>'
+}
+
+function bfPageItems(current, total) {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1)
+  const items = [1]
+  const start = Math.max(2, current - 1)
+  const end = Math.min(total - 1, current + 1)
+  if (start > 2) items.push('gap')
+  for (let i = start; i <= end; i++) items.push(i)
+  if (end < total - 1) items.push('gap')
+  items.push(total)
+  return items
+}
+
+function bfVisiblePageCount() {
+  const loadedPages = Math.ceil(_bookFinderPool.length / BOOK_FINDER_PAGE_SIZE)
+  const total = loadedPages + (_bookFinderNextCursor ? 1 : 0)
+  return Math.max(1, total, _bookFinderPage)
+}
+
+function bfPagerHtml() {
+  const total = bfVisiblePageCount()
+  if (total <= 1) return ''
+  const current = _bookFinderPage
+  const busy = _bookFinderPageLoading
+  const disabled = busy ? ' disabled' : ''
+  const items = bfPageItems(current, total).map(item => {
+    if (item === 'gap') return '<span class="bf-page-gap" aria-hidden="true">…</span>'
+    const currentAttr = item === current ? ' aria-current="page"' : ''
+    return '<button type="button" class="bf-page-btn" data-bf-page="' + item + '"' + currentAttr + disabled + '>' + item + '</button>'
+  }).join('')
+  const target = _bookFinderPageTarget > 0 ? _bookFinderPageTarget : current
+  const loadingHtml = busy ? '<p class="bf-page-loading" role="status"><span class="bf-spinner" aria-hidden="true"></span>正在加载第 ' + target + ' 页…</p>' : ''
+  const errorHtml = _bookFinderPageError ? '<p class="bf-page-error" role="alert">' + esc(_bookFinderPageError) + '</p>' : ''
+  return '<div class="bf-pager-wrap">' +
+    '<nav class="bf-pager" aria-label="搜索结果分页">' +
+      '<button type="button" class="bf-page-edge" id="bf-page-prev" aria-label="上一页"' + ((current <= 1 || busy) ? ' disabled' : '') + '>' + BF_ICON_PAGE_PREV + '</button>' +
+      items +
+      '<button type="button" class="bf-page-edge" id="bf-page-next" aria-label="下一页"' + ((current >= total || busy) ? ' disabled' : '') + '>' + BF_ICON_PAGE_NEXT + '</button>' +
+    '</nav>' + loadingHtml + errorHtml +
+  '</div>'
+}
+
+function renderBookFinderResults() {
+  const root = document.getElementById('bf-results')
+  if (!root) return
+  if (_bookFinderStatus === 'loading') {
+    root.innerHTML = '<div class="bf-empty" role="status"><span class="bf-loading"><span class="bf-spinner" aria-hidden="true"></span>正在搜索…</span></div>'
+    return
+  }
+  if (_bookFinderStatus === 'error') {
+    root.innerHTML = '<div class="bf-empty" role="alert">' + BF_ICON_ALERT + '<strong>这次没有搜成</strong><span class="bf-empty-note">' + esc(_bookFinderError || '书源没有响应，请稍后再试。') + '</span><button type="button" class="bf-retry" id="bf-retry">再试一次</button></div>'
+    return
+  }
+  if (_bookFinderStatus !== 'done' || !_bookFinderData) {
+    root.innerHTML = '<div class="bf-empty">' + BF_ICON_BOOK + '<strong>找一本中文书</strong><span class="bf-empty-note">输入书名或作者，搜索苦瓜书盘和 Z-Library</span></div>'
+    return
+  }
+  const books = Array.isArray(_bookFinderData.books) ? _bookFinderData.books : []
+  const pagerHtml = bfPagerHtml()
+  if (!books.length) {
+    if (_bookFinderPage > 1) {
+      root.innerHTML = '<div class="bf-empty"><strong>这一页没有结果</strong><span class="bf-empty-note">看看上一页，或者换本书名试试</span></div>' + pagerHtml
+      return
+    }
+    const query = String(_bookFinderData.query || '').trim()
+    root.innerHTML = '<div class="bf-empty">' + BF_ICON_SEARCH_EMPTY + '<strong>' + (query ? '没有找到“' + esc(query) + '”' : '没有找到') + '</strong><span class="bf-empty-note">换本书名或作者试试</span></div>'
+    return
+  }
+  const totalPages = bfVisiblePageCount()
+  const countText = totalPages > 1
+    ? '第 ' + _bookFinderPage + ' 页 · 本页 ' + books.length + ' 本'
+    : books.length + ' 本'
+  root.innerHTML = '<p class="bf-count" role="status">' + countText + '</p>' +
+    '<div class="bf-list" role="list">' + books.map(bfBookCardHtml).join('') + '</div>' + pagerHtml
+}
+
+function renderBookFinderScreen() {
+  const button = document.getElementById('bf-search-go')
+  if (button) {
+    const busy = _bookFinderStatus === 'loading'
+    button.disabled = busy
+    button.setAttribute('aria-busy', busy ? 'true' : 'false')
+  }
+  renderBookFinderResults()
+}
+
+function bfReadableError(error, fallback) {
+  const raw = String((error && error.message) || error || '')
+  if (/Failed to fetch|NetworkError|Load failed|fetch failed/i.test(raw)) return '连接不到本机找书服务，请确认 CoRead 仍在运行，然后重试。'
+  return raw || fallback
+}
+
+async function searchBookFinder() {
+  const input = document.getElementById('bf-query')
+  const query = String((input && input.value) || '').trim()
+  if (!query) { input?.focus(); return }
+  if (!_bookFinderSupported) {
+    await pingOnce()
+    if (!_bookFinderSupported) { showToast('找书接口换了新版，请重新加载 CoRead 扩展后再试。', true); return }
+  }
+  const seq = ++_bookFinderSeq
+  _bookFinderStatus = 'loading'
+  _bookFinderError = ''
+  _bookFinderData = null
+  _bookFinderImportingId = ''
+  _bookFinderImportMessage = null
+  _bookFinderPool = []
+  _bookFinderNextCursor = ''
+  _bookFinderBatches = []
+  _bookFinderPage = 1
+  _bookFinderPageLoading = false
+  _bookFinderPageError = ''
+  _bookFinderPageTarget = 0
+  renderBookFinderScreen()
+  try {
+    const response = await fetch(RECEIVER + '/book-finder/search', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query, limit: 20 }),
+    })
+    const data = await response.json().catch(() => null)
+    if (seq !== _bookFinderSeq) return
+    if (!response.ok || !data || data.ok === false) throw Error((data && data.error) || '搜索没有完成，请稍后再试。')
+    const batch = data && typeof data === 'object' ? data : {}
+    _bookFinderPool = Array.isArray(batch.books) ? batch.books.filter(Boolean) : []
+    _bookFinderNextCursor = String(batch.nextCursor || '')
+    _bookFinderBatches = [batch]
+    _bookFinderData = Object.assign({}, batch, { books: bfBookPageSlice(1) })
+    _bookFinderStatus = 'done'
+    renderBookFinderScreen()
+  } catch (error) {
+    if (seq !== _bookFinderSeq) return
+    _bookFinderStatus = 'error'
+    _bookFinderData = null
+    _bookFinderError = bfReadableError(error, '搜索没有完成，请稍后再试。')
+    renderBookFinderScreen()
+  }
+}
+
+function bfBookPageSlice(pageNo) {
+  const start = (Math.max(1, Math.trunc(Number(pageNo) || 1)) - 1) * BOOK_FINDER_PAGE_SIZE
+  return _bookFinderPool.slice(start, start + BOOK_FINDER_PAGE_SIZE)
+}
+
+/** 再向后端要一批书，拼进池子；界面每页仍只切 10 本。 */
+async function bfFetchNextBatch(seq) {
+  const cursor = _bookFinderNextCursor
+  if (!cursor) return false
+  const last = _bookFinderBatches[_bookFinderBatches.length - 1]
+  const query = String((last && last.query) || (_bookFinderData && _bookFinderData.query) || '')
+  const response = await fetch(RECEIVER + '/book-finder/search', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query, limit: 20, cursor }),
+  })
+  const data = await response.json().catch(() => null)
+  if (seq !== _bookFinderSeq) return false
+  if (!response.ok || !data || data.ok === false) throw Error((data && data.error) || '这一页没有加载出来，请再试一次。')
+  const seen = new Set(_bookFinderPool.map(book => String(book.id)))
+  const incoming = (Array.isArray(data.books) ? data.books : []).filter(book => book && !seen.has(String(book.id)))
+  _bookFinderPool = _bookFinderPool.concat(incoming)
+  _bookFinderNextCursor = String(data.nextCursor || '')
+  _bookFinderBatches.push(data)
+  return true
+}
+
+function bfScrollToResultsStart() {
+  const root = document.getElementById('bf-results')
+  try { root?.scrollIntoView?.({ block: 'start', behavior: 'auto' }) } catch {}
+}
+
+async function goBookFinderPage(pageNo) {
+  if (_bookFinderStatus !== 'done' || !_bookFinderData) return false
+  const total = bfVisiblePageCount()
+  const target = Math.min(total, Math.max(1, Math.trunc(Number(pageNo) || 1)))
+  if (_bookFinderPageLoading || target === _bookFinderPage) return false
+  const need = target * BOOK_FINDER_PAGE_SIZE
+  const sliceReady = _bookFinderPool.length >= need || !_bookFinderNextCursor
+  if (sliceReady) {
+    const slice = bfBookPageSlice(target)
+    if (!slice.length) return false
+    _bookFinderPage = target
+    _bookFinderData = Object.assign({}, _bookFinderData, { books: slice })
+    _bookFinderPageError = ''
+    renderBookFinderResults()
+    bfScrollToResultsStart()
+    return true
+  }
+  const seq = _bookFinderSeq
+  _bookFinderPageLoading = true
+  _bookFinderPageTarget = target
+  _bookFinderPageError = ''
+  renderBookFinderResults()
+  try {
+    // 目标页不够 10 本就先向后端多取一批，确保非最后一页都是满 10 本
+    while (_bookFinderPool.length < need && _bookFinderNextCursor) {
+      const before = _bookFinderNextCursor
+      const fetched = await bfFetchNextBatch(seq)
+      if (seq !== _bookFinderSeq) return false
+      if (!fetched || _bookFinderNextCursor === before) break
+    }
+    const slice = bfBookPageSlice(target)
+    if (!slice.length) throw Error('这一页没有结果了。')
+    _bookFinderPageLoading = false
+    _bookFinderPageError = ''
+    _bookFinderPage = target
+    _bookFinderData = Object.assign({}, _bookFinderData, { books: slice })
+    renderBookFinderResults()
+    bfScrollToResultsStart()
+    return true
+  } catch (error) {
+    if (seq !== _bookFinderSeq) return false
+    _bookFinderPageLoading = false
+    _bookFinderPageError = bfReadableError(error, '这一页没有加载出来，请再试一次。')
+    renderBookFinderResults()
+    return false
+  }
+}
+
+function bfSyncClearButton() {
+  const input = document.getElementById('bf-query')
+  const clear = document.getElementById('bf-clear')
+  if (clear) clear.hidden = !(input && input.value)
+}
+
+function bfClearSearch() {
+  const input = document.getElementById('bf-query')
+  if (input) input.value = ''
+  _bookFinderSeq++
+  _bookFinderStatus = 'idle'
+  _bookFinderError = ''
+  _bookFinderData = null
+  _bookFinderImportingId = ''
+  _bookFinderImportMessage = null
+  _bookFinderPool = []
+  _bookFinderNextCursor = ''
+  _bookFinderBatches = []
+  _bookFinderPage = 1
+  _bookFinderPageLoading = false
+  _bookFinderPageError = ''
+  _bookFinderPageTarget = 0
+  bfSyncClearButton()
+  renderBookFinderScreen()
+  input?.focus()
+}
+
+async function openBookFinder() {
+  if (!_backendAlive) { showToast('CoRead 还没连上，等连上后再找书。', true); return }
+  if (!_bookFinderSupported) await pingOnce()
+  if (!_bookFinderSupported) { showToast('找书接口升级了，请重新加载 CoRead 扩展后再试。', true); return }
+  const nbSearch = document.getElementById('nb-search')
+  const input = document.getElementById('bf-query')
+  if (input && !input.value.trim() && nbSearch && nbSearch.value.trim()) input.value = nbSearch.value.trim()
+  bfSyncClearButton()
+  _bookFinderOpen = true
+  renderNoBookView()
+  renderBookFinderScreen()
+  setTimeout(() => document.getElementById('bf-query')?.focus(), 0)
+}
+
+function closeBookFinder() {
+  if (!_bookFinderOpen) return
+  _bookFinderOpen = false
+  _bookFinderSeq++
+  if (_bookFinderStatus === 'loading') _bookFinderStatus = 'idle'
+  _bookFinderImportingId = ''
+  _bookFinderImportMessage = null
+  _bookFinderPageLoading = false
+  _bookFinderPageError = ''
+  _bookFinderPageTarget = 0
+  renderNoBookView()
+  document.getElementById('nb-find-btn')?.focus()
+}
+
+async function importBookFinderBook(bookId) {
+  const books = (_bookFinderData && Array.isArray(_bookFinderData.books)) ? _bookFinderData.books : []
+  const book = books.find(item => String(item.id) === String(bookId || ''))
+  if (!book || !book.importable || _bookFinderImportingId) return false
+  _bookFinderImportingId = String(book.id)
+  _bookFinderImportMessage = { id: String(book.id), text: '正在下载并存入书库，文件大的话要等一会儿…', kind: '' }
+  renderBookFinderResults()
+  try {
+    const downloads = Array.isArray(book.downloads) ? book.downloads : []
+    const download = downloads.find(item => item && item.url)
+    const response = await fetch(RECEIVER + '/book-finder/import', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: book.source, id: book.id, title: book.title || '', downloadUrl: (download && download.url) || '' }),
+    })
+    const data = await response.json().catch(() => null)
+    if (!response.ok || !data || data.ok === false) throw Error((data && data.error) || '导入没有完成，请稍后再试。')
+    _bookFinderImportingId = ''
+    _bookFinderImportMessage = { id: String(book.id), text: '已导入《' + (data.name || book.title || '这本书') + '》，正在阅读器里打开…', kind: 'ok' }
+    renderBookFinderResults()
+    try {
+      await chrome.runtime.sendMessage({ action: 'openReaderBook', base: data.bookId || ('rd_' + data.hash), name: data.name || book.title || '' })
+    } catch {}
+    return true
+  } catch (error) {
+    _bookFinderImportingId = ''
+    _bookFinderImportMessage = { id: String(book.id), text: bfReadableError(error, '导入没有完成，请稍后再试。'), kind: 'err' }
+    renderBookFinderResults()
+    return false
+  }
+}
+
+
+function initBookFinderUi() {
+  document.getElementById('nb-find-btn')?.addEventListener('click', openBookFinder)
+  document.getElementById('bf-back')?.addEventListener('click', closeBookFinder)
+  document.getElementById('bf-form')?.addEventListener('submit', event => { event.preventDefault(); searchBookFinder() })
+  document.getElementById('bf-query')?.addEventListener('input', bfSyncClearButton)
+  document.getElementById('bf-clear')?.addEventListener('click', bfClearSearch)
+  document.getElementById('bf-results')?.addEventListener('click', event => {
+    const target = event.target
+    const importBtn = target?.closest?.('[data-bf-import]')
+    if (importBtn) { importBookFinderBook(importBtn.dataset.bfImport); return }
+    const pageBtn = target?.closest?.('[data-bf-page]')
+    if (pageBtn) { goBookFinderPage(Number(pageBtn.dataset.bfPage)); return }
+    if (target?.closest?.('#bf-page-prev')) { goBookFinderPage(_bookFinderPage - 1); return }
+    if (target?.closest?.('#bf-page-next')) { goBookFinderPage(_bookFinderPage + 1); return }
+    if (target?.closest?.('#bf-retry')) searchBookFinder()
+  })
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && _bookFinderOpen) { event.preventDefault(); closeBookFinder() }
+  })
+  renderBookFinderResults()
+}
+
+initBookFinderUi()
 
 // ── AI-021 网页阅读源：无书视图的『绑定当前网页页面』入口 ────────────────
 // 仅当：处于无书状态（本函数由 renderNoBookView 调用）+ 活动 tab 是文库网页
@@ -4856,7 +5347,7 @@ async function deleteBook(b) {
   const readerBook = isReaderBook(b)
   const ok = await showConfirm(`删除《${title}》的讨论记录？`,
     '将删除这本书的划线、章节缓存与聊天记录（含「已读书籍」列表），此操作不可恢复。'
-    + (readerBook ? '\nPDF 原件不在这里删：它留在阅读器「书库」里，要删那份文件请去那里。' : ''))
+    + (readerBook ? '\n原件不在这里删：它留在阅读器「书库」里，要删那份文件请去那里。' : ''))
   if (!ok) return
   try {
     const resp = await fetch(`${RECEIVER}/book-delete`, {
@@ -5086,12 +5577,13 @@ try {
 // ── 消息 ────────────────────────────────────────────────────────────────────
 let thinkingEl = null
 // 「正在…」文案按 agent 处理步骤更新（2026-10）：agent 经 receiver 推 SSE
-// type=agent-state（step: resolve=引用解析 / answer=生成回复），气泡文案跟着换；
+// type=agent-state（step: resolve=引用解析 / answer=生成回复 / reader-index=补读者向量），气泡文案跟着换；
 // 状态迟迟未到（agent 正在处理上一条/排队）则按等待时长走兜底文案。
 const THINKING_COPY = {
   init: '正在理解你的提问',
   resolve: '正在准备并查找此前讨论过的内容',
   answer: '正在组织回答',
+  readerIndex: '正在更新索引',
   fallback1: '正在结合上下文思考',
   fallback2: '内容较多，仍在思考',
 }
@@ -5490,6 +5982,7 @@ function addBubble(role, content, extra, note, bookId, sources, messageId) {
 
   // AI-001：书签标记，供按书隔离消息区（引用回复走 _renderRefReply，其内单独打标）
   if (bookId) el.dataset.book = baseBookId(bookId)
+  if (messageId != null) el.dataset.messageId = String(messageId)
 
   if (role === 'user') {
     el.className = 'msg-user'
@@ -5802,14 +6295,20 @@ function connect() {
       if (d.type === 'connected') { setSseOpen(true); return }
       if (d.type === 'readings-changed' && String(d.bookKey || '').startsWith('video_')) {
         const key = String(d.bookKey)
-        // 视频列表的一项 = 一场对话：在结果页里删掉结果，等于删掉这一项（删除即收口归档）。
-        // 这里先把本地列表同步摘掉、不等后台收口完；归档完成后主程序会再推 refresh，列表以服务端为准。
+        // 列表垃圾桶删整项（推荐、深度代读和这场对话一起走归档）才发 deletedConversation。
+        // 本地先同步摘掉、不等后台收口完；归档完成后主程序会再推 refresh，列表以服务端为准。
         if (d.deletedConversation) {
           _videoSending.delete(key)
           if (_videoHistory) {
             _videoHistory = _videoHistory.filter((x) => x.key !== key)
             paintVideoHistory()
           }
+          return
+        }
+        // 结果页只删了深度代读：推荐结论和原文还在，列表项不能消失，也不能按“旧稿被替换”
+        // 误画成「正在代读」。直接按服务端事实重拉，项会回到“只有推荐”的状态。
+        if (d.resultDeleted) {
+          void refreshVideoHistory()
           return
         }
         if (d.refresh) {
@@ -5833,8 +6332,6 @@ function connect() {
       }
       // 会意图刷新：关着也预排，打开时直接使用完整布局。
       if (d.type === 'graph-updated') {
-        // 第一个知识点诞生时引导一次（见 maybeCoachFirstNode：只认"开机 0 个 → 现在有"）
-        maybeCoachFirstNode()
         graphView?.reload()
         return
       }
@@ -5862,7 +6359,8 @@ function connect() {
         if (turnMatches && thinkingEl && (!stateBook || !thinkingEl.dataset.book || stateBook === thinkingEl.dataset.book)) {
           const label = d.step === 'resolve' ? THINKING_COPY.resolve
             : d.step === 'answer' ? THINKING_COPY.answer
-            : d.step === 'reading' ? readingProgressLabel(d) : ''
+            : d.step === 'reading' ? readingProgressLabel(d)
+            : d.step === 'reader-index' ? THINKING_COPY.readerIndex : ''
           if (label) {
             _thinkingStepArrived = true
             clearThinkingFallbacks()
@@ -5876,7 +6374,7 @@ function connect() {
       // 会意图命中（AI-020）：2026-10-27 起口径改成**只亮这一轮真读过、交了料的节点**
       // （agent 的命题递归判完才发；判「用不上」/交付被拒的不在里面），图视图不再自己展开上游。
       // 2026-12 用户定：这里只把命中攒进 graphView（onHit 不弹图、不画），回答结束时
-      // revealTurnHits() 调 finishTurnHits() 把这一轮全部命中一次性亮出；停 6 秒后渐隐关闭（用户动手则取消）。
+      // revealTurnHits() 调 finishTurnHits() 把这一轮全部命中一次性亮出；停 2.5 秒后渐隐关闭（用户动手则取消）。
       // 命中按书隔离（2026-09）：graph-hit 带 bookKey（命中所属书），只显示与当前
       // 上下文匹配的命中——自由模式只收 FREE_KEY 的命中（并入引用窗体），读书模式
       // 只收当前书的命中；其他书的命中忽略，避免串上下文
@@ -5996,7 +6494,7 @@ function connect() {
         }
         _streamEl = null
         finishWaiting()   // 最终完整记录到齐 = 这一轮结束，按钮回「发送」
-        if (!d.failed) revealTurnHits()   // 回答写完 = 本轮全部命中一次性亮出（停 6 秒后渐隐）
+        if (!d.failed) revealTurnHits()   // 回答写完 = 本轮全部命中一次性亮出（停 2.5 秒后渐隐）
         return
       }
 
@@ -6130,7 +6628,7 @@ async function refreshStackHits({ revert = false } = {}) {
 }
 
 // 回答结束（最终记录到齐）：把这一轮攒下的命中节点**一次性**亮出来（2026-12 用户定）。
-// 命中的图只在"当前上下文就是命中所属书"时自动亮；自动打开的停 6 秒后渐隐（用户动手则取消）。
+// 命中的图只在"当前上下文就是命中所属书"时自动亮；自动打开的停 2.5 秒后渐隐（用户动手则取消）。
 function revealTurnHits() {
   if (!graphView || !_hitBook || _hitBook !== effectiveBookBase()) return
   if (typeof graphView.hasTurnHits !== 'function' || !graphView.hasTurnHits()) return
@@ -6759,6 +7257,9 @@ async function submit(options) {
       // 停止比回执先到，用时间戳识别这轮的流式残片。
       else if (_stopBeforeTs) { _discardedTurnTs = receipt.timestamp; _stopBeforeTs = false }
     }
+    // 本地提问气泡补上落库编号：此后任何一次历史重排都靠它把提问留在原位
+    //（没有编号的气泡只能按“前一条有编号的消息”定位，见 orderHistoryNodes）。
+    if (userEl && receipt?.id) userEl.dataset.messageId = String(receipt.id)
   } catch (e) {
     if (body.usage) globalThis.CoreadUsage?.emit('submit_failed', body.usage)
     console.warn('[CoRead] chat POST failed:', e.message)
@@ -8040,6 +8541,7 @@ function renderCompleteAssistant(content, bookId, histRef, sources, retryReplyId
     removeFailedRepliesFor(replyTo)
   }
   if (bookId) el.dataset.book = baseBookId(bookId)
+  if (messageId != null) el.dataset.messageId = String(messageId)
   el.innerHTML = mdBubble(content, sources)
   rememberReplyIdentity(el, messageId)
   msgs.appendChild(el)
@@ -8049,6 +8551,45 @@ function renderCompleteAssistant(content, bookId, histRef, sources, retryReplyId
   dropIntroIfReal(el)   // 历史/轮询补渲染出第一条回复 → 开场卡该摘了（限当前上下文）
   applyBookFilter()
   maybeAutoScroll(msgs)
+}
+
+/**
+ * 按落库消息编号（messages.id）把历史补拉进来的气泡排回真实对话顺序。
+ *
+ * 不能只筛有 messageId 的节点排序后 append：本地刚发出的提问在 POST /chat 回执
+ * 到达前没有编号；只重排有编号的节点会把无编号的本地气泡留在最前面，而其余气泡
+ * 被 append 到它后面——对话中途任何一次 loadHistory（阅读器推书 / 恢复轮询）之后，
+ * 用户刚问的话就从回答旁跳到消息区顶部，看起来就是“提问气泡不见了”
+ *（2026-12-24 实测：8 条本地提问全部跑到最前面）。
+ *
+ * 规则：有编号的按编号升序；无编号的（思考中、流式回答、回执未到的本地提问）
+ * 留在它原来的前一条有编号消息之后——它们只属于当前最新一轮。
+ */
+function orderHistoryNodes() {
+  const msgs = document.getElementById('msgs')
+  if (!msgs) return
+  const persisted = []
+  const trailing = new Map()   // 锚点（前一条有编号的消息 id，0 = 最前）→ 跟在它后面的无编号节点
+  let anchor = 0
+  for (const el of [...msgs.children]) {
+    const id = Number(el.dataset && el.dataset.messageId) || 0
+    if (id > 0) { persisted.push(el); anchor = id }
+    else {
+      if (!trailing.has(anchor)) trailing.set(anchor, [])
+      trailing.get(anchor).push(el)
+    }
+  }
+  if (!persisted.length) return
+  persisted.sort((a, b) => Number(a.dataset.messageId) - Number(b.dataset.messageId))
+  const ordered = [...(trailing.get(0) || [])]
+  for (const el of persisted) {
+    ordered.push(el)
+    const attached = trailing.get(Number(el.dataset.messageId))
+    if (attached) { ordered.push(...attached); trailing.delete(Number(el.dataset.messageId)) }
+  }
+  // 兜底：锚点 id 找不到对应节点（已被删除/没渲染）时别把无编号节点丢掉
+  for (const rest of trailing.values()) ordered.push(...rest)
+  for (const el of ordered) msgs.appendChild(el)
 }
 
 async function loadHistory(opts) {
@@ -8104,7 +8645,11 @@ async function loadHistory(opts) {
         }
       }
       else if (d.role === 'user') {
-        if (d.bookId) histBook = baseBookId(d.bookId)
+        // 旧书籍消息有时只保存会话归属 `bookKey`，没有重复保存 `bookId`。
+        // 这里必须用同一条消息的 bookKey 给用户气泡打书标记，否则气泡虽然创建了，
+        // applyBookFilter 会把它当成无归属消息隐藏，历史里就只剩回答气泡。
+        const userBook = d.bookId || (d.bookKey && d.bookKey !== '_common' ? d.bookKey : histBook)
+        if (userBook) histBook = baseBookId(userBook)
         // 幂等：已渲染过的提问（本会话发送/上一趟已渲染）直接跳过，不重复渲染。
         // 提问气泡元素要留着：等在回答的那条提问，恢复「停止」按钮时得知道删哪颗气泡。
         let userEl = null
@@ -8115,14 +8660,14 @@ async function loadHistory(opts) {
           // 不切断书签链——它是在该书讨论期间发出的
           // 文本走 quotedQuestionText：弹窗来的提问引用在 selectedText 字段里，
           // 不拼回来气泡就只剩提问、横幅不见了（2026-11）
-          userEl = addBubble('user', quotedQuestionText(d), null, null, d.bookId || histBook)
+          userEl = addBubble('user', quotedQuestionText(d), null, null, userBook, null, d.id)
           window.CoreadReplyComments?.attachToQuestion?.(userEl, d.replyAnnotations || [])
         }
         // 在途提问（receiver 标了 pending = 回复还没落库，agent 还在回答）。
         // 2026-11 用户报的 bug：这种提问原先被 receiver 整个滤掉，于是"思考中关掉面板、
         // 再打开"时提问气泡与思考气泡双双不见。标记照旧记在 pendingUser 上，供本函数
         // 尾部恢复思考气泡 + 「停止」按钮（见那里的注释）。
-        pendingUser = { bookId: d.bookId || histBook, content: d.content, el: userEl, ts: Number(d._ts) || 0, inFlight: !!d.pending }
+        pendingUser = { bookId: userBook, content: d.content, el: userEl, ts: Number(d._ts) || 0, inFlight: !!d.pending }
         // 在途提问 = **本轮回答还没开始渲染**：历史里排在它之前的那些回复属于更早的回合，
         // 不能拿它们当"本轮答案已在屏上"（渲染历史回复会经 hideThinking 把这个标志置真，
         // 不重置的话重开面板时思考气泡又被吞掉——正是这一条让本测试第一版红过）。
@@ -8158,6 +8703,10 @@ async function loadHistory(opts) {
         histPendingRef = null
       }
     }
+    // 历史可能先回全局窗口、再按书补拉。补拉不能只 append，否则较新的消息会被插到旧段落前后错位。
+    // SQLite 的自增 id 是消息到达顺序，按它重排当前容器可恢复真实对话顺序。
+    // 无编号的节点（本地刚发的提问、流式回答）必须留在原位，见 orderHistoryNodes。
+    orderHistoryNodes()
     // 对账清理：划线同步来的引用（带 bookmarkRange）必然存在于 annotations.jsonl，
     // 会在 /history 里返回。若微信读书里删了划线（可能发生在侧栏关闭期间），对应标注
     // 已从存档移除、/history 不再返回，这里把本地列表里的幽灵引用清掉，避免重开侧栏又冒出来。
@@ -8907,7 +9456,8 @@ async function submitIncognito({ content, attach, input }) {
   showThinking(key)
   startWaiting(bubble, key, content)
   try {
-    const context = [...messages.slice(-40), user].map(({ role, content }) => ({ role, content }))
+    // 前文不再按条数截断（40 条对长聊天仍会丢上下文）；全量交给接收端按 token 预算取最近前文。
+    const context = [...messages, user].map(({ role, content }) => ({ role, content }))
     const response = await fetch(RECEIVER + '/free-incognito', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ messages: context }), signal: request.signal, cache: 'no-store',
@@ -9245,7 +9795,7 @@ function toggleFreeMode({ refreshReading = true } = {}) {
 // ── 会意图拓扑视图（AI-020）─────────────────────────────────────────────
 // 图视图（extension/graph-view.js）：Obsidian 式话题拓扑图。常态浏览（缩放/平移/
 // 悬停邻接/点选详情/搜索）；SSE graph-hit 命中只攒清单（不弹图、不画），
-// 回答结束时 revealTurnHits() 把这一轮全部命中一次性亮出，停 6 秒后渐隐关闭。
+// 回答结束时 revealTurnHits() 把这一轮全部命中一次性亮出，停 2.5 秒后渐隐关闭。
 // 数据：GET {receiver}/graph（agent/data/knowledge-graph.json，图空时可 ?demo=1 预览；
 // 自由模式激活时 ?free=1 看沙盒图）。
 const graphView = typeof CoReadGraphView !== 'undefined'
@@ -9268,380 +9818,9 @@ if (graphBtn && graphView) {
     refreshStackHits()
   })
 }
-// ── 会意图引导：第一个知识点诞生时，带用户去看一眼（2026-10-20）──────────────
-/**
- * 为什么要有它：教程 PDF 里**不讲会意图**（用户定调），但"收口 → 知识点 → 命中"
- * 是这东西跟普通 AI 聊天的分水岭。等用户自己发现，多半永远发现不了。
- *
- * 出现的时机只有一个，而且必须是真的"第一次"：**开机时图里一个点都没有，之后有了**。
- * 为什么不用"图里有节点 && 没看过"当判据：老用户图里早就有几十个点了，
- * 那样会在某次无关的更新时突然蹦出一张"你的第一个知识点出来了"，可笑且不可信。
- * 看过就写 `graphCoachSeen`，永不再现；⋯ 菜单里有「重看会意图引导」可以手动放出来。
- */
-const GRAPH_COACH_KEY = 'graphCoachSeen'
-let _coachShown = false
-let _coachNodeId = ''
-let _coachPreview = false          // true = 预览态（图里还没点，只给看样式）
-let _coachPersist = false          // 关掉时要不要写"看过"标记（只有真触发才写）
-let _spotMod = null                // { Spotlight, shared } —— 聚光灯模块，按需加载一次
-let _spot = null                   // 复用的实例（一个页面一个就够）
-
-/**
- * 聚光灯模块（`extension/spotlight.js`）按需加载。
- *
- * 为什么不用静态 import：sidebar.js 是**经典脚本**（它头部解释了原因），写不了 import 语句，
- * 只能动态 import()。加载失败**不能把引导带死**——所以调用方有兜底（退回内置卡片）。
- */
-async function loadSpotlight() {
-  if (_spot) return _spot
-  if (!_spotMod) _spotMod = await import('./spotlight.js')
-  _spot = _spotMod.sharedSpotlight({ dim: 0.45, padding: 6, radius: 8 })
-  return _spot
-}
-
-/** 引导当前是不是"活着"（卡片或聚光灯任一个在） */
-function coachActive() {
-  const card = document.getElementById('coach-card')
-  if (card && !card.hidden) return true
-  return !!(_spot && _spot.active)
-}
-
-function hideCoachSpotlight() {
-  if (_spot) { try { _spot.hide() } catch (e) {} }
-}
-let _nodeCountAtBoot = -1        // -1 = 还没读到（本机服务还没起来）
-
-async function fetchGraphNodes() {
-  try {
-    const r = await fetch(RECEIVER + '/graph', { cache: 'no-store' })
-    if (!r.ok) return null
-    const g = await r.json()
-    return Array.isArray(g.nodes) ? g.nodes : null
-  } catch (e) { return null }
-}
-
-/** 最新的那个点（收口刚写进去的就是它）。图里没点返回 null。 */
-function newestNode(nodes) {
-  if (!Array.isArray(nodes) || !nodes.length) return null
-  return nodes.slice().sort((a, b) =>
-    (Number(b.updatedAt || b.createdAt || 0)) - (Number(a.updatedAt || a.createdAt || 0)))[0] || null
-}
-
-async function coachSeen() {
-  try {
-    const st = await chrome.storage.local.get(GRAPH_COACH_KEY)
-    return !!(st && st[GRAPH_COACH_KEY])
-  } catch (e) { return false }
-}
-
-/** 开机基线：读一次"现在图里有几个点"。读不到（本机服务没起）就保持 -1，等它起来再补。 */
-async function initGraphCoachBaseline() {
-  if (_nodeCountAtBoot !== -1) return
-  if (await coachSeen()) { _nodeCountAtBoot = 0; return }   // 看过就不必再算
-  const nodes = await fetchGraphNodes()
-  if (nodes) {
-    _nodeCountAtBoot = nodes.length
-    postSidebarDebug({ stage: 'graph-coach-baseline', nodes: nodes.length })
-  }
-}
-
-/**
- * 把卡片放出来。
- * @param {{nodeId?:string, count?:number, preview?:boolean, persist?:boolean}} o
- *   preview  = "图里还没有点，只给你看样式" → 卡片里多一句黄底说明
- *   persist  = 关掉时是否写"看过"标记。**只有真正的第一次触发才写**；
- *              手动看（⋯ 菜单）不写——否则用户看一次，真正的自动引导就永久关掉了。
- */
-function showCoachCard({ nodeId = '', count = 0, preview = false, persist = false } = {}) {
-  const card = document.getElementById('coach-card')
-  if (!card) return
-  _coachNodeId = nodeId || ''
-  _coachPreview = !!preview
-  _coachPersist = !!persist
-  card.hidden = false
-  const note = card.querySelector('.cc-preview-note')
-  if (note) note.hidden = !preview
-  // 闪一下 ◎：卡片上说了"打开会意图"，但用户未必知道入口在哪
-  const g = document.getElementById('graph-btn')
-  if (g) { g.classList.add('pulse'); setTimeout(() => g.classList.remove('pulse'), 4200) }
-  postSidebarDebug({
-    stage: persist ? 'graph-coach-shown' : 'graph-coach-preview',
-    node: String(_coachNodeId).slice(0, 24),
-    nodes: count,
-  })
-}
-
-/**
- * 引导的**首选**形态：聚光灯照亮右上角的 ◎，旁边挂一张卡。
- *
- * 为什么不用页面里那块常驻卡（showCoachCard）：引导的价值在于"把用户的眼睛带到那个按钮上"。
- * 常驻卡只能说明，聚光灯能把整屏压暗、只留 ◎ 亮着——这是用户点得下去的关键。
- * 卡片仍然保留，作为**兜底**（聚光灯模块加载失败时用），不是主路径。
- *
- * @returns {Promise<boolean>} 聚光灯成功起来 → true；否则 false（调用方退回卡片）
- */
-async function showCoachSpotlight({ nodeId = '', persist = false } = {}) {
-  let spot
-  try {
-    spot = await loadSpotlight()
-  } catch (e) {
-    postSidebarDebug({ stage: 'spotlight-load-failed', error: String((e && e.message) || e) })
-    return false
-  }
-  if (!spot) return false
-  _coachNodeId = nodeId || ''
-  _coachPreview = false
-  _coachPersist = !!persist
-  const ok = spot.pointTo('#graph-btn', {
-    step: '第一个知识点',
-    title: '它收口成了一个点',
-    body: ['点 ◎ 打开会意图。', '后续提问带上这个说法，即可命中。'],
-    actions: [
-      { id: 'open', label: '打开看看', primary: true },
-      { id: 'later', label: '知道了' },
-    ],
-    // 单次回调（同一个实例会被不同引导复用，所以不放在实例上）
-    onAction: (id) => { if (id === 'open') openGraphForCoach(); else dismissCoach() },
-  })
-  if (!ok) return false
-  postSidebarDebug({ stage: persist ? 'graph-coach-shown' : 'graph-coach-preview', via: 'spotlight', node: String(_coachNodeId).slice(0, 24) })
-  return true
-}
-
-/** 图更新了：如果"开机 0 个点，现在有了"，就是第一个知识点诞生 —— 引导一次 */
-async function maybeCoachFirstNode() {
-  if (_coachShown) return
-  if (_nodeCountAtBoot !== 0) return          // 只认"从 0 到 1"
-  if (await coachSeen()) return
-  const nodes = await fetchGraphNodes()
-  if (!nodes || !nodes.length) return
-  _coachShown = true
-  const newest = newestNode(nodes)
-  const nodeId = (newest && newest.id) || ''
-  // 首选聚光灯；起不来（模块加载失败等）才退回页面内那块卡
-  const ok = await showCoachSpotlight({ nodeId, persist: true })
-  if (!ok) showCoachCard({ nodeId, count: nodes.length, persist: true })
-}
-
-/** 等某个选择器的元素出现**并且可见**（引导要照它，得等它真的画出来） */
-async function waitElVisible(sel, ms = 8000) {
-  const end = Date.now() + Math.max(500, ms)
-  while (Date.now() < end) {
-    const el = document.querySelector(sel)
-    if (el && !el.hidden && el.getBoundingClientRect().width > 0) return el
-    await new Promise((r) => setTimeout(r, 150))
-  }
-  return null
-}
-
-/**
- * **完整引导流程（三步）** —— ⋯ 菜单里的「◎ 会意图引导」走这一条。
- *
- *   第 1 步：只照亮右上角 ◎，告诉他"点这里"
- *   第 2 步：把图打开并落到那个点上，然后照亮右边的**详情面板**（这就是那个点）
- *   第 3 步：照亮图本身，讲清"换个说法再问 → 这条来路亮起来 = 节点命中"
- *
- * 为什么生产触发（第一个知识点自然诞生）**只走第 1 步**：那是在用户正聊天时弹出的，
- * 自动把整张图盖上来太打扰。想看全流程就点菜单——这就是"调试入口"的用途。
- */
-async function startCoachDemo({ persist = false } = {}) {
-  let spot
-  try {
-    spot = await loadSpotlight()
-  } catch (e) {
-    postSidebarDebug({ stage: 'spotlight-load-failed', error: String((e && e.message) || e) })
-    const list = (await fetchGraphNodes()) || []
-    const newest = newestNode(list)
-    showCoachCard({ nodeId: (newest && newest.id) || '', count: list.length, preview: !newest, persist })
-    return false
-  }
-  const list = (await fetchGraphNodes()) || []
-  const newest = newestNode(list)
-  _coachNodeId = (newest && newest.id) || ''
-  _coachPersist = !!persist
-  _coachShown = false            // 演示不占用"正式出过一次"的状态
-  postSidebarDebug({ stage: 'graph-coach-demo', step: 1, nodes: list.length })
-
-  const finish = () => {
-    try { spot.hide() } catch (e) {}
-    if (_coachPersist) {
-      try { chrome.storage.local.set({ [GRAPH_COACH_KEY]: Date.now() }) } catch (e) {}
-    }
-    _coachPersist = false
-  }
-
-  const step3 = () => {
-    postSidebarDebug({ stage: 'graph-coach-demo', step: 3 })
-    /**
-     * 这一课要讲的是"**怎么把会意图里的点用起来**"。写法顺序（2026-10-21 用户退回过三版）：
-     *   ① 先讲**机制**——它每一问都会先去会意图里找旧节点，命中了就把那条来路带进这一轮。
-     *      没有这一句，下面直接甩"两种问法都能命中"就是莫名其妙的结论（用户原话）。
-     *   ② 再给**两种问法**（显式 / 隐式），各自一句可直接照抄的话。
-     *   ③ 边界：只说"上次那事儿"（无线索空指）不认——这条是判定代码里写死的规则。
-     *
-     * 另外两条硬边界：
-     *   · 例子不放**完整节点标题**（会让人以为要背标题）；
-     *   · 例子不能是**名词**（"授权"是词，节点存的是**说法**）。
-     *
-     * 注意：这里**没有**"填一句试试"按钮（2026-10-21 用户删掉）。理由：那会把引导变成
-     * 替他打字——我们教的是"怎么问"，不该代劳；而且填进输入框的话他大概率直接发出去，
-     * 变成一条不是自己想问的话。
-     */
-    spot.cardOnly({
-      step: '第 3 步 / 共 3 步',
-      title: '先检索，再回答',
-      body: [
-        '每次提问，先在会意图检索旧节点；命中则并入该节点的来路。',
-        '命中靠提问里的表述：',
-        '> 显式：之前聊过的「授权是自下而上的」',
-        '> 隐式：那套授权自下而上的体系为什么一直没有走通',
-        '表述不必与节点原文一致，但须明确。',
-      ],
-      actions: [{ id: 'done', label: '明白了', primary: true }],
-      onAction: () => finish(),
-    })
-  }
-
-  const step2 = async () => {
-    // 图里一个点都没有：别假装能指（引导绝不能指着空气说话）
-    if (!_coachNodeId) {
-      postSidebarDebug({ stage: 'graph-coach-demo', step: 2, detail: false, reason: 'no-node' })
-      spot.cardOnly({
-        step: '第 2 步 / 共 3 步',
-        title: '图里还没有点',
-        body: ['讨论充分后，自动收口为节点。'],
-        actions: [{ id: 'next', label: '继续看命中', primary: true }, { id: 'done', label: '知道了' }],
-        onAction: (id) => { if (id === 'next') step3(); else finish() },
-      })
-      return
-    }
-    try { openGraphForCoach() } catch (e) { finish(); return }
-    // 等详情面板真的画出来（图是异步拉的，节点选中也是异步的）
-    const panel = await waitElVisible('#gv-detail', 5000)
-    postSidebarDebug({ stage: 'graph-coach-demo', step: 2, detail: !!panel })
-    if (!panel) {
-      spot.cardOnly({
-        step: '第 2 步 / 共 3 步',
-        title: '没定位到那个点',
-        body: ['图刚生成，稍等；也可直接点该节点。'],
-        actions: [{ id: 'next', label: '继续看命中', primary: true }, { id: 'done', label: '知道了' }],
-        onAction: (id) => { if (id === 'next') step3(); else finish() },
-      })
-      return
-    }
-    const ok = spot.pointTo('#gv-detail', {
-      step: '第 2 步 / 共 3 步',
-      title: '这就是那个点',
-      body: ['右侧为详情：说法与来路。'],
-      actions: [{ id: 'next', label: '下一步', primary: true }, { id: 'done', label: '先看到这' }],
-      placement: 'left',
-      onAction: (id) => { if (id === 'next') step3(); else finish() },
-    })
-    if (!ok) finish()
-  }
-
-  const ok = spot.pointTo('#graph-btn', {
-    step: '第 1 步 / 共 3 步',
-    title: '第一个知识点出来了',
-    body: ['点右上角 ◎ 打开会意图。'],
-    actions: [{ id: 'next', label: '下一步', primary: true }, { id: 'done', label: '先不看' }],
-    // 用户自己点了 ◎ 也算"做到"，直接进第 2 步
-    dismissOnTargetClick: true,
-    onTargetClick: () => step2(),
-    onAction: (id) => { if (id === 'next') { try { spot.hide() } catch (e) {} step2() } else finish() },
-  })
-  if (!ok) finish()
-  return ok
-}
-
-function dismissCoach() {
-  const card = document.getElementById('coach-card')
-  if (card) card.hidden = true
-  const g = document.getElementById('graph-btn')
-  if (g) g.classList.remove('pulse')
-  hideCoachSpotlight()
-  // 只有"真正的第一次"才写标记（见 showCoachCard 的 persist 说明）
-  if (_coachPersist) {
-    try { chrome.storage.local.set({ [GRAPH_COACH_KEY]: Date.now() }) } catch (e) {}
-  }
-  _coachPreview = false
-  _coachPersist = false
-}
-
-function openGraphForCoach() {
-  const nodeId = _coachNodeId
-  dismissCoach()
-  if (!graphView) return
-  postSidebarDebug({ stage: 'graph-coach-open', node: String(nodeId).slice(0, 24) })
-  graphView.open()
-  refreshStackHits()
-  /**
-   * 指出那个点（2026-10-21 补）。
-   *
-   * 原先这里调的是 `focusNodeChain`，而它在"当前没有多链高亮"时是**空操作**——
-   * 刚收口出来的第一个点打开图时没有任何命中链，所以它什么都不做。
-   * 也就是说卡片上那句"这个点会被圈出来"当时是**空话**。
-   * 现在用 `revealNode`：等图拉完 → selectNode（高亮来路 + 相机对准 + 打开右侧详情）。
-   */
-  if (nodeId) {
-    graphView.revealNode(nodeId)
-      .then((ok) => postSidebarDebug({ stage: 'graph-coach-reveal', node: String(nodeId).slice(0, 24), ok: !!ok }))
-      .catch(() => {})
-  }
-}
-
-document.getElementById('cc-open')?.addEventListener('click', openGraphForCoach)
-document.getElementById('cc-later')?.addEventListener('click', dismissCoach)
-document.getElementById('cc-close')?.addEventListener('click', dismissCoach)
-
-/**
- * ── 调试入口（2026-10-20）────────────────────────────────────────────────────
- *
- * 为什么要留一个：这张卡的正式触发条件是"用户第一个知识点自然收口"——
- * 要等一场真讨论聊透，而且**只出现一次**（写 `graphCoachSeen` 之后永不再现）。
- * 没有这个入口，改样式 / 验文案 / 复现问题都要先伪造一场收口，成本太高。
- *
- * 怎么打开 console：**右键侧栏 → 检查**（或 `chrome://extensions` → CoRead →
- * 「检查视图」→ `sidebar.html`）。然后在 console 里：
- *
- *   __coreadDebug.coach.show()     放一次卡片（图里有节点就圈最新那个；没有就只给样式）
- *   __coreadDebug.coach.trigger()  走一遍**生产路径**：假装开机时是 0 个点，看它会不会触发
- *   __coreadDebug.coach.reset()    清掉"看过"标记 + 收掉卡片，让真正的第一个节点还能触发
- *   __coreadDebug.state()          这几个内部量：基线、是否已出过、要圈哪个点、当前书
- *
- * 这些动作都只动界面与本地记忆，不碰用户的图、不写任何讨论。
- */
+// ── 调试入口 ──────────────────────────────────────────────────────────────────
+// 侧栏右键 → 检查 → __coreadDebug.video.state()：排查"明明在视频页却取不到字幕"时看当前进度。
 window.__coreadDebug = {
-  coach: {
-    async show() {
-      const list = (await fetchGraphNodes()) || []
-      const newest = newestNode(list)
-      showCoachCard({ nodeId: (newest && newest.id) || '', count: list.length, preview: !newest })
-      return { nodes: list.length, node: (newest && newest.id) || '', preview: !newest }
-    },
-    async trigger() {
-      _coachShown = false
-      _nodeCountAtBoot = 0                       // 伪造"开机时一个点都没有"
-      try { await chrome.storage.local.remove(GRAPH_COACH_KEY) } catch (e) {}
-      await maybeCoachFirstNode()
-      const card = document.getElementById('coach-card')
-      return { shown: !!(card && !card.hidden), baseline: _nodeCountAtBoot, node: _coachNodeId }
-    },
-    reset() {
-      try { chrome.storage.local.remove(GRAPH_COACH_KEY) } catch (e) {}
-      _coachShown = false
-      _coachPreview = false
-      _nodeCountAtBoot = -1
-      const card = document.getElementById('coach-card')
-      if (card) card.hidden = true
-      const g = document.getElementById('graph-btn')
-      if (g) g.classList.remove('pulse')
-      initGraphCoachBaseline()                   // 重新读一次基线（异步，不阻塞返回值）
-      return true
-    },
-  },
-  // 视频卡（2026-12）：排查"明明在视频页却取不到字幕"时，直接看这几个内部量。
-  // 侧栏右键 → 检查 → __coreadDebug.video.state() 就能看到当前是哪一步、错在哪。
   video: {
     state: () => ({
       url: _videoPageUrl,
@@ -9663,13 +9842,8 @@ window.__coreadDebug = {
   },
   state() {
     return {
-      baseline: _nodeCountAtBoot,          // -1 还没读到；0 图里当时是空的
-      shown: _coachShown,
-      preview: _coachPreview,
-      nodeId: _coachNodeId,
       freeMode: _freeMode,
       book: effectiveBookBase(),
-      cardHidden: !!document.getElementById('coach-card')?.hidden,
     }
   },
 }
@@ -9761,12 +9935,30 @@ async function loadIdlePrefOnce() {
 function saveIdlePref() {
   try { chrome.storage.local.set({ [IDLE_PREF_KEY]: { lastReminderAt: _idlePref.lastReminderAt || 0, snoozeUntil: _idlePref.snoozeUntil || 0 } }) } catch {}
 }
+/** 弹窗里用的短标题：长文件名只留「第一段」，别把整串出版信息铺一行。 */
+function idleShortTitle(raw) {
+  let t = String(raw || '').replace(/\s+/g, ' ').trim()
+  if (!t) return ''
+  t = t.replace(/\.(pdf|epub|mobi|azw3|txt|docx?)$/i, '').trim()
+  if (t.length > 40 && t.includes(' -- ')) t = t.split(' -- ')[0].trim()
+  return t.length > 48 ? t.slice(0, 47).trimEnd() + '…' : t
+}
 function idleItemTitle(it) {
-  if (it.kind === 'free') return it.title || '未命名对话'
-  return it.title ? '《' + it.title + '》的讨论' : '阅读中的一场讨论'
+  const title = idleShortTitle(it.title)
+  if (it.kind === 'free') return title || '未命名自由对话'
+  return title ? '《' + title + '》的讨论' : '未命名书籍的讨论'
 }
 function idleDaysOf(it, now = Date.now()) {
   return Math.max(0, Math.floor((now - (Number(it.lastAt) || now)) / IDLE_DAY_MS))
+}
+/** 正在聊的那场自由对话不在自动范围里（与 refreshIdleReminders 的自动筛选同一条口径）。 */
+function idleAutoEligible(it) {
+  return !(it.kind === 'free' && !!_freeMode && it.key === _freeKey)
+}
+/** 距离 14 天自动整理还剩几天（向上取整：只要还没到点，就至少显示 1 天）。 */
+function idleRemainingDays(it, now = Date.now()) {
+  const end = Number(it.lastAt || now) + IDLE_AUTO_AFTER_MS
+  return Math.max(0, Math.ceil((end - now) / IDLE_DAY_MS))
 }
 
 async function fetchIdleItems() {
@@ -9781,16 +9973,27 @@ async function fetchIdleItems() {
 let _idleOverlayMode = 'due'
 function idleRowMeta(it, now) {
   const age = idleDaysOf(it, now)
-  return `读书时的讨论 · 已 ${age} 天没继续${age >= 7 ? ' · 已到期' : ''}`
+  const kind = it.kind === 'free' ? '自由对话' : '读书讨论'
+  const base = `${kind} · 已 ${age} 天没继续`
+  if (!idleAutoEligible(it)) return `${base} · 正在聊，不自动整理`
+  const left = idleRemainingDays(it, now)
+  if (left <= 0) return `${base} · 已到 14 天，会自动整理`
+  if (age >= 7) return `${base} · 已提醒，还剩 ${left} 天自动整理`
+  const remindIn = Math.max(0, Math.ceil(((Number(it.lastAt) || now) + IDLE_REMIND_AFTER_MS - now) / IDLE_DAY_MS))
+  return `${base} · ${remindIn} 天后提醒，还剩 ${left} 天自动整理`
 }
 function renderIdleOverlayList() {
   const list = document.getElementById('idle-list')
   if (!list) return
   const now = Date.now()
   const ageOf = (it) => now - (Number(it.lastAt) || now)
+  // 手动清单 = 所有还没收口的对话（自由对话 + 读书讨论，QQ/视频由后台排除）；
+  // 到期提醒 = 已经过了 7 天的自动候选（含自由对话，但不含正在聊的当前场）。
   _idleShown = _idleOverlayMode === 'manual'
-    ? _idleItems.filter((it) => it.kind === 'reading').sort((a, b) => (Number(a.lastAt) || 0) - (Number(b.lastAt) || 0))
-    : _idleItems.filter((it) => it.kind === 'reading' && ageOf(it) >= IDLE_REMIND_AFTER_MS)
+    ? _idleItems.slice().sort((a, b) => (Number(a.lastAt) || 0) - (Number(b.lastAt) || 0))
+    : _idleItems
+      .filter((it) => idleAutoEligible(it) && ageOf(it) >= IDLE_REMIND_AFTER_MS)
+      .sort((a, b) => (Number(a.lastAt) || 0) - (Number(b.lastAt) || 0))
   if (!_idleShown.length && _idleOverlayMode === 'manual') {
     list.innerHTML = '<div class="idle-row-meta">现在没有还没收口的对话。</div>'
     return
@@ -9802,7 +10005,7 @@ function renderIdleOverlayList() {
     return `<label class="idle-row" for="idle-cb-${i}">` +
       `<input type="checkbox" id="idle-cb-${i}" data-idx="${i}"${checked}>` +
       `<span class="idle-row-main">` +
-        `<span class="idle-row-title">${esc(idleItemTitle(it))}</span>` +
+        `<span class="idle-row-title" title="${esc(idleItemTitle(it))}">${esc(idleItemTitle(it))}</span>` +
         `<span class="idle-row-meta">${esc(idleRowMeta(it, now))}</span>` +
       `</span>` +
     `</label>`
@@ -9823,13 +10026,17 @@ function openIdleOverlay(mode = 'due') {
     ? '系统只挑值得留下的内容整理成知识点，不一定每场都有。'
     : '整理成知识点存进知识库，以后提问时能用上。'
   if (noteEl) noteEl.textContent = manual
-    ? '不用急着选：超过 7 天会提醒你，再没人管才自动整理。'
+    ? '7 天没继续会提醒，满 14 天自动整理；正在聊的不会动。'
     : '正在聊的不会动。'
   if (okEl) okEl.textContent = manual ? '整理所选' : '现在整理'
   const laterEl = document.getElementById('idle-later')
   if (laterEl) laterEl.textContent = manual ? '取消' : '先放着'
   renderIdleOverlayList()
-  if (titleEl) titleEl.textContent = manual ? '整理读书讨论' : `有 ${_idleShown.length} 场读书讨论很久没继续了`
+  if (titleEl) {
+    if (manual) titleEl.textContent = `还没收口的对话（${_idleShown.length} 场）`
+    else if (_idleShown.length === 1) titleEl.textContent = `${idleItemTitle(_idleShown[0])}已经 ${idleDaysOf(_idleShown[0])} 天没继续`
+    else titleEl.textContent = `有 ${_idleShown.length} 场对话很久没继续了`
+  }
   ov.classList.add('on')
 }
 function closeIdleOverlay() {
@@ -9838,11 +10045,15 @@ function closeIdleOverlay() {
 
 // 自由对话自动整理时保留原文；
 // 读书模式的讨论栈走 /chat 的 /收口 指令（agent 侧同一条固化链路）。
-async function consolidateIdleItem(it) {
+// opts.manual：用户在清单里勾选后点下的动作，后台据此跳过「14 天闲置」这一道；
+// 自动整理不传，仍按 14 天闸门执行。
+async function consolidateIdleItem(it, opts = {}) {
   if (it.kind === 'free') {
+    const body = { key: it.key, through: it.lastAt }
+    if (opts && opts.manual) body.manual = true
     const response = await fetch(`${RECEIVER}/free-consolidate`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ key: it.key, through: it.lastAt }),
+      body: JSON.stringify(body),
     })
     return response.ok
   }
@@ -9860,7 +10071,7 @@ async function confirmIdleConsolidate() {
   closeIdleOverlay()
   showToast('正在整理进知识库…')
   for (const it of items) {
-    try { await consolidateIdleItem(it) } catch {}
+    try { await consolidateIdleItem(it, { manual: true }) } catch {}
   }
   await new Promise((r) => setTimeout(r, 900))
   await refreshIdleReminders()
@@ -9880,9 +10091,11 @@ async function refreshIdleReminders() {
     await loadIdlePrefOnce()
     await fetchIdleItems()
     const now = Date.now()
-    const due = _idleItems.filter((it) => (now - (Number(it.lastAt) || now)) >= IDLE_REMIND_AFTER_MS)
-    // 再拖够了（14 天没动）→ 自动收口，不问。
-    const autos = due.filter((it) => (it.kind !== 'free' || it.key !== _freeKey || !_freeMode) && (now - (Number(it.lastAt) || now)) >= IDLE_AUTO_AFTER_MS)
+    const ageOf = (it) => now - (Number(it.lastAt) || now)
+    const candidates = _idleItems.filter(idleAutoEligible)
+    const due = candidates.filter((it) => ageOf(it) >= IDLE_REMIND_AFTER_MS)
+    // 再拖够了（14 天没动）→ 自动收口，不问。正在聊的当前自由对话不在自动范围里。
+    const autos = due.filter((it) => ageOf(it) >= IDLE_AUTO_AFTER_MS)
     if (autos.length) {
       let queued = 0
       for (const it of autos) { try { if (await consolidateIdleItem(it)) queued++ } catch {} }
@@ -9891,8 +10104,8 @@ async function refreshIdleReminders() {
       await fetchIdleItems()
     }
     const still = _idleItems.filter((it) => {
-      const age = now - (Number(it.lastAt) || now)
-      return it.kind === 'reading' && age >= IDLE_REMIND_AFTER_MS && age < IDLE_AUTO_AFTER_MS
+      const age = ageOf(it)
+      return idleAutoEligible(it) && age >= IDLE_REMIND_AFTER_MS && age < IDLE_AUTO_AFTER_MS
     })
     const canRemind = now >= (_idlePref.snoozeUntil || 0) && (now - (_idlePref.lastReminderAt || 0)) >= IDLE_REMIND_GAP_MS
     if (still.length && canRemind) {
@@ -9979,8 +10192,8 @@ if (moreBtn && moreMenu) {
   })
 }
 
-// ── 模型 API 配置（2026-10）─────────────────────────────────────────────
-// 入口 = 头部「⋯」菜单的「🔑 模型 API 配置」；当前未配置 API 时打开插件自动弹出。
+// ── 模型配置（2026-10）─────────────────────────────────────────────
+// 入口 = 头部「⋯」菜单的「🔑 模型配置」；当前未配置 API 时打开插件自动弹出。
 // 真源是 agent/api-config.json（后端 GET/POST /api-config，.env 为回退）：插件不自己
 // 存一份，避免"界面显示"与"agent 实际取值"两套状态漂移。接收端没起来时**不**自动
 // 弹窗——那时"未配置"是误判，连接状态交给头部指示点。
@@ -9991,11 +10204,91 @@ let voiceStatusTimer = 0
 let voiceStatus = null
 let voiceSpeechPending = false
 let speechDraftProvider = null
+let speechFormLoaded = false
 let voiceTtsPending = false
 let voiceTtsAudio = null
 let voiceTtsUrl = ''
 
-/** 让当前页签在横向滚动条里露出来（从工具箱直接打开「翻译与识图」时尤其需要）。 */
+// ── 对话模型多模态能力检测（2026-12）────────────────────────────────────────
+// 结果挂在「跟随 / 使用对话模型」那个单选框的 dataset 上（state: supported / unsupported / unknown），
+// 不用另存一份内存状态：renderModelSource 也能直接读，界面重画不会丢。
+let capabilityLabels = { vision: '图片输入', asr: '语音识别', tts: '语音朗读' }
+
+function capabilityInput(modality) {
+  if (modality === 'vision') return document.getElementById('vision-follow')
+  if (modality === 'tts') return document.getElementById('tts-follow')
+  return document.querySelector('#speech-provider-choice input[value="deepseek"]')
+}
+
+function paintCapabilityNote(modality) {
+  const input = capabilityInput(modality)
+  const note = document.getElementById((modality === 'asr' ? 'speech-follow' : modality) + '-capability')
+  if (!input || !note) return
+  const state = input.dataset.capability || ''
+  note.dataset.state = state
+  if (state === 'checking') note.textContent = '正在检测当前对话模型是否支持' + capabilityLabels[modality] + '…'
+  else note.textContent = input.dataset.capabilityMessage || ('尚未检测当前对话模型是否支持' + capabilityLabels[modality] + '。')
+}
+
+function resetCapability(modality) {
+  const input = capabilityInput(modality)
+  if (!input) return
+  input.dataset.capability = ''
+  input.dataset.capabilityMessage = ''
+  paintCapabilityNote(modality)
+  if (modality === 'asr') { if (voiceStatus) renderSpeechSettings(voiceStatus) }
+  else renderModelSource(modality)
+}
+
+function resetCapabilities() {
+  for (const modality of ['vision', 'asr', 'tts']) {
+    const input = capabilityInput(modality)
+    if (!input) continue
+    input.dataset.capability = ''
+    input.dataset.capabilityMessage = ''
+  }
+  paintCapabilityNote('asr')
+  if (voiceStatus) renderSpeechSettings(voiceStatus)
+  for (const id of ['vision', 'tts']) renderModelSource(id)
+}
+
+async function checkModelCapability(modality, { refresh = false } = {}) {
+  const input = capabilityInput(modality)
+  if (!input) return
+  input.dataset.capability = 'checking'
+  input.dataset.capabilityMessage = ''
+  paintCapabilityNote(modality)
+  if (modality === 'asr') { if (voiceStatus) renderSpeechSettings(voiceStatus) }
+  else renderModelSource(modality)
+  try {
+    const r = await fetch(RECEIVER + '/api-config/capability', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ modality, refresh }),
+    })
+    const d = await r.json().catch(() => null)
+    if (!r.ok || !d?.ok) throw Error(d?.error || (r.status === 404 ? '本机程序尚未支持能力检测，请更新并重启 CoRead。' : '检测失败'))
+    input.dataset.capability = d.state || 'unknown'
+    input.dataset.capabilityMessage = d.message || ''
+  } catch (error) {
+    input.dataset.capability = 'unknown'
+    input.dataset.capabilityMessage = String(error?.message || error || '能力检测失败')
+  }
+  paintCapabilityNote(modality)
+  if (modality === 'asr') { if (voiceStatus) renderSpeechSettings(voiceStatus) }
+  else renderModelSource(modality)
+}
+
+function ensureCapability(modality, options = {}) {
+  const input = capabilityInput(modality)
+  if (!input) return
+  const state = input.dataset.capability || ''
+  if (!options.refresh && ['supported', 'unsupported', 'checking'].includes(state)) return
+  return checkModelCapability(modality, options)
+}
+
+globalThis.CoreadCapabilities = { ensure: ensureCapability, reset: resetCapabilities }
+
+/** 让当前页签在横向滚动条里露出来（从工具箱直接打开「识图」时尤其需要）。 */
 function ensureApiTabVisible(button) {
   if (!apiTabs || !button || !apiTabs.clientWidth) return
   const bar = apiTabs.getBoundingClientRect()
@@ -10021,12 +10314,21 @@ async function selectApiTab(tab) {
     if (localStatus) { localStatus.dataset.error = 'false'; localStatus.textContent = '正在检测本地模型…' }
   }
   if (tab.id === 'api-embedding-tab') refreshEmbeddingStatus()
-  if (tab.id === 'api-speech-tab') refreshVoiceSettings()
-  if (tab.id === 'api-vision-tab') document.getElementById('vision-err').textContent = ''
+  if (tab.id === 'api-speech-tab') {
+    refreshVoiceSettings()
+    void ensureCapability('asr')
+  }
+  if (tab.id === 'api-vision-tab') {
+    document.getElementById('vision-err').textContent = ''
+    if (document.getElementById('vision-follow')?.checked) void ensureCapability('vision')
+  }
   voicePreviewGeneration++
   if (tab.id === 'api-tts-tab') {
     document.getElementById('tts-err').textContent = ''
+    void loadTtsSpeed()
+    refreshVoiceSettings()
     scheduleVoices()
+    if (document.getElementById('tts-follow')?.checked) void ensureCapability('tts')
   }
   const reveal = () => ensureApiTabVisible(tab)
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(reveal)
@@ -10127,10 +10429,20 @@ function normalizedVoiceStatus(status) {
   const legacy = status?.provider === undefined
   return {
     ...status,
-    provider: legacy ? 'local' : status.provider === 'local' ? 'local' : 'deepseek',
+    provider: legacy ? 'local' : ['local', 'custom'].includes(status.provider) ? status.provider : 'deepseek',
     legacy,
     localReady: legacy ? !!status?.ready : !!status?.localReady,
     apiConfigured: status?.apiConfigured === true,
+    asrConfigured: status?.asrConfigured === true,
+    asrMissing: status?.asrMissing || '',
+    speechProtocol: ['auto', 'deepseek', 'openai', 'custom'].includes(status?.speechProtocol) ? status.speechProtocol : 'auto',
+    speechModel: status?.speechModel || '',
+    speechTemplate: status?.speechTemplate || '',
+    custom: {
+      apiBase: status?.custom?.apiBase || '',
+      hasApiKey: status?.custom?.hasApiKey === true,
+      apiKeyMasked: status?.custom?.apiKeyMasked || '',
+    },
     ttsConfigured: status?.ttsConfigured === true,
     ttsApiBase: status?.ttsApiBase || '',
     runtime: status?.runtime !== false,
@@ -10151,37 +10463,100 @@ function setVoiceBusy(busy) {
     if (!group) continue
     for (const input of group.querySelectorAll('input')) input.disabled = busy
   }
-  for (const id of ['speech-open-chat', 'speech-download', 'speech-remove', 'speech-local-recheck', 'tts-open-chat', 'tts-test']) {
+  for (const id of ['speech-open-chat', 'speech-download', 'speech-remove', 'speech-local-recheck', 'tts-test']) {
     const element = document.getElementById(id)
     if (element) element.disabled = busy
   }
 }
 
+const SPEECH_PROTOCOL_HINTS = {
+  auto: '自动：DeepSeek 官方地址走它自己的语音接口，其余按 OpenAI 兼容接口试；认不出请手动选。',
+  deepseek: '走服务商自己的 DeepSeek 语音接口（/v1/tools/asr），不需要识别模型。',
+  openai: '走 OpenAI 兼容的 /audio/transcriptions 接口，需要填写识别模型（如 whisper-1）。',
+  custom: '按自定义请求模板发送，body 里用 {{audio}} 带音频（base64 WAV）。',
+}
+
+function syncSpeechProtocolFields() {
+  const protocol = document.getElementById('speech-protocol')?.value || 'auto'
+  const row = document.getElementById('speech-template-row')
+  if (row) row.hidden = protocol !== 'custom'
+  const hint = document.getElementById('speech-protocol-hint')
+  if (hint) hint.textContent = SPEECH_PROTOCOL_HINTS[protocol] || SPEECH_PROTOCOL_HINTS.auto
+  const modelRow = document.getElementById('speech-model-row')
+  if (modelRow) modelRow.hidden = protocol === 'deepseek'
+}
+
+function fillSpeechForm(status) {
+  const set = (id, value) => {
+    const el = document.getElementById(id)
+    if (el && document.activeElement !== el) el.value = value ?? ''
+  }
+  set('speech-protocol', status.speechProtocol || 'auto')
+  document.getElementById('speech-protocol')?.syncMenu?.()
+  set('speech-model', status.speechModel || '')
+  set('speech-template', status.speechTemplate || '')
+  const custom = status.custom || {}
+  set('speech-custom-base', custom.apiBase || '')
+  renderKeyField('speech-custom-key', 'speech-custom-key-clear-wrap', 'speech-custom-key-clear', {
+    saved: !!custom.hasApiKey, masked: custom.apiKeyMasked, placeholderWhenEmpty: '该服务的 API Key',
+  })
+  speechFormLoaded = true
+  syncSpeechProtocolFields()
+}
+
 function renderSpeechSettings(status) {
+  status = status || {}
   const choice = document.getElementById('speech-provider-choice')
-  const provider = speechDraftProvider || status.provider
+  const provider = speechDraftProvider || status.provider || 'deepseek'
   if (choice) {
     const checked = choice.querySelector(`input[value="${provider}"]`)
     if (checked) checked.checked = true
     for (const input of choice.querySelectorAll('input')) {
-      input.disabled = voiceSpeechPending
+      input.disabled = voiceSpeechPending || (input.value === 'deepseek' && input.dataset.capability === 'unsupported')
     }
   }
+  const remote = document.getElementById('speech-remote-settings')
+  if (remote) remote.hidden = provider === 'local'
+  const followPanel = document.getElementById('speech-follow-panel')
+  if (followPanel) followPanel.hidden = provider !== 'deepseek'
+  const localPanel = document.getElementById('speech-local-panel')
+  if (localPanel) localPanel.hidden = provider !== 'local'
+  const customFields = document.getElementById('speech-custom-fields')
+  if (customFields) customFields.hidden = provider !== 'custom'
+  syncSpeechProtocolFields()
+  const followRow = document.getElementById('speech-follow-status-row')
+  if (followRow) followRow.hidden = provider !== 'deepseek'
+  if (provider === 'deepseek') paintCapabilityNote('asr')
   const apiStatus = document.getElementById('speech-api-status')
   const apiSummary = document.getElementById('speech-api-summary')
   const apiHost = voiceHost(status.apiBase)
+  const savedProvider = status.provider || 'deepseek'
   if (apiStatus) {
     apiStatus.dataset.error = 'false'
-    apiStatus.textContent = status.apiConfigured
-      ? '当前云端识别 · ' + (apiHost || '对话模型 API')
-      : '尚未配置对话模型 API。选择云端识别后，还需要填写对话模型的 API 地址和 Key。'
+    apiStatus.hidden = provider === 'local'
+    if (provider === 'local') {
+      apiStatus.textContent = ''
+    } else if (provider === 'custom') {
+      if (provider === savedProvider && status.asrConfigured) {
+        apiStatus.textContent = '当前使用其他 API · ' + (voiceHost(status.custom?.apiBase) || '自填服务')
+      } else if (provider === savedProvider && status.asrMissing) {
+        apiStatus.textContent = status.asrMissing
+        apiStatus.dataset.error = 'true'
+      } else {
+        apiStatus.textContent = '保存后按这里填写的地址、Key、模型和接口类型调用。'
+      }
+    } else {
+      apiStatus.textContent = status.apiConfigured
+        ? '当前使用对话模型的语音接口 · ' + (apiHost || '对话模型 API')
+        : '尚未配置对话模型 API。选择「使用对话模型」后，还需要填写对话模型的 API 地址和 Key。'
+    }
   }
   if (apiSummary) apiSummary.textContent = status.apiConfigured
-    ? `沿用对话模型配置，按时长计费。音频会发送到 ${apiHost || '对话模型 API'}。`
-    : '沿用对话模型的 API 地址和 Key，按时长计费。音频会发送给该服务商。'
+    ? `沿用对话模型（${apiHost || '对话模型 API'}）的地址和 Key，调用同一服务商的语音识别接口；音频会发送给该服务商，并按其规则计费。`
+    : '沿用对话模型的地址和 Key，调用同一服务商的语音识别接口；音频会发送给该服务商，并按其规则计费。'
   const apiLink = document.getElementById('speech-open-chat')
   if (apiLink) {
-    apiLink.hidden = status.apiConfigured
+    apiLink.hidden = provider !== 'deepseek' || status.apiConfigured
     apiLink.disabled = voiceSpeechPending
   }
   const localStatus = document.getElementById('speech-local-status')
@@ -10224,25 +10599,20 @@ function renderSpeechSettings(status) {
   }
   const recheck = document.getElementById('speech-local-recheck')
   if (recheck) recheck.disabled = voiceSpeechPending || status.downloading
+  const followRadio = capabilityInput('asr')
   const save = document.getElementById('speech-save-btn')
   if (save) save.disabled = voiceSpeechPending || (provider === 'local' && !status.localReady)
+    || (provider === 'deepseek' && followRadio?.dataset.capability === 'unsupported')
+  const capabilityRecheck = document.getElementById('speech-capability-recheck')
+  if (capabilityRecheck) capabilityRecheck.disabled = voiceSpeechPending
 }
 
-function renderTtsSettings(status) {
-  const apiStatus = document.getElementById('tts-api-status')
-  if (apiStatus) {
-    apiStatus.dataset.error = 'false'
-    apiStatus.textContent = status.ttsConfigured
-      ? voiceHost(status.ttsApiBase) || '当前服务'
-      : '未配置模型 API'
-  }
-  const apiLink = document.getElementById('tts-open-chat')
-  if (apiLink) {
-    apiLink.hidden = false
-    apiLink.disabled = voiceTtsPending
-  }
+function renderTtsSettings() {
   const test = document.getElementById('tts-test')
-  if (test) test.disabled = voiceTtsPending || !status.ttsConfigured
+  if (!test) return
+  const follow = document.getElementById('tts-follow')
+  const unsupported = !!(follow?.checked && (follow.dataset.supported === 'false' || follow.dataset.capability === 'unsupported'))
+  test.disabled = voiceTtsPending || unsupported
 }
 
 function renderVoiceSettings(status) {
@@ -10251,7 +10621,7 @@ function renderVoiceSettings(status) {
 }
 
 function setVoiceStatusError(message) {
-  for (const id of ['speech-api-status', 'speech-local-status', 'tts-api-status']) {
+  for (const id of ['speech-api-status', 'speech-local-status']) {
     const element = document.getElementById(id)
     if (!element) continue
     element.dataset.error = 'true'
@@ -10273,29 +10643,12 @@ async function refreshVoiceSettings() {
     const status = normalizedVoiceStatus(await voiceRequest('status'))
     voiceStatus = status
     if (speechDraftProvider === null) speechDraftProvider = status.provider
+    if (!speechFormLoaded) fillSpeechForm(status)
     renderVoiceSettings(status)
     scheduleVoiceStatusRefresh(status)
   } catch (error) {
     clearTimeout(voiceStatusTimer)
     setVoiceStatusError(String(error?.message || '无法读取语音设置'))
-  }
-}
-
-async function changeSpeechProvider(provider) {
-  if (voiceSpeechPending) return
-  voiceSpeechPending = true
-  setVoiceBusy(true)
-  try {
-    const status = normalizedVoiceStatus(await voiceRequest('provider', { provider }))
-    voiceStatus = status
-    renderVoiceSettings(status)
-    scheduleVoiceStatusRefresh(status)
-  } catch (error) {
-    showToast(String(error?.message || '切换语音识别方式失败'), true)
-  } finally {
-    voiceSpeechPending = false
-    if (voiceStatus) renderVoiceSettings(voiceStatus)
-    else setVoiceBusy(false)
   }
 }
 
@@ -10411,10 +10764,6 @@ async function playTtsBlob(blob, speed = 1) {
 
 async function testTts() {
   if (voiceTtsPending) return
-  if (voiceStatus && !voiceStatus.ttsConfigured) {
-    showToast('请先在「语音合成」里配置模型，或沿用对话模型。', true)
-    return
-  }
   const speed = normalizeTtsSpeed(document.querySelector('#tts-speed-choice input:checked')?.value)
   const testStatus = document.getElementById('tts-test-status')
   voiceTtsPending = true
@@ -10423,9 +10772,10 @@ async function testTts() {
   stopReplySpeech()
   if (testStatus) { testStatus.dataset.error = 'false'; testStatus.textContent = '正在合成…' }
   try {
-    const response = await fetch(`${RECEIVER}/speech/tts`, {
+    // 试听只播放，不保存：把当前表单里还没保存的地址 / Key / 模型 / 音色直接交给预览接口。
+    const response = await fetch(`${RECEIVER}/speech/preview`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: '你好，我是 CoRead。' }),
+      body: JSON.stringify(ttsFormPayload()),
     })
     if (!response.ok) {
       const data = await response.json().catch(() => null)
@@ -10452,6 +10802,7 @@ function openApiConfig(tabId = 'api-chat-tab') {
   if (moreMenu) moreMenu.classList.remove('on')
   if (!apiOverlay) return
   speechDraftProvider = null
+  speechFormLoaded = false
   const target = apiTabButtons.find(button => button.id === tabId) || apiTabButtons[0]
   if (target) selectApiTab(target)
   apiOverlay.classList.add('on')
@@ -10467,6 +10818,7 @@ function closeApiConfig() {
   clearTimeout(voiceStatusTimer)
   stopTtsPreview()
   speechDraftProvider = null
+  speechFormLoaded = false
   apiOverlay?.classList.remove('on')
 }
 
@@ -10594,18 +10946,30 @@ function installSpeechMenu(select, label) {
 }
 installSpeechMenu(document.getElementById('tts-type'),'服务')
 installSpeechMenu(document.getElementById('tts-filter'),'筛选音色')
+installSpeechMenu(document.getElementById('speech-protocol'),'接口类型')
 
 
 function renderModelSource(id) {
-  const follow = document.getElementById(id+'-follow').checked
+  const input = document.getElementById(id+'-follow')
+  const follow = input.checked
   document.getElementById(id+'-linked').hidden = !follow
   document.getElementById(id+'-separate').hidden = follow
-  const unsupported = follow && document.getElementById(id+'-follow').dataset.supported === 'false'
+  const row = document.getElementById(id+'-capability-row')
+  const note = document.getElementById(id+'-capability')
+  if (row) row.hidden = !follow
+  if (note && follow) {
+    const label = id === 'tts' ? '语音朗读' : '图片输入'
+    const state = input.dataset.capability || ''
+    note.dataset.state = state
+    note.textContent = state === 'checking' ? '正在检测当前对话模型是否支持' + label + '…'
+      : (input.dataset.capabilityMessage || ('尚未检测当前对话模型是否支持' + label + '。'))
+  }
+  const unsupported = follow && (input.dataset.supported === 'false' || input.dataset.capability === 'unsupported')
   document.getElementById(id+'-save-btn').disabled = unsupported
   if (id === 'tts') {
     voiceField('advanced').hidden = follow
-    voiceField('preview-btn').disabled = unsupported
     voiceField('model-picker').hidden = unsupported
+    renderTtsSettings()
   }
 }
 function fillModelSource(id,cfg) {
@@ -10623,6 +10987,7 @@ for (const id of ['tts','vision']) {
   document.getElementById(id+'-source')?.addEventListener('change',()=>{
     renderModelSource(id)
     const input = document.getElementById(id+'-follow')
+    if (input.checked) globalThis.CoreadCapabilities?.ensure(id)
     if (input.checked && input.dataset.supported === 'false') {
       fetchApiConfig().then(cfg=>{
         if (typeof cfg?.[id]?.followChat !== 'boolean' || !input.checked) return
@@ -10708,7 +11073,7 @@ function bindKeyField(inputId, clearId) {
   input?.addEventListener('input', () => { if (clear && clear.checked && input.value.trim()) clear.checked = false })
   clear?.addEventListener('change', () => { if (clear.checked && input) input.value = '' })
 }
-for (const [inputId, clearId] of [['api-key', 'api-key-clear'], ['vision-key', 'vision-key-clear'], ['tts-key', 'tts-key-clear']]) {
+for (const [inputId, clearId] of [['api-key', 'api-key-clear'], ['vision-key', 'vision-key-clear'], ['tts-key', 'tts-key-clear'], ['speech-custom-key', 'speech-custom-key-clear']]) {
   bindKeyField(inputId, clearId)
 }
 
@@ -10799,6 +11164,7 @@ async function saveApiConfig() {
     const d = await r.json().catch(() => null)
     if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || '保存失败')
     renderApiStatus({ configured: d.configured === true, model: d.model || payload.model })
+    resetCapabilities()
     closeApiConfig()
     showToast('模型 API 已保存，立即生效')
   } catch (e) {
@@ -10834,8 +11200,7 @@ async function saveVisionConfig() {
     const d = await r.json().catch(() => null)
     if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || '保存失败')
     closeApiConfig()
-    refreshTranslateStatus()
-    showToast('翻译与识图配置已保存，立即生效')
+    showToast('识图设置已保存，立即生效')
   } catch (e) {
     const msg = (e && e.message) ? e.message : '保存失败'
     fail(/fetch|network/i.test(msg) ? 'CoRead 本机服务未连接，保存失败。请先启动 CoRead。' : msg)
@@ -10855,19 +11220,33 @@ document.getElementById('mm-api-config')?.addEventListener('click', async () => 
 })
 document.getElementById('api-save-btn')?.addEventListener('click', saveApiConfig)
 document.getElementById('vision-save-btn')?.addEventListener('click', saveVisionConfig)
-async function saveSpeechProvider() {
-  const provider = speechDraftProvider || voiceStatus?.provider
-  if (!provider || voiceSpeechPending) return
+async function saveSpeechSettings() {
+  const provider = speechDraftProvider || voiceStatus?.provider || 'deepseek'
+  if (voiceSpeechPending) return
   if (provider === 'local' && !voiceStatus?.localReady) return
+  const followRadio = capabilityInput('asr')
+  if (provider === 'deepseek' && followRadio?.dataset.capability === 'unsupported') return
   voiceSpeechPending = true
   renderSpeechSettings(voiceStatus)
   try {
-    const status = normalizedVoiceStatus(await voiceRequest('provider', { provider }))
+    const payload = {
+      provider,
+      protocol: document.getElementById('speech-protocol')?.value || 'auto',
+      model: (document.getElementById('speech-model')?.value || '').trim(),
+      template: document.getElementById('speech-template')?.value || '',
+      customBase: (document.getElementById('speech-custom-base')?.value || '').trim(),
+    }
+    const keyInput = (document.getElementById('speech-custom-key')?.value || '').trim()
+    if (keyInput) payload.customKey = keyInput
+    if (document.getElementById('speech-custom-key-clear')?.checked === true) payload.clearCustomKey = true
+    const status = normalizedVoiceStatus(await voiceRequest('settings', payload))
     voiceStatus = status
+    resetCapability('asr')
     closeApiConfig()
-    showToast(provider === 'local' ? '已切换为本机语音识别' : '已切换为云端语音识别')
+    showToast(provider === 'local' ? '已切换为本机语音识别'
+      : provider === 'custom' ? '已保存其他 API 的语音识别设置' : '语音识别已使用对话模型')
   } catch (error) {
-    showToast(String(error?.message || '保存语音识别方式失败'), true)
+    showToast(String(error?.message || '保存语音识别设置失败'), true)
   } finally {
     voiceSpeechPending = false
     if (voiceStatus && apiOverlay?.classList.contains('on')) renderVoiceSettings(voiceStatus)
@@ -10881,7 +11260,7 @@ let toolboxVoiceConfig = null
 let toolboxVoiceSaving = false
 
 function returnVoicePicker() {
-  if (!voiceField('tool-picker').contains(voiceField('picker'))) return
+  if (!voiceField('tool-picker') || !voiceField('tool-picker').contains(voiceField('picker'))) return
   voicePreviewGeneration++
   voiceListGeneration++
   clearTimeout(voiceListTimer)
@@ -11004,7 +11383,7 @@ async function previewVoice(v) {
       const audio = new Audio(v.sample)
       voiceTtsAudio = audio
       audio.onended = () => { status.textContent = ''; stopTtsPreview() }
-      audio.onerror = () => { status.textContent = '样例不可用，可选中后保存并试听。' }
+      audio.onerror = () => { status.textContent = '样例不可用，可选中后点「试听」。' }
       await audio.play()
     } else {
       const payload = ttsFormPayload()
@@ -11017,7 +11396,7 @@ async function previewVoice(v) {
     }
     if (generation === voicePreviewGeneration) status.textContent = '已试听 · ' + v.name
   } catch (e) {
-    if (generation === voicePreviewGeneration) status.textContent = v.sample ? '样例无法播放，可选中后保存并试听。' : e.message
+    if (generation === voicePreviewGeneration) status.textContent = v.sample ? '样例无法播放，可选中后点「试听」。' : e.message
   }
 }
 
@@ -11097,7 +11476,7 @@ function ttsFormPayload() {
   return payload
 }
 
-async function saveTtsConfig(preview = false) {
+async function saveTtsConfig() {
   const err = document.getElementById('tts-err')
   if (err) err.textContent = ''
   const payload = ttsFormPayload()
@@ -11109,19 +11488,11 @@ async function saveTtsConfig(preview = false) {
     if ((savedType === 'deepseek' || payload.speech.type === 'deepseek') && (!payload.followChat || payload.speech.voice) && ['','stella','tide'].includes(payload.speech.voice)) {
       await voiceRequest('tts-voice',{voice:payload.speech.voice || 'stella'})
     }
-    if (preview === true) {
-      if (err) err.textContent = '已保存，正在合成…'
-      await refreshVoiceSettings()
-      await testTts()
-      if (err) err.textContent = document.getElementById('tts-test-status')?.textContent || ''
-    } else {
-      closeApiConfig()
-      showToast('语音合成模型已保存，立即生效')
-    }
+    closeApiConfig()
+    showToast('语音合成模型已保存，立即生效')
   } catch (e) { if (err) err.textContent = e.message || '保存失败' }
 }
 document.getElementById('tts-save-btn')?.addEventListener('click', () => saveTtsConfig())
-document.getElementById('tts-preview-btn')?.addEventListener('click', () => saveTtsConfig(true))
 document.getElementById('tts-cancel-btn')?.addEventListener('click', closeApiConfig)
 document.getElementById('api-cancel-btn')?.addEventListener('click', closeApiConfig)
 document.getElementById('vision-cancel-btn')?.addEventListener('click', closeApiConfig)
@@ -11132,20 +11503,48 @@ document.getElementById('speech-provider-choice')?.addEventListener('change', (e
   if (!input || voiceSpeechPending) return
   speechDraftProvider = input.value
   if (voiceStatus) renderSpeechSettings(voiceStatus)
+  if (input.value === 'deepseek') void ensureCapability('asr')
 })
-document.getElementById('speech-save-btn')?.addEventListener('click', saveSpeechProvider)
+document.getElementById('speech-protocol')?.addEventListener('change', () => {
+  const template = document.getElementById('speech-template')
+  if (document.getElementById('speech-protocol')?.value === 'custom' && template && !template.value.trim()) {
+    template.value = JSON.stringify({
+      path: '/audio/transcriptions',
+      headers: { Authorization: 'Bearer {{key}}' },
+      body: { model: '{{model}}', audio: '{{audio}}', format: 'wav' },
+      field: 'text',
+    }, null, 2)
+  }
+  syncSpeechProtocolFields()
+  resetCapability('asr')
+  const provider = speechDraftProvider || voiceStatus?.provider
+  if (provider === 'deepseek') void ensureCapability('asr')
+  if (voiceStatus) renderSpeechSettings(voiceStatus)
+})
+document.getElementById('speech-model')?.addEventListener('input', () => {
+  if (!['supported', 'unsupported'].includes(capabilityInput('asr')?.dataset.capability || '')) return
+  resetCapability('asr')
+})
+document.getElementById('speech-model')?.addEventListener('change', () => {
+  const provider = speechDraftProvider || voiceStatus?.provider
+  if (provider === 'deepseek') void ensureCapability('asr')
+})
+document.getElementById('speech-capability-recheck')?.addEventListener('click', (event) => {
+  event.preventDefault()
+  void checkModelCapability('asr', { refresh: true })
+})
+for (const id of ['vision', 'tts']) {
+  document.getElementById(id+'-capability-recheck')?.addEventListener('click', (event) => {
+    event.preventDefault()
+    void checkModelCapability(id, { refresh: true })
+  })
+}
+document.getElementById('speech-save-btn')?.addEventListener('click', saveSpeechSettings)
 document.getElementById('speech-cancel-btn')?.addEventListener('click', closeApiConfig)
 document.getElementById('speech-open-chat')?.addEventListener('click', () => {
   const chatTab = apiTabButtons[0]
   if (chatTab) selectApiTab(chatTab)
   document.getElementById('api-base')?.focus()
-})
-document.getElementById('tts-open-chat')?.addEventListener('click', () => {
-  closeToolbox()
-  fetchApiConfig().then(cfg => {
-    if (cfg) showApiConfigModal(cfg,false,'api-tts-tab')
-    else showToast('暂时无法读取朗读设置。',true)
-  })
 })
 document.getElementById('speech-download')?.addEventListener('click', () => { void downloadSpeechModel() })
 document.getElementById('speech-remove')?.addEventListener('click', () => { void removeSpeechModel() })
@@ -11212,21 +11611,20 @@ document.getElementById('api-key-help')?.addEventListener('click', (e) => {
 document.getElementById('nb-search')?.addEventListener('input', renderNoBookList)
 
 /**
- * PDF 阅读器入口（2026-11 从工具箱提上来）。
+ * 阅读器入口（2026-11 从工具箱提上来；2026-12 起是主要的阅读入口，支持 PDF / EPUB / MOBI）。
  *
  * 入口：
- *   · 无书界面底部那条的按钮（`#nb-reader-btn`）——给"手上只有一份 PDF、
- *     微信读书里没有这本书"的人一条明确的出路
- *   · 托盘图标双击（tray.ps1）；「⋯」菜单里的 PDF 阅读器入口 2026-12 已移除。
+ *   · 无书界面底部那条的按钮（`#nb-reader-btn`）——想读书，就从这里打开一本电子书
+ *   · 托盘图标双击（tray.ps1）；「⋯」菜单里的阅读器入口 2026-12 已移除。
  *
  * 两个都传 `pick: true`（= 落地后自动拉起选文件框），因为从这两处点进来的人
- * 手里**已经有文件了**，让他再自己找一次「打开 PDF」是白要一步。
+ *手里**已经有文件了**，让他再自己找一次「打开电子书」是白要一步。
  * 走 `?pick=1` 而不是发消息：阅读器可能还没开，消息没有收件人（与 `?open=` 同一个理由）。
  */
-function openReaderFrom(where) {
+async function openReaderFrom(where) {
   if (moreMenu) moreMenu.classList.remove('on')
   try {
-    openReader({ pick: true })
+    await openReader({ pick: true })
   } catch (e) {
     showToast('打不开阅读器：' + String((e && e.message) || e))
   }
@@ -11249,12 +11647,15 @@ document.getElementById('mm-exit-manual')?.addEventListener('click', () => {
   if (moreMenu) moreMenu.classList.remove('on')
   exitManualBook()
 })
-// 会意图引导（2026-10-20；2026-10-21 改成完整三步）：正式出现只有一次，错过了就没有入口了。
-// 这里点一下就走**完整流程**（照 ◎ → 打开图落到那个点 → 讲命中），见 startCoachDemo。
-// 不写"看过"标记，点多少次都不影响以后自动出现。
-document.getElementById('mm-graph-coach')?.addEventListener('click', async () => {
+// 使用教程（2026-12-27）：打开托管在官网的帮助页，新标签页弹出，侧栏停在原地。
+document.getElementById('mm-help')?.addEventListener('click', () => {
   if (moreMenu) moreMenu.classList.remove('on')
-  await startCoachDemo({ persist: false })
+  const url = HELP_PAGE_URL
+  if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
+    chrome.tabs.create({ url, active: true }).catch(() => window.open(url, '_blank', 'noopener'))
+  } else {
+    window.open(url, '_blank', 'noopener')   // 自测页（没有 chrome.tabs）走这条
+  }
 })
 document.getElementById('mb-switch-btn')?.addEventListener('click', openBookPicker)
 document.getElementById('mb-exit-btn')?.addEventListener('click', exitManualBook)
@@ -11294,12 +11695,11 @@ async function reportBuildStamp() {
 // applyPendingRefSearch 放在 loadHistory 之后：引用列表就绪后再打开抽屉搜索，
 // 否则搜索框填了词但列表还是空的（AI-011）。
 checkApiConfigOnOpen()  // 打开插件即检查模型 API：确认未配置就自动弹出配置弹窗（用户定调）
-void migrateLegacyTranslateOverrides()  // 旧版工具箱的自定义模型配置 → 模型 API 配置「翻译与识图」
+void migrateLegacyTranslateOverrides()  // 旧版工具箱的自定义模型配置 → 模型配置「识图」
 void loadTtsSpeed()     // 先读出本机保存的朗读语速；没有就用正常语速
 void loadEnterToSend()  // 回车发送偏好：默认开，和用户原来的手感一致
 startPingLoop()         // 存活轮询：驱动连接指示灯 + 决定能不能发送（见 setDot 上方说明）
 reportBuildStamp()      // 上报构建指纹：一眼看出当前跑的是哪一版（见函数注释）
-initGraphCoachBaseline() // 记下"图里现在有几个点"：第一个知识点诞生时要用它判"从 0 到 1"
 loadState()
   .then(loadHistory)
   .then(applyPendingRefSearch)
@@ -11427,126 +11827,10 @@ try {
   })
 } catch {}
 
-// ── 工具箱：翻译与自动代读设置 ─────────────────────────────────────────────
-// 2026-12 整理：模型配置只有一个入口 = 「模型 API 配置 → 翻译与识图」（存在
-// agent/api-config.json）。工具箱里只留偏好（翻译开关、动作、快捷键、译文记录）。
-// 存储键与 translate-protocol.js 的 STORE_KEYS 保持一致。
-//
-// ⚠️ 2026-11：工具箱的「阅读器」页**已删除**；2026-12 「⋯」菜单里的 PDF 阅读器入口也移除了
-// （见下面 openReader / openReaderFrom，入口仍有无书界面底部按钮与托盘双击）。
-// 2026-12：工具箱页签 = 翻译 / 自动代读 / 语音输入 / 快捷键；
-// 模型配置收进「⋯ → 模型 API 配置」（对话、翻译与识图、向量、语音识别）。
-const TR_KEYS = {
-  enabled: 'stEnabled',
-}
-// 旧版保存在扩展本地的自定义模型覆盖项。现在配置搬到模型 API 配置了，
-// 首次打开翻译设置时把它们迁过去（见 migrateLegacyTranslateOverrides），然后删掉旧键。
 const TR_LEGACY_OVERRIDE_KEYS = ['stApiBaseOverride', 'stApiKeyOverride', 'stModelOverride', 'stVisionModel']
 const toolbox = document.getElementById('toolbox')
-let trStatus = null   // 最近一次 getTranslateStatus 的结果（按钮处理函数读配置状态与诊断）
-
-function sendTranslate(message) {
-  return chrome.runtime.sendMessage(message).catch(function (e) {
-    return { ok: false, error: { message: String(e && e.message ? e.message : e) } }
-  })
-}
-
-function trSetErr(msg) {
-  const el = document.getElementById('tr-err')
-  if (el) el.textContent = msg || ''
-}
-
-function trErrorText(resp, fallback) {
-  const err = resp && resp.error
-  if (!err) return fallback
-  return (err.code ? '[' + err.code + '] ' : '') + (err.message || fallback)
-}
-
-async function refreshTranslateStatus() {
-  const resp = await sendTranslate({ action: 'getTranslateStatus' })
-  const st = resp && resp.ok ? resp.status : null
-  trStatus = st
-  renderEnableSwitch(!st || st.enabled !== false)
-  refreshRecordCount()
-  return st
-}
-
-/** 本页译文记录条数：贴回 / 清除两个入口据此显示与置灰。 */
-function refreshRecordCount() {
-  const total = trStatus ? (trStatus.recordTotal || 0) : 0
-  const countEl = document.getElementById('tr-record-count')
-  const restoreBtn = document.getElementById('tr-restore-btn')
-  const clearBtn = document.getElementById('tr-clear-btn')
-  if (countEl) countEl.textContent = total ? '（' + total + '）' : ''
-  if (restoreBtn) restoreBtn.disabled = !total
-  if (clearBtn) clearBtn.disabled = !total
-  renderTranslateDiag(trStatus && trStatus.lastDiag)
-}
-
 /**
- * 最近一次翻译的诊断：锚点拿到没有、文字落在哪个 frame。
- * 数据来自扩展本地存储，不依赖 receiver —— 排查时不用重启任何进程。
- */
-function renderTranslateDiag(diag) {
-  const el = document.getElementById('tr-diag')
-  if (!el) return
-  if (!diag) {
-    el.hidden = true
-    el.textContent = ''
-    el.title = ''
-    return
-  }
-  const frames = Array.isArray(diag.frames) ? diag.frames : []
-  const hit = frames.filter((f) => f && f.has).length
-  const when = diag.at ? new Date(diag.at).toLocaleTimeString() : ''
-  const parts = [
-    '最近一次翻译' + (when ? ' ' + when : ''),
-    '定位锚点' + (diag.anchored ? '已获取' : '未获取（' + (diag.anchorReason || '原因未知') + '）'),
-  ]
-  if (diag.pageW) parts.push('选区 ' + diag.pageW + '×' + diag.pageH)
-  if (typeof diag.chain === 'number') parts.push('滚动容器层级 ' + diag.chain)
-  if (diag.canvasAnchor) {
-    parts.push('画布锚点已获取' + (diag.canvasChanged ? '（画布重绘，位置为近似值）' : '（仅缩放，位置精确）'))
-  } else if (diag.canvasInfo) {
-    parts.push('画布尺寸 ' + diag.canvasInfo.intrinsic)
-  }
-  if (frames.length) parts.push('内嵌框架命中 ' + hit + '/' + frames.length)
-  el.hidden = false
-  el.textContent = parts.join(' · ')
-  el.title = JSON.stringify(diag, null, 1)
-}
-
-// ── 启用开关 ──────────────────────────────────────────────────────────────────
-// 关掉后：两个快捷键与这里的两个按钮都停用（后台还会再挡一次，见 translate-background.js
-// 的 requireEnabled）。「测试连接」不受影响，关着也能验证配置。
-function renderEnableSwitch(on) {
-  const sw = document.getElementById('tr-enable')
-  if (sw) {
-    sw.classList.toggle('on', on)
-    sw.setAttribute('aria-checked', on ? 'true' : 'false')
-  }
-  document.getElementById('tr-enable-on')?.classList.toggle('act', on)
-  document.getElementById('tr-enable-off')?.classList.toggle('act', !on)
-  for (const id of ['tr-region-btn', 'tr-selection-btn']) {
-    const btn = document.getElementById(id)
-    if (btn) btn.disabled = !on
-  }
-}
-
-async function setTranslateEnabled(on) {
-  try { await chrome.storage.local.set({ [TR_KEYS.enabled]: on }) } catch (e) {}
-  renderEnableSwitch(on)
-  showToast(on ? '翻译已启用' : '翻译已禁用，快捷键不再响应')
-}
-
-async function loadTranslateSettings() {
-  let store = {}
-  try { store = await chrome.storage.local.get([TR_KEYS.enabled]) } catch (e) {}
-  renderEnableSwitch(store[TR_KEYS.enabled] !== false)
-}
-
-/**
- * 把旧版工具箱里填的「自定义模型配置」搬到模型 API 配置的「翻译与识图」页签。
+ * 把旧版工具箱里填的「自定义模型配置」搬到模型配置的「识图」页签。
  * receiver 没起来、或新页签已经填过东西时不动旧键（下次还能再来）；迁移成功才删旧键，
  * 保证同一个覆盖项不会被悄悄丢掉。
  */
@@ -11572,8 +11856,7 @@ async function migrateLegacyTranslateOverrides() {
     })
     if (!r.ok) return
     await chrome.storage.local.remove(TR_LEGACY_OVERRIDE_KEYS)
-    showToast('旧的自定义模型配置已搬到「模型 API 配置 → 翻译与识图」')
-    refreshTranslateStatus()
+    showToast('旧的自定义模型配置已搬到「模型配置 → 识图」')
   } catch {}
 }
 
@@ -11588,7 +11871,6 @@ async function refreshShortcutLabels() {
   const labels = {
     'tr-key-region': 'translate-region',
     'tr-key-selection': 'translate-selection',
-    'voice-key': 'voice-input',
     'sc-open': '_execute_action',
     'sc-region': 'translate-region',
     'sc-selection': 'translate-selection',
@@ -11607,7 +11889,7 @@ async function refreshShortcutLabels() {
       voiceWarn.textContent = '未加载语音快捷键，请重新加载 CoRead 扩展。'
     } else if (String(voice.shortcut || '').toLowerCase() === 'alt+v') {
       voiceWarn.hidden = false
-      voiceWarn.textContent = 'Alt+V 被 Chrome 占用，请在下方改用其他组合。'
+      voiceWarn.textContent = 'Alt+V 被浏览器占用，请在下方改用其他组合。'
     } else if (!voice.shortcut) {
       voiceWarn.hidden = false
       voiceWarn.textContent = '尚未设置语音快捷键，请点下方按钮设置。'
@@ -11659,23 +11941,6 @@ function selectToolboxTab(name) {
     t.setAttribute('aria-pressed', String(selected))
   }
   for (const p of pages) p.hidden = p.dataset.page !== name
-  if (name === 'translate') {
-    trSetErr('')
-    loadTranslateSettings()
-    refreshShortcutLabels()
-    refreshTranslateStatus()
-    void migrateLegacyTranslateOverrides()
-  }
-  if (name !== 'voice') returnVoicePicker()
-  if (name === 'voice') {
-    void loadToolboxVoices()
-    void loadVoiceLazyMode()
-    void loadTtsSpeed()
-    void refreshVoiceSettings()
-    const testStatus = document.getElementById('tts-test-status')
-    if (testStatus) { testStatus.dataset.error = 'false'; testStatus.textContent = '' }
-    refreshShortcutLabels()
-  }
   if (name === 'shortcuts') { void loadEnterToSend(); refreshShortcutLabels() }
   if (name === 'qq') { void refreshQqPanel({ fillForm: !qqFormLoaded }); startQqPolling() }
 }
@@ -11701,6 +11966,11 @@ let qqQrKickAt = 0
 let qqQrKicking = false
 let qqDialogReturnFocus = null
 let qqRefreshInFlight = false
+let qqLoginWasActive = false
+let qqOnlineNoticeAt = 0
+let qqOnlineDialogReturnFocus = null
+let qqOnlineModeKnown = false
+let qqOnlineModeEnabled = false
 
 function stopQqPolling() {
   if (qqPollTimer) { clearInterval(qqPollTimer); qqPollTimer = null }
@@ -12168,12 +12438,37 @@ async function requestQqLogin() {
   return d
 }
 
+function renderQqOnlineModeStatus() {
+  const chip = document.getElementById('qq-online-status')
+  if (!chip) return
+  const text = document.getElementById('qq-online-status-text')
+  if (!qqOnlineModeKnown) {
+    chip.dataset.state = 'unknown'
+    if (text) text.textContent = '在线模式检测中'
+    chip.title = '查看在线模式说明'
+    return
+  }
+  chip.dataset.state = qqOnlineModeEnabled ? 'on' : 'off'
+  if (text) text.textContent = qqOnlineModeEnabled ? '在线模式已开启' : '在线模式未开启'
+  chip.title = qqOnlineModeEnabled ? '在线模式已开启，点击查看说明' : '在线模式未开启，点击查看开启方法'
+}
+
+function applyQqOnlineModeStatus(mode) {
+  if (!mode || typeof mode !== 'object') return
+  qqOnlineModeKnown = true
+  qqOnlineModeEnabled = mode.enabled === true
+  renderQqOnlineModeStatus()
+}
+
 async function refreshQqLogin() {
   let d
   try {
     d = await requestQqLogin()
   } catch (e) {
     qqLogin = { available: false, isLogin: false, qrcode: '', uin: '', error: (e && e.message) || String(e) }
+    qqLoginWasActive = false
+    qqOnlineModeKnown = false
+    renderQqOnlineModeStatus()
     renderQqLogin(qqLogin)
     renderQqLayout()
     return
@@ -12184,6 +12479,16 @@ async function refreshQqLogin() {
     showToast('新机器人 QQ 已登录')
   }
   qqLogin = d
+  applyQqOnlineModeStatus(d.onlineMode)
+  const loggedInNow = !!(d.available && d.isLogin)
+  if (loggedInNow && !qqLoginWasActive && !qqSwitching) {
+    const onlineOn = !!(d.onlineMode && d.onlineMode.enabled === true)
+    if (!onlineOn && Date.now() - qqOnlineNoticeAt > 60000) {
+      qqOnlineNoticeAt = Date.now()
+      openQqOnlineModeNotice()
+    }
+  }
+  qqLoginWasActive = loggedInNow
   renderQqLogin(d)
   if (qqStatus) renderQqStatus(qqStatus)
   else renderQqLayout()
@@ -12460,6 +12765,35 @@ function closeQqSwitchConfirm(restoreFocus) {
   }
   qqDialogReturnFocus = null
 }
+function openQqOnlineModeNotice() {
+  const dialog = document.getElementById('qq-online-dialog')
+  if (!dialog || !dialog.hidden) return
+  const onlineOn = qqOnlineModeKnown && qqOnlineModeEnabled
+  const titleEl = document.getElementById('qq-online-title')
+  const descEl = document.getElementById('qq-online-desc')
+  const hintEl = dialog.querySelector('.qq-online-hint')
+  const guideEl = document.getElementById('qq-online-guide')
+  if (titleEl) titleEl.textContent = onlineOn ? '在线模式已开启' : '在线模式未开启'
+  if (descEl) descEl.textContent = onlineOn
+    ? '插电时电脑不会自动睡眠，QQ 和自动代读会继续运行。'
+    : '电脑睡眠或合盖后，QQ 和自动代读都会暂停。'
+  if (hintEl) hintEl.textContent = onlineOn
+    ? '右键托盘 CoRead 图标可关闭在线模式'
+    : '右键托盘 CoRead 图标，打开「在线模式」'
+  if (guideEl) guideEl.hidden = onlineOn
+  qqOnlineDialogReturnFocus = document.activeElement
+  dialog.hidden = false
+  document.getElementById('qq-online-dismiss')?.focus()
+}
+function closeQqOnlineModeNotice(restoreFocus) {
+  const dialog = document.getElementById('qq-online-dialog')
+  if (dialog) dialog.hidden = true
+  if (restoreFocus !== false) {
+    const target = qqOnlineDialogReturnFocus
+    if (target && typeof target.focus === 'function' && !target.disabled) target.focus()
+  }
+  qqOnlineDialogReturnFocus = null
+}
 async function confirmQqSwitchAccount() {
   if (qqBusy || qqSwitching) return
   const confirmBtn = document.getElementById('qq-switch-confirm')
@@ -12544,6 +12878,13 @@ document.getElementById('qq-switch-account')?.addEventListener('click', openQqSw
 document.getElementById('qq-switch-cancel')?.addEventListener('click', function () { closeQqSwitchConfirm() })
 document.getElementById('qq-switch-scrim')?.addEventListener('click', function () { if (!qqBusy) closeQqSwitchConfirm() })
 document.getElementById('qq-switch-confirm')?.addEventListener('click', function () { void confirmQqSwitchAccount() })
+document.getElementById('qq-online-dismiss')?.addEventListener('click', function () { closeQqOnlineModeNotice() })
+document.getElementById('qq-online-scrim')?.addEventListener('click', function () { closeQqOnlineModeNotice() })
+document.getElementById('qq-online-status')?.addEventListener('click', function () { openQqOnlineModeNotice() })
+document.getElementById('qq-online-dialog')?.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape') { e.preventDefault(); closeQqOnlineModeNotice(); return }
+  if (e.key === 'Tab') { e.preventDefault(); document.getElementById('qq-online-dismiss')?.focus() }
+})
 document.getElementById('qq-switch-dialog')?.addEventListener('keydown', function (e) {
   if (e.key === 'Escape' && !qqBusy) { e.preventDefault(); closeQqSwitchConfirm(); return }
   if (e.key !== 'Tab') return
@@ -12568,22 +12909,12 @@ document.getElementById('qq-share-toggle')?.addEventListener('click', function (
 
 // ── 语音输入快捷键与懒人模式（2026-12）──────────────────────────────────────
 // 懒人模式 = 语音输入后自动发送，AI 回复完成后自动朗读。开关存在扩展本地；
-// 识别方式在模型 API 配置，朗读音色和速度在工具箱的语音输入页。
+// 识别方式、朗读音色和语速都在模型配置；这里只留旧版已保存的懒人模式状态。
 const VOICE_LAZY_KEY = 'voiceLazyMode'
 // 后台收到语音快捷键时，侧栏可能还没打开：先记下这枚待办，面板加载后补读（见 consumePendingVoiceCommand）。
 const VOICE_PENDING_KEY = 'coreadPendingVoice'
 let voiceLazyMode = false
 let lastVoiceTriggerAt = 0
-
-function renderVoiceLazy(on) {
-  const sw = document.getElementById('voice-lazy')
-  if (sw) {
-    sw.classList.toggle('on', on)
-    sw.setAttribute('aria-checked', String(on))
-  }
-  document.getElementById('voice-lazy-on')?.classList.toggle('act', on)
-  document.getElementById('voice-lazy-off')?.classList.toggle('act', !on)
-}
 
 async function loadVoiceLazyMode() {
   let on = false
@@ -12592,19 +12923,7 @@ async function loadVoiceLazyMode() {
     on = store?.[VOICE_LAZY_KEY] === true
   } catch {}
   voiceLazyMode = on
-  renderVoiceLazy(on)
   return on
-}
-
-async function setVoiceLazy(on) {
-  voiceLazyMode = !!on
-  renderVoiceLazy(voiceLazyMode)
-  try {
-    await chrome.storage.local.set({ [VOICE_LAZY_KEY]: voiceLazyMode })
-  } catch {
-    showToast('懒人模式保存失败，请重新加载 CoRead 扩展后再试。', true)
-  }
-  showToast(voiceLazyMode ? '懒人模式已开启：说完自动发送，回复后自动朗读' : '懒人模式已关闭')
 }
 
 function startLocalVoiceInput() {
@@ -12681,23 +13000,9 @@ async function consumePendingVoiceCommand() {
 // 懒人模式开关（语音快捷键行为据此决定）。放在声明之后调用，避免脚本求值期间读到未初始化的 let。
 void loadVoiceLazyMode()
 
-// 面板上的两个动作按钮：先确认已配置，再发起翻译。模型请求由本机服务代发，
-// 扩展不需要申请模型域名的访问权限（2026-12 起已移除这一步）。
-async function runTranslateAction(action, label) {
-  trSetErr('')
-  // 每次动作前都向本机服务要一次最新状态：刚填完配置或刚启动托盘都能立刻用。
-  const st = await refreshTranslateStatus()
-  if (!st) { trSetErr('无法读取翻译状态，请重试'); return }
-  if (st.enabled === false) { trSetErr('翻译已禁用，请先启用上方开关'); return }
-  if (!st.configured) { trSetErr(st.syncError || '尚未配置模型 API，请在「模型 API 配置」中填写地址与 Key'); return }
-  const out = await sendTranslate({ action })
-  if (out && out.ok) { closeToolbox(); return }
-  trSetErr(trErrorText(out, label))
-  refreshTranslateStatus()
-}
 
-// 从「⋯」打开工具箱时落在第一项「自动代读」——这是产品的核心能力，不再默认落在翻译。
-document.getElementById('mm-toolbox')?.addEventListener('click', function () { openToolbox('reading') })
+// 从「⋯」打开「拓展功能与快捷键」时落在第一项「随身共读」。
+document.getElementById('mm-toolbox')?.addEventListener('click', function () { openToolbox('qq') })
 // ── 相处规则弹窗（2026-12）───────────────────────────────────────────────────
 // 入口只有「⋯ → 相处规则」。规则是全局的，不需要先打开书或进入对话。
 // 数据来自本机接收端：GET /agreement、POST /agreement/{organize,update,delete}。
@@ -13195,14 +13500,34 @@ document.getElementById('tb-tabs')?.addEventListener('wheel', function (e) {
  * 阅读器：扩展自己的页面，不是注入到网站里的脚本，所以直接开一个标签页即可。
  * 侧栏太窄，长时间阅读还是在标签页里舒服。
  *
- * @param {{pick?: boolean}} [opts] `pick` = 打开后自动拉起"选 PDF 文件"那个系统窗口。
- *   只有**用户点了明确要读 PDF 的入口**（菜单 / 无书界面）才传它；从别处（比如
+ * @param {{pick?: boolean}} [opts] `pick` = 打开后自动拉起"选电子书文件"那个系统窗口。
+ *   只有**用户点了明确要打开本地文件的入口**（无书界面那条）才传它；从别处（比如
  *   「去读」某一本）不传 —— 那里用户要的是"接着读上次那本"，弹选择框是打扰。
  */
+// 连续点击「打开电子书」时排队，避免两次查询都看到“没有阅读器标签页”而各开一个。
+let _openReaderQueue = Promise.resolve()
+
 function openReader(opts) {
   const url = chrome.runtime.getURL('reader.html') + (opts && opts.pick ? '?pick=1' : '')
-  chrome.tabs.create({ url, active: true })
-  closeToolbox()
+  const run = async () => {
+    let reused = false
+    try {
+      const opened = await chrome.tabs.query({ url: chrome.runtime.getURL('reader.html') + '*' })
+      if (opened && opened.length) {
+        // 已经开过多个时，选最近用过的那个，别把用户正在看的那一页顶掉。
+        const tab = opened.reduce((a, b) => (Number(b.lastAccessed) || 0) > (Number(a.lastAccessed) || 0) ? b : a)
+        // pick 的新意图必须随网址带过去：阅读器只有收到 ?pick=1 才会拉起选文件框。
+        await chrome.tabs.update(tab.id, opts && opts.pick ? { active: true, url } : { active: true })
+        reused = true
+        try { await chrome.windows.update(tab.windowId, { focused: true }) } catch (e) {}
+      }
+    } catch (e) {}
+    if (!reused) await chrome.tabs.create({ url, active: true })
+    closeToolbox()
+  }
+  const next = _openReaderQueue.then(run, run)
+  _openReaderQueue = next.catch(() => {})
+  return next
 }
 
 /**
@@ -13352,64 +13677,15 @@ chrome.runtime.onMessage.addListener((msg) => {
   if (msg.action === 'notesOpen') { openNotes(); return }
   if (msg.action === 'notesClose') { closeNotes(); return }
 })
-document.getElementById('tr-region-btn')?.addEventListener('click', function () {
-  runTranslateAction('startSelection', '框选翻译失败')
-})
-document.getElementById('tr-selection-btn')?.addEventListener('click', function () {
-  runTranslateAction('translateSelection', '划词翻译失败')
-})
-
-document.getElementById('tr-enable')?.addEventListener('click', function () {
-  setTranslateEnabled(!this.classList.contains('on'))
-})
-
-function openChromeShortcutsPage() {
-  try { chrome.tabs.create({ url: 'chrome://extensions/shortcuts' }) }
-  catch (e) { showToast('请在 chrome://extensions/shortcuts 中修改快捷键', true) }
+function shortcutSettingsUrl() {
+  const ua = globalThis.navigator?.userAgent || ''
+  return /Edg\//.test(ua) ? 'edge://extensions/shortcuts' : 'chrome://extensions/shortcuts'
 }
-document.getElementById('sc-shortcuts-btn')?.addEventListener('click', openChromeShortcutsPage)
-document.getElementById('voice-lazy')?.addEventListener('click', function () {
-  void setVoiceLazy(!this.classList.contains('on'))
-})
-document.getElementById('voice-config-btn')?.addEventListener('click', function () {
-  closeToolbox()
-  openApiConfig('api-speech-tab')
-})
-
-document.getElementById('tr-test-btn')?.addEventListener('click', async function () {
-  trSetErr('正在测试连接…')
-  const resp = await sendTranslate({ action: 'testConnection' })
-  if (resp && resp.ok) {
-    trSetErr('')
-    showToast('连接正常，模型回复：' + String(resp.text || '').replace(/\s+/g, ' ').slice(0, 20))
-  } else {
-    trSetErr(trErrorText(resp, '连接测试失败'))
-  }
-})
-
-// 把本页已记录的译文贴回页面：按记录里的页面坐标还原气泡，滚回原处即可看到
-document.getElementById('tr-restore-btn')?.addEventListener('click', async function () {
-  trSetErr('')
-  const resp = await sendTranslate({ action: 'restoreTranslations' })
-  if (resp && resp.ok) {
-    showToast('已贴回 ' + (resp.shown || 0) + ' 条译文')
-    closeToolbox()
-    return
-  }
-  trSetErr(trErrorText(resp, '贴回失败'))
-})
-
-// 清除本页记录，并顺手关掉页面上还开着的译文气泡
-document.getElementById('tr-clear-btn')?.addEventListener('click', async function () {
-  trSetErr('')
-  const resp = await sendTranslate({ action: 'clearTranslations' })
-  if (resp && resp.ok) {
-    showToast('已清除本页 ' + (resp.removed || 0) + ' 条记录')
-    refreshTranslateStatus()
-    return
-  }
-  trSetErr(trErrorText(resp, '清除失败'))
-})
+function openShortcutSettingsPage() {
+  try { chrome.tabs.create({ url: shortcutSettingsUrl() }) }
+  catch (e) { showToast('请在浏览器的扩展快捷键页面中修改快捷键', true) }
+}
+document.getElementById('sc-shortcuts-btn')?.addEventListener('click', openShortcutSettingsPage)
 
 // 回复评论按当前书或自由对话隔离；选字不改变书中原有划线。
 window.CoreadReplyComments?.configure(() => _freeMode ? _freeKey : ('book:' + (effectiveBookBase() || '')), conv => isFreeConvKey(conv) ? conv : ('book:' + baseBookId(conv === '_common' ? '' : conv)))

@@ -470,9 +470,8 @@ function fmtWhen(ts) {
  *
  * 三种状态，三种话，各自只回答"我现在该干什么"：
  *   ① 书库里有你自己放过的书 → "点书名接着读"（一句操作指引，不解释产品）
- *   ② 一本都没有 → 说明**什么时候该用这个阅读器**。它在这儿是有用的：
- *      屏幕空着，而用户手上多半正有个微读转不动的 PDF —— 这句话回答的正是他此刻的问题。
- *      顺带把定位说清（默认走微读传书，外文和转不动的走这里），免得他以为这是主推路径。
+ *   ② 一本都没有 → 说明**打开之后能得到什么**。阅读器现在是主要的阅读入口（2026-12 用户定调），
+ *      不只读 PDF，还支持 EPUB、MOBI；格式与拖入方式由下方的 hint 说，这里只说打开就能读。
  *   ③ 还在读 → 空着，别在没结论的时候先说话。
  *
  * ⚠️ 为什么不做成写死在 HTML 里的固定文案（前一版就是）：
@@ -496,8 +495,8 @@ function renderEmptyNote() {
     return
   }
   el.hidden = false
-  el.textContent = '外文 PDF 用这里读最顺。微信读书传不上去、或转成电子书会错版的，'
-    + '也放到这里来读 —— 正文是真文字，划词就译，译文按段落贴在原文上。'
+  el.textContent = '打开一本书就能读 —— 划词就译，译文按段落贴在原文上；'
+    + '读到哪里、译过哪些段落，都会替你留着。'
 }
 
 function renderLibrary(books) {
@@ -550,7 +549,7 @@ function renderLibrary(books) {
     del.className = 'rd-lib-del'
     del.setAttribute('role', 'button')
     del.setAttribute('tabindex', '0')
-    del.title = '从书库删除这个 PDF 文件'
+    del.title = '从书库删除这个文件'
     del.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
       + 'stroke-linecap="round" stroke-linejoin="round">'
       + '<path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>'
@@ -635,7 +634,7 @@ document.addEventListener('visibilitychange', () => {
  */
 function deleteReaderBook(b) {
   if (!b || !b.hash) return
-  const name = b.name || '这个 PDF'
+  const name = b.name || '这本书'
   return askDelete(`从书库删除《${name}》？`,
     '会删掉书库里的原件，以及它的页数与读到第几页这些记录。\n'
     + '这本书的划线、讨论和译文记录不受影响（要删那些请去侧栏的已读书籍列表）。')
@@ -719,7 +718,7 @@ async function openFromLibrary(book) {
     const bytes = new Uint8Array(await res.arrayBuffer())
     await openBytes(bytes, book.name || '未命名.pdf', { archived: true })
   } catch (e) {
-    toast('从书库打开失败：' + ((e && e.message) || e) + '（可改用「打开本地 PDF」）', true)
+    toast('从书库打开失败：' + ((e && e.message) || e) + '（可改用「打开本地电子书」）', true)
     // 深链进来时书库已被藏起来让位给「正在打开」；失败必须把书库还回来，
     // 不能留下一张没有内容的空白页。
     if (els.empty?.hidden) showLibrary()
@@ -2651,7 +2650,7 @@ async function referenceSelection() {
  */
 function startBoxSelect(opts) {
   if (state.doc?.format) { toast('电子书可直接选中文字翻译'); return }
-  if (!state.doc) { toast('请先打开 PDF', true); return }
+  if (!state.doc) { toast('请先打开一本书', true); return }
   /**
    * `oneShot`：框完一处就自动退出。只有快捷键（Alt+S）用它——
    * 快捷键是"来一下就走"的手势。工具栏那枚按钮不带这个标记：
@@ -4656,7 +4655,7 @@ function readingPayload(value) {
     // 老结果没有锚点时接收端会把原文带回来（有锚点的不带），用于在书页里找回范围
     sourceText: typeof value.sourceText === 'string' ? value.sourceText : '',
     sections: Array.isArray(value.sections)
-      ? value.sections.filter(s => s && (s.kind === 'read' || s.kind === 'pass')).map(s => ({ kind: s.kind, from: Number(s.from) || 0, to: Number(s.to) || 0 }))
+      ? value.sections.filter(s => s && (s.kind === 'read' || s.kind === 'pass' || s.kind === 'deep')).map(s => ({ kind: s.kind, from: Number(s.from) || 0, to: Number(s.to) || 0 }))
       : [],
   }
 }

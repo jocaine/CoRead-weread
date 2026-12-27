@@ -81,15 +81,42 @@
 .speech-panel .speech-primary:hover:not(:disabled) { background: var(--co-accent-solid-hover); }
 .speech-panel .speech-primary:active:not(:disabled) { background: var(--co-accent-text); }
 
-/* 语音识别 / 语音合成设置：模型 API 配置里的两个页签。 */
+/* 语音识别 / 语音合成设置：模型配置里的两个页签。 */
 .speech-intro { margin: 0 0 8px; color: var(--co-text-2); font-size: 12px; line-height: 20px; }
-.speech-choices { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
-.speech-choice { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 8px; padding: 10px 0; border-top: 1px solid var(--co-sep); cursor: pointer; }
-.speech-choice > input { width: 15px; height: 15px; margin: 3px 0 0; accent-color: var(--co-accent-text); }
-.speech-choice strong { display: block; color: var(--co-text-1); font-size: 13px; font-weight: 600; line-height: 20px; }
-.speech-choice small { display: block; color: var(--co-text-2); font-size: 12px; line-height: 20px; overflow-wrap: anywhere; }
+/* 来源选择与朗读 / 识图页共用 .segmented（三选一）；三个选项等宽，短标签避免挤压。 */
+#speech-follow-panel[hidden], #speech-local-panel[hidden] { display: none; }
 .speech-local-status { display: block; margin-top: 2px; color: var(--co-text-3); font-size: 11px; line-height: 18px; }
 .speech-local-status[data-error="true"] { color: var(--co-danger-text); }
+/* 对话模型能力检测结果：贴在「跟随对话模型 / 使用对话模型」旁边。 */
+.speech-capability-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 2px 4px 10px; }
+.speech-capability-row[hidden] { display: none; }
+.speech-capability { flex: 1 1 180px; min-width: 0; color: var(--co-text-3); font-size: 11px; line-height: 20px; }
+.speech-capability[data-state="unsupported"], .speech-capability[data-state="error"] { color: var(--co-danger-text); }
+.speech-capability[data-state="unknown"] { color: var(--co-warn); }
+#speech-remote-settings { border-top: 1px solid var(--co-sep); padding-top: 10px; margin-top: 2px; }
+#speech-remote-settings[hidden], #speech-custom-fields[hidden], #speech-template-row[hidden] { display: none; }
+#speech-protocol-hint { margin: 4px 4px 10px; }
+/* 「其他 API」：地址/Key 卡片先于接口类型卡片；两张卡片之间留 8px；标签不折行。 */
+#speech-custom-fields:not([hidden]) + .tts-group { margin-top: 8px; }
+#speech-remote-settings .tts-row .api-label { white-space: nowrap; }
+#speech-model-row[hidden] { display: none; }
+/* 「其他 API」的地址/Key 改成常规左对齐满宽输入框：不再沿用朗读页的右对齐内联样式
+   （右对齐时空输入框的光标会贴在右边、占位符也被推到右端，看起来像卡住；长地址也难核对）。 */
+#speech-custom-fields .tts-row { display: block; padding: 8px 0; }
+#speech-custom-fields .tts-row + .tts-row { border-top: 1px solid var(--co-sep); }
+#speech-custom-fields .tts-row .api-label { display: block; margin: 0 0 4px; color: var(--co-text-2); font-size: 12px; line-height: 18px; }
+#speech-custom-fields .tts-row .api-input {
+  text-align: left; padding: 6px 8px; border: 1px solid var(--co-border);
+  border-radius: 8px; background: var(--co-canvas); color: var(--co-text-1);
+}
+#speech-custom-fields .tts-row .api-input:focus { border-color: var(--co-accent-text); }
+/* 这个 Key 框故意不用 type="password"：Windows Chrome 在侧栏的 password 框里粘贴时会被浏览器
+   的密码管理流程接管，出现整页卡住。用普通文本框 + 圆点遮蔽，外观和安全性不变（值本来也只在本机读取）。 */
+#speech-custom-key { -webkit-text-security: disc; }
+/* 三选一等宽分段：与朗读 / 识图页共用 .segmented；提高优先级，压住后面 #api-config .model-source span 的 padding。 */
+#api-config #speech-provider-choice .segmented-option span { padding: 0 4px; white-space: nowrap; }
+@media (pointer: coarse) { #api-config #speech-provider-choice .segmented-option span { min-height: 44px; } }
+@media (prefers-reduced-motion: reduce) { #api-config #speech-provider-choice .segmented-option span { transition: none; } }
 .speech-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .speech-actions[hidden] { display: none; }
 .speech-actions .voice-button { min-height: 32px; padding: 4px 10px; }
@@ -160,6 +187,10 @@
 #api-tts-page .api-body { padding-bottom: 8px; }
 #api-speech-page .segmented { margin-top: 0; }
 #api-tts-page .segmented { margin: 0; }
+/* 语速从原「语音输入」页移来，落在语音合成的音色之后、高级设置之前。 */
+#api-tts-page .tts-speed { margin: 12px 0 10px; }
+#api-tts-page .tts-speed .voice-label { margin: 0 0 4px 3px; }
+#api-tts-page .tts-speed .voice-actions { margin-top: 8px; padding: 0 3px; }
 #api-tts-page .voice-status { margin-top: 12px; }
 
 /* 语音输入状态浮层（2026-12，按 Apple HIG 材质 + CoRead 视觉规格重做）：
@@ -305,7 +336,6 @@
 #api-tts-page .api-body { scroll-margin-bottom:64px; }
 #api-tts-page :is(input,textarea,summary,button) { scroll-margin-bottom:66px; }
 #api-tts-page .api-cancel { color:var(--co-accent-text); background:transparent; }
-#api-tts-page #tts-preview-btn { flex:1.6; }
 #api-tts-page .api-save { border-radius:10px; min-height:36px; }
 .tts-service-line { justify-content:space-between; }
 .tts-service-line span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

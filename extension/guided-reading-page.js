@@ -194,13 +194,14 @@ let docActionBusy = false
 let videoResultRevoked = false
 let leavingVideoResult = false
 
-/** 视频代读（视频 / 笔记 / 图文）：列表里的一项就是这场对话，也是这一份结果。 */
+/** 视频 / 笔记 / 图文的结果页：列表一项里通常还有推荐结论，删深度代读不等于删整项。 */
 const isVideoResult = () => /^video_/.test(String(result?.conversation || ''))
 
 /**
  * 视频结果被删除或重新生成后直接退出（2026-12 用户定）：
  * 不在这儿留一张“已删除 / 重读中”的空壳——独立标签页关掉自己，嵌在阅读器里的请宿主撤掉结果层。
- * 列表那一项由主程序的 readings-changed 事件同步：删结果 → 该项消失；重新生成 → 变成不可点的「正在代读…」。
+ * 列表项由主程序的 readings-changed 事件同步：删深度代读 → 推荐还在时该项保留并回到“只有推荐”；
+ * 旧版纯代读项没有推荐可留 → 该项消失；重新生成 → 变成不可点的「正在代读…」。
  */
 function leaveVideoResult() {
   videoResultRevoked = true
@@ -256,7 +257,11 @@ function openDocMenu() {
 }
 async function runDocAction(action) {
   if (docActionBusy || !result) return
-  if (action === 'delete-result' && !await confirmReadingDelete()) return
+  const deletingVideo = action === 'delete-result' && isVideoResult()
+  if (action === 'delete-result' && !await confirmReadingDelete(deletingVideo ? {
+    title: '删除这份深度代读？',
+    message: '只删除深度代读结果；推荐结论和原文如果还在，会继续保留，之后可以重新发起深度代读。',
+  } : {})) return
   docActionBusy = true
   const items = [...(docMenu?.querySelectorAll('button') || [])]
   for (const item of items) item.disabled = true
@@ -870,6 +875,10 @@ function render() {
   //（2026-12 文案体检）。这里按 scope 切两套名词，别在下面逐句写 if。
   const isVideo = String(result.reading.scope || '') === '整个视频'
   const isNote = result.reading.scope === '整条笔记'
+  const deepReading = result.reading?.deepReading === true
+  // 推荐结果没有讲解，只带回当时的字幕 / 原文：直接落在来源阅读面，不展示空的代读结果页签。
+  const sourceOnly = result.sourceOnly === true
+  document.body.classList.toggle('source-only', sourceOnly)
   const SRC = isVideo ? '字幕' : '原文'
   // 结果页要从"原文/字幕"跳回原视频：站名跟着来源走，不能写死 B 站（2026-12 接小红书时补）
   const videoLinkText = (url) => {
@@ -890,7 +899,7 @@ function render() {
   }
   head.append(make('h1', '', result.title), metaRow)
   article.append(head)
-  if (docMenuBtn) docMenuBtn.hidden = false
+  if (docMenuBtn) docMenuBtn.hidden = sourceOnly
   for (const item of docMenu?.querySelectorAll('[data-action="send-pdf"], [data-action="send-html"]') || []) item.hidden = !isVideo
 
   // ── 说明：目的 / 篇幅 / 覆盖，三行灰字，不做成卡片 ─────────────────────
@@ -902,7 +911,9 @@ function render() {
   if (purpose) lines.push('本次取舍：' + (purpose.length > 160 ? purpose.slice(0, 160) + '…' : purpose))
   if (burden) {
     const num = (n) => Number(n || 0).toLocaleString('zh-CN')
-    lines.push(`篇幅：AI 讲解 ${num(burden.aiChars)} 字，建议亲读${SRC} ${num(burden.readChars)} 字（${Math.round(burden.readRatio * 100)}%）`)
+    lines.push(deepReading
+      ? `篇幅：深度带读 ${num(burden.aiChars)} 字，原文 ${num(burden.originalChars)} 字（${Math.round((burden.totalRatio || 0) * 100)}%）`
+      : `篇幅：AI 讲解 ${num(burden.aiChars)} 字，建议亲读${SRC} ${num(burden.readChars)} 字（${Math.round(burden.readRatio * 100)}%）`)
   }
   if (coverage) lines.push('覆盖：' + coverage)
   if (noticeText) lines.push('说明：' + noticeText)
@@ -921,7 +932,7 @@ function render() {
   }
 
   // ── 引入：代读的总起（导语）────────────────────────────────────────────
-  if (result.blocks[0]?.text.trim()) {
+  if (result.blocks[0]?.kind === 'explanation' && result.blocks[0].text.trim()) {
     const intro = make('section', 'doc-intro'); intro.id = 'intro'
     intro.append(contentBlock(result.blocks[0]))
     article.append(intro)
@@ -935,14 +946,14 @@ function render() {
     // 离开后略等一瞬，让鼠标能移入浮窗继续阅读和复制。
     section.addEventListener('pointerleave', scheduleSourceHide)
     const secHead = make('div', 'sec-head')
-    const mode = make('span', 'mode' + (explanation.mode === 'read' ? ' read' : ''), explanation.mode === 'read' ? '建议亲读' : '概括带过')
+    const mode = make('span', 'mode' + (deepReading || explanation.mode === 'read' ? ' read' : ''), deepReading ? '深度带读' : explanation.mode === 'read' ? '建议亲读' : '概括带过')
     secHead.append(make('h2', '', explanation.title), mode)
     section.append(secHead)
     // 先给判断（读者要读的就是这段），原文细节默认收在下面的 details 里
     if (explanation.text?.trim()) section.append(contentBlock(explanation))
     const details = make('details', 'source-range'); details.id = source.id
     details.open = !!view.openRanges?.includes(source.id)
-    details.append(make('summary', '', explanation.mode === 'read' ? '本处亲读' + SRC : '查看带过的' + SRC))
+    details.append(make('summary', '', deepReading ? '查看本段原文' : explanation.mode === 'read' ? '本处亲读' + SRC : '查看带过的' + SRC))
     const original = make('div', 'source-content')
     original.append(make('p', 'range-boundary', `指定${SRC}范围 · 开始`), contentBlock(source), make('p', 'range-boundary end', `指定${SRC}范围 · 结束`))
     if (safeUrl(result.reading.url)) {
@@ -997,6 +1008,7 @@ function render() {
     }
     $('source-reader-content').append(head, contentBlock(source))
   }
+  if (sourceOnly) pinnedPage = 'reader'
   showPage(pinnedPage)
   requestAnimationFrame(() => { $('reading-scroll').scrollTop = view.scrollTop || 0; paintProgress() })
 }

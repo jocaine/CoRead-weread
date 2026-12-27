@@ -30,20 +30,20 @@
     bilibili: {
       label: 'B 站收藏夹',
       placeholder: '收藏夹链接或数字编号',
-      description: '收藏到指定收藏夹，自动代读新视频。',
-      help: POLL_HELP + '保持浏览器和 CoRead 运行并登录；默认只读新增收藏；多分 P 视频先读第 1 P。',
+      description: '收藏到指定收藏夹，自动获取新视频的推荐度。',
+      help: POLL_HELP + '保持浏览器和 CoRead 运行并登录；默认只检查新增收藏并先给出推荐度，深度代读由你在视频列表里点「深度代读」决定；多分 P 视频先读第 1 P。',
     },
     xiaohongshu: {
       label: '小红书收藏专辑',
       placeholder: '小红书网页版专辑链接',
-      description: '粘贴专辑链接，自动代读新笔记。',
-      help: POLL_HELP + '保持浏览器和 CoRead 运行并登录；默认只读新增收藏；检查时会在后台打开专辑或笔记。',
+      description: '粘贴专辑链接，自动获取新笔记的推荐度。',
+      help: POLL_HELP + '保持浏览器和 CoRead 运行并登录；默认只检查新增收藏并先给出推荐度，深度代读由你在视频列表里点「深度代读」决定；检查时会在后台打开专辑或笔记。',
     },
     douyin: {
       label: '抖音收藏夹名称',
       placeholder: '输入收藏夹名称，或填「全部收藏」',
-      description: '填写收藏夹名称，自动代读新作品。',
-      help: POLL_HELP + '保持浏览器和 CoRead 运行并登录；默认只读新增收藏；视频先设置语音识别（30 分钟内、128 MiB 以内），图文读描述，必要时识别图片文字。',
+      description: '填写收藏夹名称，自动获取新作品的推荐度。',
+      help: POLL_HELP + '保持浏览器和 CoRead 运行并登录；默认只检查新增收藏并先给出推荐度，深度代读由你在视频列表里点「深度代读」决定；视频先设置语音识别（30 分钟内、128 MiB 以内），图文读描述，必要时识别图片文字。',
     },
   }
   for (const box of [description, helpCopy]) {
@@ -147,7 +147,7 @@
         const key = prefix + id
         const prior = known.get(key)
         if (job.status !== 'waiting' || prior?.pending || (prior && !job.readdedAt && !job.requestedAt)) continue
-        const fetching = preparing.get(name) === id
+        const fetching = preparing.get(name)?.has(id) === true
         const favoritePhase = fetching ? '正在读取内容…'
           : state.paused ? '自动代读已暂停'
             : job.error ? '读取失败，等待重试'
@@ -251,8 +251,9 @@
     // 用“上次尝试”而不是“上次成功”：失败时也要让用户看见它确实在检查，而不是停在旧时间上。
     const attemptedAt = state.lastAttemptAt || state.checkedAt
     const time = attemptedAt ? new Date(attemptedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
-    const fetching = state.jobs?.[preparing.get(selectedSite())]
-    status.textContent = fetching ? `正在读取「${fetching.title || '收藏内容'}」…` : checkOutcome || (waitingForWindow
+    const preparingIds = [...(preparing.get(selectedSite()) || [])]
+    const fetching = preparingIds.map(id => state.jobs?.[id]).find(Boolean)
+    status.textContent = fetching ? `正在读取「${fetching.title || '收藏内容'}」${preparingIds.length > 1 ? ` 等 ${preparingIds.length} 项` : ''}…` : checkOutcome || (waitingForWindow
       ? `${waiting.length} ${unit}待处理${waitAt ? ' · ' + waitAt + ' 起' : ''}`
       : `${waiting.length ? waiting.length + ' ' + unit + '待处理 · ' : ''}${time ? (paused ? '上次尝试 ' : '') + time + (paused ? '' : ' 检查') : (paused ? '已暂停' : '')}`)
     if (issue) {
@@ -380,7 +381,9 @@
   chrome.runtime.onMessage?.addListener((msg, sender) => {
     if (msg?.action !== 'coreadFavoritePreparing' || sender.id !== chrome.runtime.id || sender.tab
       || !Object.hasOwn(platforms, msg.site)) return
-    preparing.set(msg.site, msg.id)
+      const ids = Array.isArray(msg.ids) ? msg.ids.map(String) : (msg.id ? [String(msg.id)] : [])
+      if (ids.length) preparing.set(msg.site, new Set(ids))
+      else preparing.delete(msg.site)
     if (msg.site === selectedSite()) paint(current)
     if (typeof paintVideoHistory === 'function') paintVideoHistory()
   })
@@ -393,8 +396,11 @@
       }
     }).catch(() => {})
     void chrome.runtime.sendMessage({ action: 'coreadFavoriteBinding', operation: 'status', site: name }).then(result => {
-      if (!result?.ok || preparing.has(name)) return
-      preparing.set(name, result.preparingId)
+      if (!result?.ok) return
+      const ids = Array.isArray(result.preparingIds) ? result.preparingIds.map(String)
+        : (result.preparingId ? [String(result.preparingId)] : [])
+      if (ids.length) preparing.set(name, new Set(ids))
+      else if (!preparing.has(name)) preparing.delete(name)
       if (name === selectedSite()) paint(current)
       if (typeof paintVideoHistory === 'function') paintVideoHistory()
     }).catch(() => {})

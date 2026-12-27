@@ -11,6 +11,17 @@ const HOST = 'http://127.0.0.1:7239'
 // 并保留 ±20% 随机浮动：固定 2 分钟一次的“心跳”本身就是一个显眼的自动化特征。
 export const FAVORITE_POLL_MINUTES = AUTO.DEFAULT_POLL_MINUTES
 export const FAVORITE_POLL_JITTER = 0.2
+// 代读任务的主程序按提问编号独立并行；收藏夹后台只负责发现与投递，不把“正在代读”当成
+// 阻塞下一项的理由。上限按同时在途（已提交仍在等结果 + 正在准备内容）的代读总数算，
+// 手动发起的代读也占名额；空出名额后由下方 drain 立即补位。
+export const MAX_ACTIVE_READINGS = 3
+// 满额时只需轮询本机 /video-conversations 等腾位，不访问收藏夹。服务进程活着时几秒补位；
+// Chrome 可能休眠后台进程，另一个 0.5 分钟的闹钟负责把 drain 唤醒。
+const DRAIN_TICK_MS = 3000
+const DRAIN_ALARM_DELAY_MINUTES = 0.5
+// 三个平台各自一个后台实例，但主程序的名额是一份；正在准备（还没 POST /chat）的项
+// 用模块级集合跨平台合并计数，否则三方同时启动会各自以为还有空位而超投。
+const activePreparations = new Set()
 let runningPoll = Promise.resolve()
 
 export function nextFavoritePollMinutes(minutes = FAVORITE_POLL_MINUTES, random = Math.random) {
@@ -56,19 +67,35 @@ export function parseFavoriteId(input) {
   } catch { return null }
 }
 
-export function installFavoriteBackground(site = 'bilibili') {
+export function installFavoriteBackground(site = 'bilibili', options = {}) {
+  const drainTickMs = Number(options.drainTickMs) > 0 ? Number(options.drainTickMs) : DRAIN_TICK_MS
+  const maxActive = Number.isInteger(Number(options.maxActive)) && Number(options.maxActive) > 0
+    ? Number(options.maxActive) : MAX_ACTIVE_READINGS
   const xhs = site === 'xiaohongshu'
   const dy = site === 'douyin'
   const bili = site === 'bilibili'
   const key = dy ? 'coreadDouyinFavoriteBinding' : xhs ? 'coreadXhsFavoriteBinding' : 'coreadFavoriteBinding'
   const alarmName = dy ? 'coreadDouyinFavoritePoll' : xhs ? 'coreadXhsFavoritePoll' : 'coreadFavoritePoll'
+  const drainAlarmName = alarmName + 'Drain'
   const itemId = item => bili ? item.bvid : item.id
   const metaKey = id => dy ? 'dy_' + id : xhs ? 'xhs_' + id : id
   const stoppable = new Map()
   let busy = false
-  let preparingId = ''
+  const preparingIds = new Set()
+  let drainRunning = null
+  let drainAgain = false
+  let drainForce = false
+  let drainWakeTimer = null
   const read = async () => (await chrome.storage.local.get(key))[key] || null
-  const save = state => chrome.storage.local.set({ [key]: state })
+  // 并行准备的几项会先后改各自 job 再整体保存。排成一条写队列，防止较早的整包快照
+  // 晚到把较新的状态（例如已提交）盖回 waiting。每次保存时取当前快照。
+  let writeChain = Promise.resolve()
+  const save = state => {
+    const snapshot = structuredClone(state)
+    const written = writeChain.then(() => chrome.storage.local.set({ [key]: snapshot }))
+    writeChain = written.catch(() => {})
+    return written
+  }
   const readAutoSettings = async () => {
     try {
       const stored = await chrome.storage.local.get(AUTO.KEY)
@@ -181,7 +208,11 @@ export function installFavoriteBackground(site = 'bilibili') {
   /** 把下一次检查排成一次性闹钟：间隔随机浮动，不再用固定 2 分钟的周期闹钟。 */
   async function scheduleNext(previousSchedule) {
     const [state, settings] = await Promise.all([read(), readAutoSettings()])
-    if (!state || state.paused) { await chrome.alarms.clear(alarmName); return }
+    if (!state || state.paused) {
+      await chrome.alarms.clear(alarmName)
+      chrome.alarms.clear?.(drainAlarmName)?.catch?.(() => {})
+      return
+    }
     const now = new Date()
     const justAllowed = previousSchedule && !AUTO.isWithinAutoReadWindow(previousSchedule, now)
       && AUTO.isWithinAutoReadWindow(settings.schedule, now)
@@ -189,6 +220,182 @@ export function installFavoriteBackground(site = 'bilibili') {
     const delay = justAllowed ? 0.5
       : nextAlarmDelayMinutes({ pollMinutes: settings.pollMinutes, schedule: settings.schedule, now })
     await chrome.alarms.create(alarmName, { delayInMinutes: delay })
+  }
+
+  async function canAutoRead() {
+    return AUTO.isWithinAutoReadWindow((await readAutoSettings()).schedule)
+  }
+
+  function sendUsage(rows) {
+    for (let i = 0; i < rows.length; i += 100) void host('/usage', rows.slice(i, i + 100)).catch(() => {})
+  }
+
+  function usageOf(job, epoch, trigger = 'scheduled') {
+  // 只在本机已开启统计时给待读收藏分配随机编号，绝不发送收藏的原始编号。
+    return epoch && job?.usage?.epoch === epoch
+      ? { mode: 'favorite', surface: site, flow: job.usage.flow, batch: job.initialFavorite ? 'existing' : 'new', trigger }
+      : undefined
+  }
+
+  function notifyPreparing() {
+    const ids = [...preparingIds]
+    chrome.runtime.sendMessage?.({ action: 'coreadFavoritePreparing', site, id: ids[0] || '', ids })?.catch?.(() => {})
+  }
+
+  function clearDrainWatch() {
+    if (drainWakeTimer) { clearTimeout(drainWakeTimer); drainWakeTimer = null }
+    chrome.alarms.clear?.(drainAlarmName)?.catch?.(() => {})
+  }
+
+  function armDrainWatch() {
+    if (!drainWakeTimer) {
+      drainWakeTimer = setTimeout(() => {
+        drainWakeTimer = null
+        void requestDrain().catch(() => {})
+      }, drainTickMs)
+      drainWakeTimer?.unref?.()
+    }
+    // 闹钟只作后台被浏览器休眠后的兜底；已存在时不重置，避免每次 tick 都推迟它。
+    chrome.alarms.get(drainAlarmName).then(exists => {
+      if (!exists) return chrome.alarms.create(drainAlarmName, { delayInMinutes: DRAIN_ALARM_DELAY_MINUTES })
+    }).catch(() => {})
+  }
+
+  async function submitJob(job, state, tab, usageEpoch, force) {
+    const id = String(itemId(job))
+    const metadataId = metaKey(id)
+    const conversation = 'video_' + metadataId
+    const controller = new AbortController()
+    const { signal } = controller
+    if (!xhs && job.kind !== 'note') stoppable.set(id, { controller, job, state })
+    try {
+      const src = dy ? await readDouyinFavorite(job, signal) : xhs ? await readXhsFavoriteNote(job, state)
+        : await bilibiliVideoSource(tab, job, signal)
+      signal.throwIfAborted()
+      const title = src.title || job.title
+      const scope = src.kind === 'note' ? 'note' : 'video'
+      const capabilities = await host('/ping')
+      if (capabilities.videoRecommendationVersion !== 1 || (scope === 'note' && capabilities.noteReadingVersion !== 1)) {
+        throw Error('请从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用视频推荐')
+      }
+      await persistMeta({ [metadataId]: { cover: src.cover, duration: src.duration, owner: src.owner } })
+      // 取正文或转写可能花几分钟；提交前按最新时段再确认一次（手动「立即检查」不受时段限制）。
+      const permitted = force || await canAutoRead()
+      signal.throwIfAborted()
+      if (!permitted) return { submitted: false, skipped: true }
+      // 自动检出与手动入口一致：先只提交推荐度，不再直接提交整篇代读。
+      // 推荐结果由主程序落库；用户看完推荐度后，再在视频列表里按「深度代读」决定是否继续。
+      // 从发出推荐请求起由主程序处理停止，不能再把这条记成未提交。
+      stoppable.delete(id)
+      await host('/chat', {
+        content: (scope === 'note' ? '笔记推荐' : '视频推荐') + '\n\n' + title,
+        bookId: conversation, bookTitle: title,
+        ...(usageOf(job, usageEpoch, force ? 'manual' : 'scheduled')
+          ? { usage: usageOf(job, usageEpoch, force ? 'manual' : 'scheduled') } : {}),
+        videoRecommendation: { version: 1, input: '', scope, text: src.text, title,
+          // 小红书：结果页「去小红书看这条笔记」要用带签名的地址，裸地址在网页版打不开
+          sourceUrl: !bili ? (src.noteUrl || job.url) : 'https://www.bilibili.com/video/' + job.bvid } })
+      job.status = 'submitted'
+      job.error = ''
+      // 缓存这次真正打开成功的签名地址：下次重读不用再点卡片，也方便用户手动打开
+      if (src.noteUrl) job.noteUrl = src.noteUrl
+      await save(state)
+      return { submitted: true, title }
+    } catch (e) {
+      if (signal.aborted) {
+        await writeChain
+        return { submitted: false, stopped: true }
+      }
+      stoppable.delete(id)
+      if (usageOf(job, usageEpoch, force ? 'manual' : 'scheduled')) {
+        sendUsage([{ ...usageOf(job, usageEpoch, force ? 'manual' : 'scheduled'), name: 'prepare_failed' }])
+      }
+      job.error = String(e.message || e)
+      job.retryAt = Date.now() + 30 * 60 * 1000
+      // 平台明确拦截（安全限制/要求登录/风控）时先停掉自动检查，别让下一轮接着撞。
+      if (e?.risk) state.paused = { at: Date.now(), reason: String(e.message || e) }
+      await save(state)
+      return { submitted: false, error: job.error }
+    } finally { stoppable.delete(id) }
+  }
+
+  /**
+   * 独立的执行队列：只发现/入队由 poll 负责，这里把已经检出的 waiting 项直接送给主程序。
+   * 不再要求“先没有别的代读”，也不要求等下一次发现轮询；主程序本身支持并行。
+   * 同时在途的代读（包括手动发起的）达到 MAX_ACTIVE_READINGS 时只保留排队，等腾出名额立即补位。
+   */
+  async function requestDrain(fromPoll = false) {
+    if (drainRunning) { drainAgain = true; return drainRunning }
+    drainRunning = (async () => {
+      const total = { submitted: 0, remaining: 0, atCapacity: false }
+      try {
+        for (;;) {
+          if (busy && !fromPoll) { drainAgain = true; return total }
+          let history
+          try { history = await host('/video-conversations') } catch (e) { return total }
+          if (!Array.isArray(history.videos)) return total
+          const state = await read()
+          if (!state || state.paused) { clearDrainWatch(); return total }
+          const existing = new Map(history.videos.map(v => [v.key, v]))
+          let reconciled = false
+          for (const [id, job] of Object.entries(state.jobs || {})) {
+            if (job.status !== 'waiting' || preparingIds.has(String(id))) continue
+            const previous = existing.get('video_' + metaKey(id))
+            const queuedAt = Math.max(job.readdedAt || 0, job.requestedAt || 0)
+            // 远端已有这次排队之后的记录（正在读或已读完）：浏览器上次可能没来得及把
+            // submitted 写回存储，这里认领它，绝不重复提交。
+            if (previous && (!queuedAt || (previous.pendingSince || previous.updatedAt) >= queuedAt)) {
+              job.status = 'existing'
+              reconciled = true
+            }
+          }
+          if (reconciled) await save(state)
+          const waiting = Object.values(state.jobs || {}).filter(job => job.status === 'waiting')
+          total.remaining = waiting.length
+          if (!waiting.length) { clearDrainWatch(); return total }
+          const forcedNow = drainForce
+          drainForce = false
+          if (!forcedNow && !await canAutoRead()) { clearDrainWatch(); return total }
+          const now = Date.now()
+          const eligible = waiting.filter(job => !preparingIds.has(String(itemId(job))) && !(Number(job.retryAt) > now))
+          if (!eligible.length) { clearDrainWatch(); return total }
+          const active = history.videos.filter(v => v.pending).length + activePreparations.size
+          const free = Math.max(0, maxActive - active)
+          if (!free) { total.atCapacity = true; armDrainWatch(); return total }
+          const launch = eligible.slice(0, free)
+          let tab = null
+          if (bili) {
+            try { tab = await workTab() } catch (e) {
+              state.error = String(e.message || e)
+              await save(state)
+              clearDrainWatch()
+              return total
+            }
+          }
+          const tokens = launch.map(job => key + ':' + itemId(job))
+          for (const token of tokens) activePreparations.add(token)
+          for (const job of launch) preparingIds.add(String(itemId(job)))
+          notifyPreparing()
+          const results = await Promise.allSettled(launch.map(job =>
+            submitJob(job, state, tab, history.usageEpoch, forcedNow)
+              .finally(() => {
+                preparingIds.delete(String(itemId(job)))
+                activePreparations.delete(key + ':' + itemId(job))
+                notifyPreparing()
+              })))
+          for (const result of results) if (result.status === 'fulfilled' && result.value?.submitted) total.submitted++
+          // 重新取历史与本机状态：成功的项已占住名额，失败的项已设 retryAt；还有空位就继续补。
+          total.remaining = Object.values(state.jobs || {}).filter(job => job.status === 'waiting').length
+          if (!total.remaining) { clearDrainWatch(); return total }
+        }
+      } finally {
+        // 调用方 await 到的是这一轮真正跑完的结果。
+      }
+    })().finally(() => {
+      drainRunning = null
+      if (drainAgain && !busy) { drainAgain = false; void requestDrain().catch(() => {}) }
+    })
+    return drainRunning
   }
 
   async function pollOnce(retryNow) {
@@ -268,15 +475,11 @@ export function installFavoriteBackground(site = 'bilibili') {
         if (previous && (!queuedAt || (previous.pendingSince || previous.updatedAt) >= queuedAt)) job.status = 'existing'
       }
       state.error = ''
-      // 只在本机已同意统计时给待读收藏分配随机编号，绝不发送收藏的原始编号。
-      const usage = (job) => history.usageEpoch && job?.usage?.epoch === history.usageEpoch
-        ? { mode: 'favorite', surface: site, flow: job.usage.flow, batch: job.initialFavorite ? 'existing' : 'new',
-            trigger: retryNow ? 'manual' : 'scheduled' } : undefined
-      const sendUsage = rows => {
-        for (let i = 0; i < rows.length; i += 100) void host('/usage', rows.slice(i, i + 100)).catch(() => {})
-      }
-      const canAutoRead = async () => retryNow || AUTO.isWithinAutoReadWindow((await readAutoSettings()).schedule)
-      const permitted = await canAutoRead()
+      const usage = job => usageOf(job, history.usageEpoch, retryNow ? 'manual' : 'scheduled')
+      const permitted = retryNow || await canAutoRead()
+      // 在途名额要连“正在准备内容、还没到主程序”的任务一起算，所以这一步先看历史 pending 数；
+      // requestDrain 启动任务后还会把 preparingIds 计入。
+      const activeBefore = history.videos.filter(v => v.pending).length
       if (history.usageEpoch) {
         const events = []
         const waiting = Object.values(state.jobs).filter(j => j.status === 'waiting')
@@ -291,7 +494,7 @@ export function installFavoriteBackground(site = 'bilibili') {
             job.usage[step] = true
             events.push({ ...usage(job), name: step })
           }
-          if (permitted && history.videos.some(v => v.pending) && !job.usage.queued) {
+          if (permitted && activeBefore >= maxActive && !job.usage.queued) {
             job.usage.queued = true
             events.push({ ...usage(job), name: 'waiting_queue' })
           }
@@ -310,55 +513,21 @@ export function installFavoriteBackground(site = 'bilibili') {
           ? '检查完成，没有待代读的收藏。绑定时跳过的已有收藏仍保留在收藏夹。'
           : '检查完成，没有待代读的收藏。'
       }
-      // 每轮只交一支；前一支处理完才交下一支，避免一次收藏很多导致主程序堆积。
-      if (history.videos.some(v => v.pending)) return '已有一项正在代读，其余收藏继续排队。'
-      for (const job of Object.values(state.jobs)) {
-        if (job.status !== 'waiting') continue
-        const metadataId = metaKey(itemId(job))
-        const conversation = 'video_' + metadataId
-        if (job.retryAt > Date.now()) continue
-        const id = String(itemId(job))
-        const controller = new AbortController()
-        const { signal } = controller
-        if (!xhs && job.kind !== 'note') stoppable.set(id, { controller, job, state })
-        try {
-          preparingId = itemId(job)
-          notifyPreparing()
-          const src = dy ? await readDouyinFavorite(job, signal) : xhs ? await readXhsFavoriteNote(job, state)
-            : await bilibiliVideoSource(tab, job, signal)
-          signal.throwIfAborted()
-          const title = src.title || job.title
-          const scope = src.kind === 'note' ? 'note' : 'video'
-          if (scope === 'note' && (await host('/ping')).noteReadingVersion !== 1) {
-            throw Error('请从托盘退出 CoRead，再双击 Start-CoRead.vbs 重启主程序，以启用图文笔记代读')
-          }
-          await persistMeta({ [metadataId]: { cover: src.cover, duration: src.duration, owner: src.owner } })
-          // 取正文或转写可能花几分钟，提交前按最新设置再确认一次。
-          if (!await canAutoRead()) return
-          signal.throwIfAborted()
-          stoppable.delete(id)
-          await host('/chat', { content: (scope === 'note' ? (dy ? '图文代读' : '笔记代读') : '视频代读') + '\n\n' + title,
-            bookId: conversation, bookTitle: title, usage: usage(job),
-            guidedReading: { version: 1, input: '', scope, text: src.text, title,
-              // 小红书：结果页「去小红书看这条笔记」要用带签名的地址，裸地址在网页版打不开
-              sourceUrl: !bili ? (src.noteUrl || job.url) : 'https://www.bilibili.com/video/' + job.bvid } })
-          job.status = 'submitted'
-          job.error = ''
-          // 缓存这次真正打开成功的签名地址：下次重读不用再点卡片，也方便用户手动打开
-          if (src.noteUrl) job.noteUrl = src.noteUrl
-          await save(state)
-          return `已提交「${title}」代读。`
-        } catch (e) {
-          if (signal.aborted) return
-          if (usage(job)) sendUsage([{ ...usage(job), name: 'prepare_failed' }])
-          job.error = String(e.message || e)
-          job.retryAt = Date.now() + 30 * 60 * 1000
-          // 平台明确拦截（安全限制/要求登录/风控）时先停掉自动检查，别让下一轮接着撞。
-          if (e?.risk) state.paused = { at: Date.now(), reason: String(e.message || e) }
-        } finally { stoppable.delete(id) }
-        await save(state)
-        return
+      // 发现只是把收藏记成 waiting；真正投递与名额控制交给独立的执行队列，
+      // 检出的任务直接交给主程序并行代读，不再等下一次发现轮询。
+      if (retryNow) drainForce = true
+      const drained = await requestDrain(true)
+      if (drained?.submitted) {
+        return drained.remaining
+          ? `已提交 ${drained.submitted} 项代读，还有 ${drained.remaining} 项排队中。`
+          : `已提交 ${drained.submitted} 项代读。`
       }
+      if (drained?.remaining) {
+        return drained?.atCapacity
+          ? `已有 ${maxActive} 项在同时处理，其余收藏排队中，空出名额后会自动继续。`
+          : '收藏已记录，等待读取内容。'
+      }
+      return '检查完成，没有待代读的收藏。'
     } catch (e) {
       if (state) {
         state.error = String(e.message || e)
@@ -368,24 +537,22 @@ export function installFavoriteBackground(site = 'bilibili') {
       }
     }
   }
-  function notifyPreparing() {
-    chrome.runtime.sendMessage?.({ action: 'coreadFavoritePreparing', site, id: preparingId })?.catch(() => {})
-  }
   async function poll(retryNow = false) {
     if (busy) return
+    // 上一轮投递可能还在取字幕/转写（几分钟）；发现检查等它收尾再读写同一份状态，
+    // 否则检查时的整包状态可能盖掉刚提交的状态。满额等待的 drain 很快返回，不会卡住。
+    if (drainRunning) { try { await drainRunning } catch {} }
+    if (busy) return
     busy = true
-    // 多个平台可能同时触发检查，依次确认本机有没有正在代读的任务。
+    // 多个平台可能同时触发检查，发现动作依次来，避免同时撞平台；代读投递走独立队列。
     const next = runningPoll.then(() => pollOnce(retryNow))
     runningPoll = next.catch(() => {})
     try { return await next } finally {
-      if (preparingId) {
-        preparingId = ''
-        notifyPreparing()
-      }
       // 这一轮结束后统一决定下一次：被平台要求处理就清掉闹钟（等用户「立即检查」），
       // 否则 24–36 分钟后随机再来一次。
       try { await scheduleNext() } catch {}
       busy = false
+      if (drainAgain) { drainAgain = false; void requestDrain().catch(() => {}) }
     }
   }
   async function command(msg) {
@@ -408,9 +575,10 @@ export function installFavoriteBackground(site = 'bilibili') {
         state.error = ''
         await save(state)
       }
-      return { ok: true, state: await read(), busy, preparingId }
+      return { ok: true, state: await read(), busy: busy || !!drainRunning,
+        preparingId: [...preparingIds][0] || '', preparingIds: [...preparingIds] }
     }
-    if (busy) throw Error('正在检查收藏夹，请稍后再试')
+    if (busy || drainRunning) throw Error('正在检查收藏夹，请稍后再试')
     if (msg.operation === 'check') {
       const outcome = await poll(true)
       return { ok: true, state: await read(), outcome }
@@ -420,6 +588,7 @@ export function installFavoriteBackground(site = 'bilibili') {
       if (msg.operation === 'unbind') {
         await chrome.storage.local.remove(key)
         await chrome.alarms.clear(alarmName)
+        clearDrainWatch()
         return { ok: true, state: null }
       }
       if (msg.operation !== 'bind') throw Error('未知操作')
@@ -437,7 +606,11 @@ export function installFavoriteBackground(site = 'bilibili') {
       if (found.ordered) state.boardTailId = found.items.length ? itemId(found.items.at(-1)) : ''
       await save(state)
       await scheduleNext()
-      return { ok: true, state }
+      // 勾选「也代读已有收藏」时，这些项在绑定时就已经检出，直接交给执行队列；
+      // 时段外仍按定时规则等待，不会因为点了一次绑定就绕过用户设的代读时段。
+      busy = false
+      await requestDrain().catch(() => {})
+      return { ok: true, state: await read() }
     } finally { busy = false }
   }
   chrome.runtime.onMessage.addListener((msg, sender, respond) => {
@@ -448,15 +621,23 @@ export function installFavoriteBackground(site = 'bilibili') {
     command(msg).then(respond, e => respond({ ok: false, error: String(e.message || e) }))
     return true
   })
-  chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === alarmName) void poll() })
-  async function restore() {
+  chrome.alarms.onAlarm.addListener(alarm => {
+    if (alarm.name === alarmName) void poll()
+    else if (alarm.name === drainAlarmName) void requestDrain().catch(() => {})
+  })
+  async function restore(recoverMissed = false) {
     const state = await read()
     if (!state) return
     // 已暂停的平台不因为后台被唤醒就重新开始检查。
-    if (state.paused) { await chrome.alarms.clear(alarmName); return }
+    if (state.paused) { await chrome.alarms.clear(alarmName); clearDrainWatch(); return }
+    // 浏览器/电脑关机期间闹钟不会补执行。唤醒后先补查一次，避免这段时间新增的收藏
+    // 只能等到下一轮随机闹钟，甚至因旧闹钟状态残留而长期看不见。
+    if (recoverMissed) await poll()
+    // 后台因任何原因重新醒来时，已检出的等待项与满额后腾出的名额都要马上续上，不等发现轮询。
+    else void requestDrain().catch(() => {})
     if (!await chrome.alarms.get(alarmName)) await scheduleNext()
   }
-  chrome.runtime.onStartup.addListener(restore)
+  chrome.runtime.onStartup.addListener(() => { void restore(true) })
   chrome.runtime.onInstalled.addListener(() => { void scheduleNext().catch(() => {}) })
   // 用户改了检查间隔/定时设置：马上按新间隔重排下一次检查（三个平台各自有一份闹钟）。
   chrome.storage.onChanged?.addListener?.((changes, area) => {

@@ -250,6 +250,86 @@ chrome.commands.onCommand.addListener((command, tab) => {
     await notifySidebarVoice()
   })()
 })
+// ── 打开代读结果页：同一份结果（同一视频 / 同一本书）只保留一个标签页 ──────────
+/**
+ * 从标签页网址里认出一份代读结果。只认扩展自己的 guided-reading.html，
+ * 其它页面（微读、B 站、阅读器）一律不算。认不出返回 null。
+ */
+function guidedReadingTabInfo(tab) {
+  try {
+    const u = new URL(String(tab?.url || ''))
+    const own = new URL(chrome.runtime.getURL('guided-reading.html'))
+    if (u.protocol !== own.protocol || u.host !== own.host || u.pathname !== own.pathname) return null
+    const id = Number(u.searchParams.get('id'))
+    if (!Number.isSafeInteger(id) || id <= 0) return null
+    return { id }
+  } catch { return null }
+}
+
+/** 结果编号 → 它所属的会话（视频是 video_…，书是 rd_…）。拿不到就返回空串。 */
+async function guidedReadingConversation(id) {
+  try {
+    const response = await fetch(RECEIVER + '/guided-reading?id=' + encodeURIComponent(id), { signal: AbortSignal.timeout(3000) })
+    if (!response.ok) return ''
+    const data = await response.json()
+    return String(data?.conversation || '')
+  } catch { return '' }
+}
+
+async function openReadingResultPageNow(msg) {
+  const id = Number(msg?.messageId) || 0
+  if (!Number.isSafeInteger(id) || id <= 0) return { ok: false, error: '代读结果编号无效。' }
+  // 列表页已知这本书 / 这支视频的标题：随 URL 带到结果页，标签栏不用等接口返回就能写对。
+  const title = typeof msg?.title === 'string' ? msg.title.trim().slice(0, 300) : ''
+  let url = chrome.runtime.getURL('guided-reading.html') + '?id=' + id
+  if (title) url += '&title=' + encodeURIComponent(title)
+  let reused = false
+  let target = null
+  try {
+    const opened = await chrome.tabs.query({ url: chrome.runtime.getURL('guided-reading.html') + '*' })
+    const candidates = (opened || [])
+      .map(tab => ({ tab, ...(guidedReadingTabInfo(tab) || {}) }))
+      .filter(item => item.id > 0)
+    // ① 同一份结果已经开着：只切过去，不重载，保留页内阅读位置。
+    let match = candidates.find(item => item.id === id) || null
+    // ② 同一视频 / 同一本书的另一份结果：复用它那一个标签页并换成新结果。
+    if (!match && candidates.length) {
+      const wanted = await guidedReadingConversation(id)
+      if (wanted) {
+        for (const item of candidates) {
+          const conversation = await guidedReadingConversation(item.id)
+          if (conversation && conversation === wanted) { match = item; break }
+        }
+      }
+    }
+    if (match) {
+      if (match.id === id) await chrome.tabs.update(match.tab.id, { active: true })
+      else await chrome.tabs.update(match.tab.id, { active: true, url })
+      target = match.tab
+      reused = true
+      try { await chrome.windows.update(match.tab.windowId, { focused: true }) } catch {}
+    }
+  } catch (e) {}
+  try {
+    if (!reused) {
+      const tab = await chrome.tabs.create({ url })
+      return { ok: true, tabId: tab && tab.id }
+    }
+    return { ok: true, tabId: target.id, reused: true }
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) }
+  }
+}
+
+// 连点两下 / 两个入口同时打开时排队：后一次等前一次把标签页建出来再查，才不会各开一个。
+let readingPageOpenQueue = Promise.resolve()
+function openReadingResultPage(msg) {
+  const run = () => openReadingResultPageNow(msg)
+  const next = readingPageOpenQueue.then(run, run)
+  readingPageOpenQueue = next.catch(() => {})
+  return next
+}
+
 // 来自 content.js / sidebar 的消息
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.action === 'coreadHandoffVisible') {
@@ -289,18 +369,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // 与「阅读原文/代读结果」那套同一个页面（guided-reading.html?id=<消息号>），只是不带
   // embedded=1：它自己就是一个整页，不塞进原文页的 deck 里。
   if (msg.action === 'openReadingResultPage') {
-    const id = Number(msg.messageId) || 0
-    if (!Number.isSafeInteger(id) || id <= 0) { sendResponse({ ok: false, error: '代读结果编号无效。' }); return false }
-    // 列表页已知这本书 / 这支视频的标题：随 URL 带到结果页，标签栏不用等接口返回就能写对。
-    const title = typeof msg.title === 'string' ? msg.title.trim().slice(0, 300) : ''
-    let url = chrome.runtime.getURL('guided-reading.html') + '?id=' + id
-    if (title) url += '&title=' + encodeURIComponent(title)
-    chrome.tabs.create({
-      url,
-    }).then(
-      (tab) => sendResponse({ ok: true, tabId: tab && tab.id }),
-      (e) => sendResponse({ ok: false, error: String((e && e.message) || e) }),
-    )
+    openReadingResultPage(msg).then(sendResponse)
     return true   // 异步回报
   }
 

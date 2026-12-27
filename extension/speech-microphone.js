@@ -14,7 +14,7 @@ button.onclick = async () => {
       button.onclick = () => chrome.tabs.remove(tab.id)
     }
   } catch {
-    status.textContent = '麦克风无法开启。请检查 Chrome 的麦克风权限和 Windows 的输入设备。'
+    status.textContent = '麦克风无法开启。请检查浏览器的麦克风权限和系统的输入设备。'
     button.disabled = false
   }
 }

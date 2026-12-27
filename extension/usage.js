@@ -2,18 +2,19 @@
 ;(() => {
   const base = 'http://127.0.0.1:7239/usage'
   const surface = location.pathname.endsWith('/reader.html') ? 'reader' : 'sidebar'
-  const menu = document.getElementById('mm-usage')
+  const settings = document.getElementById('usage-open')
   const dialog = document.getElementById('usage-dialog')
   const toggle = document.getElementById('usage-toggle')
   const label = document.getElementById('usage-status')
   let enabled = false, loaded = false, connected = false, currentBook = '', typed = false
-  const intro = document.getElementById('usage-intro')
+  let installedToday = false
   let configured, lastModelStatus
-  async function installedToday() {
+  async function loadInstalledToday() {
     try {
       const local = await chrome.storage.local.get('installedWithFunnels')
-      return local.installedWithFunnels === Math.floor((Date.now() + 8 * 3600000) / 86400000)
-    } catch { return false }
+      installedToday = local.installedWithFunnels === Math.floor((Date.now() + 8 * 3600000) / 86400000)
+    } catch { installedToday = false }
+    return installedToday
   }
   function modelStatus(ready) {
     configured = ready
@@ -56,12 +57,15 @@
       cache: 'no-store', signal: AbortSignal.timeout(3000),
       ...(data && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }),
     })
-    if (!res.ok) throw Error()
+    if (!res.ok) throw Object.assign(Error(), { status: res.status })
     return res.json()
   }
   function emit(name, data = {}) {
     if (enabled) {
-      try { void call({ name, surface, ...data, version: chrome.runtime.getManifest().version }).catch(() => {}) } catch {}
+      try {
+        void call({ name, surface, ...data, version: chrome.runtime.getManifest().version,
+          ...(name === 'entry_visible' && installedToday && { installedToday: true }) }).catch(() => {})
+      } catch {}
     }
   }
   function once(name, mode, source = surface) {
@@ -91,8 +95,9 @@
   }
   function update(status) {
     loaded = true
-    enabled = status.enabled && status.ready
-    if (intro) intro.hidden = !status.ready || status.enabled
+    // 无法确认接收网站时，仍能撤回已有授权，但不接受新的同意。
+    const recipient = status.ready ? status.recipient || '' : ''
+    enabled = !!recipient && status.enabled
     if (enabled) {
       enter()
       if (currentBook) book(currentBook)
@@ -105,42 +110,71 @@
         if (item.result) { observer.unobserve(el); watches.delete(el) }
       }
     }
-    if (!menu) return
-    document.getElementById('mm-usage-desc').textContent = enabled ? '已开启' : '已关闭'
-    label.textContent = !status.ready ? '尚未配置火山应用，当前不采集。'
-      : !enabled ? '已关闭' : (status.failed ? '发送失败，将自动重试' : '已开启') + ' · 待发送 ' + status.pending + ' 条'
-    toggle.disabled = !status.ready && !status.enabled
+    if (!settings) return
+    document.getElementById('usage-desc').textContent = !status.enabled ? '已关闭' : status.ready ? '已开启' : '已暂停'
+    document.getElementById('usage-recipient').textContent = recipient
+    if (!status.ready) {
+      label.textContent = '尚未配置使用统计服务，当前不采集。'
+      label.dataset.state = 'warn'
+    } else if (!recipient) {
+      label.textContent = '请更新本机程序，确认接收网站后再开启。'
+      label.dataset.state = 'warn'
+    } else if (!enabled) {
+      label.textContent = '已关闭'
+      label.dataset.state = 'off'
+    } else {
+      label.textContent = (status.failed ? '发送失败，将自动重试' : '已开启') + ' · 待发送 ' + status.pending + ' 条'
+      label.dataset.state = status.failed ? 'warn' : 'on'
+    }
+    toggle.disabled = !recipient && !status.enabled
     toggle.textContent = status.enabled ? '关闭并清空待发记录' : '同意并开启'
     toggle.dataset.on = String(status.enabled)
+    toggle.dataset.recipient = recipient
   }
   async function refresh() {
+    await loadInstalledToday()
     try {
       update(await call())
     } catch {
       if (label) {
+        label.dataset.state = 'error'
         label.textContent = '本机服务未连接或版本过旧，请启动或更新后重试。'
-        document.getElementById('mm-usage-desc').textContent = '状态未知'
+        document.getElementById('usage-desc').textContent = '状态未知'
         toggle.disabled = true
       }
     }
   }
-  function openSettings() {
-    document.getElementById('more-menu').classList.remove('on')
-    document.getElementById('more-btn').setAttribute('aria-expanded', 'false')
+  settings?.addEventListener('click', () => {
     dialog.showModal()
+    dialog.focus?.()
     void refresh()
-  }
-  menu?.addEventListener('click', openSettings)
-  intro?.addEventListener('click', openSettings)
+  })
+  // 先关闭统计弹窗，保留下面的模型配置和未保存的输入。
+  dialog?.addEventListener('keydown', event => {
+    if (event.key === 'Escape') event.stopPropagation()
+  })
   toggle?.addEventListener('click', async () => {
     toggle.disabled = true
+    const on = toggle.dataset.on !== 'true'
+    const recipient = toggle.dataset.recipient
     try {
-      const on = toggle.dataset.on !== 'true'
-      const status = await call({ name: 'consent', enabled: on, installedToday: on && await installedToday(),
-        version: chrome.runtime.getManifest().version })
+      const status = await call({ name: 'consent', enabled: on, recipient,
+        installedToday: on && await loadInstalledToday(), version: chrome.runtime.getManifest().version })
       update(status)
       await chrome.storage.local.set({ usageChangedAt: Date.now(), installedWithFunnels: false }).catch(() => {})
-    } catch {
+      installedToday = false
+    } catch (error) {
+      if (on && error.status === 409) {
+        // 打开弹窗后本机程序可能重启并换了接收网站，刷新地址但不自动重试授权。
+        await refresh()
+        if (toggle.disabled || toggle.dataset.on === 'true') return
+        if (toggle.dataset.recipient !== recipient) {
+          label.dataset.state = 'warn'
+          label.textContent = '接收网站已变更，请确认新地址后再开启。'
+          return
+        }
+      }
+      label.dataset.state = 'error'
       label.textContent = '未能保存设置，请检查本机服务后重试。'
       toggle.disabled = false
     }

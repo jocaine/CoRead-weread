@@ -882,7 +882,7 @@
       count.textContent = entries.length + ' 条'
       bookLine.textContent = snapshot.book
         ? snapshot.book.name + (snapshot.total ? '　第 ' + (snapshot.page || 1) + ' / ' + snapshot.total + ' 页' : '')
-        : '未打开 PDF'
+        : '未打开书'
       empty.hidden = entries.length > 0
       /**
        * 重排会清空列表，滚动位置必然回到顶部。所以先看用户停在哪：

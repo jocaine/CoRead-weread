@@ -71,7 +71,7 @@ test('同一个小红书专辑的图文、视频分别送入代读，与 B 站�
   const ok = data => ({ ok: true, json: async () => data })
   globalThis.fetch = async (url, init) => {
     if (url.endsWith('/video-conversations')) return ok({ videos: history })
-    if (url.endsWith('/ping')) return ok({ noteReadingVersion: noteVersion })
+    if (url.endsWith('/ping')) return ok({ noteReadingVersion: noteVersion, videoRecommendationVersion: 1 })
     const body = JSON.parse(init.body)
     if (url.endsWith('/video-meta')) {
       for (const [key, entry] of Object.entries(body.entries)) {
@@ -96,18 +96,23 @@ test('同一个小红书专辑的图文、视频分别送入代读，与 B 站�
     assert.equal((await command('bind', 'https://www.xiaohongshu.com/board/abc')).ok, true)
     items = ids.map(id => ({ url: noteUrl(id), token: token(id), title: id }))
     await command('check')
-    assert.equal(requests.length, 0)
+    assert.equal(requests.length, 1, '旧主程序不支持图文，不阻塞同轮发现的视频')
+    assert.equal(requests[0].bookId, 'video_xhs_' + ids[1])
     assert.match(store.coreadXhsFavoriteBinding.jobs[ids[0]].error, /重启主程序/)
     noteVersion = 1
     await command('check')
-    await command('check')
-    assert.equal(requests.length, 1, '已有一条在代读时不再提交')
-    history[0].pending = false
-    await command('check')
-    assert.deepEqual(requests.map(r => [r.bookId, r.guidedReading.scope, r.guidedReading.text, r.guidedReading.sourceUrl]), [
+    assert.equal(requests.length, 2, '同一次发现的两项都先交主程序获取推荐度，不等下一次检查')
+    assert.ok(requests.every(r => !r.guidedReading && r.videoRecommendation?.version === 1), '自动检出不能绕过推荐度直接提交深度代读')
+    const byBook = new Map(requests.map(r => [r.bookId, r]))
+    assert.deepEqual([ids[0], ids[1]].map((id, i) => {
+      const r = byBook.get('video_xhs_' + id)
+      return [r.bookId, r.videoRecommendation.scope, r.videoRecommendation.text, r.videoRecommendation.sourceUrl]
+    }), [
       ['video_xhs_' + ids[0], 'note', '图文正文', noteUrl(ids[0])],
       ['video_xhs_' + ids[1], 'video', '视频字幕', noteUrl(ids[1])],
     ])
+    await command('check')
+    assert.equal(requests.length, 2, '已提交项不重复投递')
     const [first, second] = items
     const job = () => store.coreadXhsFavoriteBinding.jobs[ids[0]]
     complete = false
@@ -122,13 +127,10 @@ test('同一个小红书专辑的图文、视频分别送入代读，与 B 站�
     assert.equal(job().status, 'removed')
     items = [first, second]
     await command('check')
-    assert.equal(job().status, 'waiting', '已经代读过的笔记重新加入后也排队')
-    assert.equal(requests.length, 2, '上一条正在代读时先排队')
-    history[1].pending = false
-    await command('check')
+    assert.equal(job().status, 'submitted', '重新加入的笔记当场提交，不等下一次发现轮询')
     assert.equal(requests.length, 3)
-    assert.equal(requests[2].bookId, requests[0].bookId, '重新代读仍保存在原对话里')
-    history[2].pending = false
+    assert.equal(requests[2].bookId, 'video_xhs_' + ids[0], '重新代读仍保存在原对话里')
+    for (const v of history) v.pending = false
     await command('check')
     assert.equal(requests.length, 3, '同一次加入只提交一遍')
     // 两次检查都能看到这篇笔记，但它加回时被挪到了上次尾项之后。
@@ -139,8 +141,8 @@ test('同一个小红书专辑的图文、视频分别送入代读，与 B 站�
     complete = true
     assert.match((await command('check')).outcome, /已提交/)
     assert.equal(requests.length, 4)
-    assert.equal(requests[3].bookId, requests[0].bookId)
-    history[3].pending = false
+    assert.equal(requests[3].bookId, 'video_xhs_' + ids[0])
+    for (const v of history) v.pending = false
     await command('check')
     assert.equal(requests.length, 4, '上次尾项随完整检查更新，下一轮不再重读')
     assert.equal(tabs.size, 0, '关闭扩展自动打开的标签页')
@@ -196,7 +198,7 @@ test('专辑列表没给签名时，退回点卡片拿签名地址再代读', as
   const ok = data => ({ ok: true, json: async () => data })
   globalThis.fetch = async (url, init) => {
     if (url.endsWith('/video-conversations')) return ok({ videos: history })
-    if (url.endsWith('/ping')) return ok({ noteReadingVersion: 1 })
+    if (url.endsWith('/ping')) return ok({ noteReadingVersion: 1, videoRecommendationVersion: 1 })
     const body = JSON.parse(init.body)
     if (url.endsWith('/video-meta')) {
       for (const [key, entry] of Object.entries(body.entries)) if (entry.cover) metadata[key] = entry
@@ -218,8 +220,8 @@ test('专辑列表没给签名时，退回点卡片拿签名地址再代读', as
     items = [{ id, url: bare, title: '没有签名的笔记' }]
     await command('check')
     assert.equal(requests.length, 1)
-    assert.equal(requests[0].guidedReading.text, '图文正文')
-    assert.equal(requests[0].guidedReading.sourceUrl, signed, '提交的出处要用带签名的地址')
+    assert.equal(requests[0].videoRecommendation.text, '图文正文')
+    assert.equal(requests[0].videoRecommendation.sourceUrl, signed, '提交的出处要用带签名的地址')
     assert.equal(store.coreadXhsFavoriteBinding.jobs[id].noteUrl, signed, '把点出来的签名地址缓存下来，下次不用再点')
     assert.equal(tabs.size, 0, '点卡片打开的标签页要关掉')
   } finally { globalThis.chrome = oldChrome; globalThis.fetch = oldFetch }
@@ -277,6 +279,7 @@ test('抖音绑定跳过存量、新增视频转写后仅提交一次并关闭�
     alarms: { get: async () => null, create: async () => {}, onAlarm: event },
   }
   globalThis.fetch = async (url, init) => {
+    if (url.endsWith('/ping')) return { ok: true, json: async () => ({ noteReadingVersion: 1, videoRecommendationVersion: 1 }) }
     if (url.includes('/video-transcript?')) return { ok: true, json: async () => ({ transcript: null }) }
     if (url.endsWith('/chat')) posts.push(JSON.parse(init.body))
     return { ok: true, json: async () => ({ videos: posts.map(p => ({ key: p.bookId })), entries: {} }) }
@@ -292,8 +295,8 @@ test('抖音绑定跳过存量、新增视频转写后仅提交一次并关闭�
     await command('check')
     assert.equal(posts.length, 1)
     assert.equal(posts[0].bookId, 'video_dy_' + items[1].id)
-    assert.equal(posts[0].guidedReading.text, '转写正文')
-    assert.equal(posts[0].guidedReading.sourceUrl, items[1].url)
+    assert.equal(posts[0].videoRecommendation.text, '转写正文')
+    assert.equal(posts[0].videoRecommendation.sourceUrl, items[1].url)
     const [second] = items.splice(1)
     await command('check')
     items.push(second)
@@ -366,6 +369,7 @@ test('B 站收藏视频没有字幕时取独立音轨转写后提交', async () 
     alarms: { get: async () => null, create: async () => {}, clear: async () => {}, onAlarm: event },
   }
   globalThis.fetch = async (url, init) => {
+    if (url.endsWith('/ping')) return { ok: true, json: async () => ({ noteReadingVersion: 1, videoRecommendationVersion: 1 }) }
     if (url.endsWith('/video-conversations')) return { ok: true, json: async () => ({ videos: [], usageEpoch: 'test' }) }
     if (url.endsWith('/usage')) {
       usageEvents.push(...JSON.parse(init.body))
@@ -398,9 +402,9 @@ test('B 站收藏视频没有字幕时取独立音轨转写后提交', async () 
     assert.equal(usageEvents[0].flow, posts[0].usage.flow)
     assert.equal(posts[0].usage.trigger, 'manual')
     assert.doesNotMatch(JSON.stringify(usageEvents), /BVfallback|无字幕视频|转写正文/)
-    assert.equal(posts[0].guidedReading.scope, 'video')
-    assert.equal(posts[0].guidedReading.text, '转写正文')
-    assert.equal(posts[0].guidedReading.sourceUrl, 'https://www.bilibili.com/video/BVfallback')
+    assert.equal(posts[0].videoRecommendation.scope, 'video')
+    assert.equal(posts[0].videoRecommendation.text, '转写正文')
+    assert.equal(posts[0].videoRecommendation.sourceUrl, 'https://www.bilibili.com/video/BVfallback')
     assert.equal(metadata.BVfallback.cover, 'https://example.test/cover.jpg')
     assert.equal(metadata.BVfallback.duration, 12)
     assert.equal(metadata.BVfallback.owner, 'UP 主')
@@ -440,6 +444,7 @@ test('绑定、增量发现、关侧栏后自动提交、失败重试和重启�
       onAlarm: { addListener: fn => { alarmListener = fn } } },
   }
   globalThis.fetch = async (url, init) => {
+    if (url.endsWith('/ping')) return { ok: true, json: async () => ({ noteReadingVersion: 1, videoRecommendationVersion: 1 }) }
     if (url.endsWith('/video-conversations')) return { ok: true, json: async () => ({ videos: history }) }
     const body = JSON.parse(init.body)
     if (url.endsWith('/video-meta')) {
@@ -470,8 +475,8 @@ test('绑定、增量发现、关侧栏后自动提交、失败重试和重启�
     assert.equal(metadata.BVlegacy.cover, 'https://example.test/BVlegacy.jpg', '已代读且已移出收藏夹的视频也补封面')
     assert.equal(coverRequests.length, 1)
     assert.equal(posts[0].bookId, 'video_BVnew')
-    assert.equal(posts[0].guidedReading.text, '真实字幕')
-    assert.equal(posts[0].guidedReading.sourceUrl, 'https://www.bilibili.com/video/BVnew')
+    assert.equal(posts[0].videoRecommendation.text, '真实字幕')
+    assert.equal(posts[0].videoRecommendation.sourceUrl, 'https://www.bilibili.com/video/BVnew')
     await command({ operation: 'check' })
     assert.equal(posts.length, 1)
     assert.equal(coverRequests.length, 1, '封面已有时不重复查询')
@@ -493,17 +498,15 @@ test('绑定、增量发现、关侧栏后自动提交、失败重试和重启�
     assert.equal(posts.length, 2, '远端已有记录时不能重复提交')
     history.push({ key: 'video_busy', pending: true })
     items.push({ bvid: 'BVlater', title: '排队视频' })
-    assert.match((await command({ operation: 'check' })).outcome, /继续排队/)
-    assert.equal(posts.length, 2, '已有视频在代读时等待')
+    assert.match((await command({ operation: 'check' })).outcome, /已提交/)
+    assert.equal(posts.length, 3, '已有别项在代读时仍直接并行提交，不用等它结束')
+    assert.equal(stored.coreadFavoriteBinding.jobs.BVlater.status, 'submitted')
     history = history.filter(v => !v.pending)
-    alarmListener({ name: 'coreadFavoritePoll' })
-    for (let i = 0; i < 20 && posts.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 1))
-    assert.equal(posts.length, 3, '无需侧栏，通过定时检查也能提交')
     await new Promise(resolve => setTimeout(resolve, 0))
     assert.equal((await command({ operation: 'unbind' })).state, null)
     assert.equal(alarms.size, 0)
     assert.equal((await command({ operation: 'bind', input: '123', includeExisting: true })).ok, true)
-    assert.equal(stored.coreadFavoriteBinding.jobs.BVold.status, 'waiting', '用户勾选后才补读已有收藏')
+    assert.equal(stored.coreadFavoriteBinding.jobs.BVold.status, 'submitted', '勾选补读后当场开始，不等到下一次发现轮询')
     assert.equal((await command({ operation: 'bind', input: 'https://evil.com/?fid=123' })).ok, false)
     assert.equal(stored.coreadFavoriteBinding.id, '123', '绑定失败保留原绑定')
     // B 站接口返回风控/登录类错误时，停掉自动检查，等用户点「立即检查」。
@@ -530,7 +533,7 @@ test('绑定、增量发现、关侧栏后自动提交、失败重试和重启�
   } finally { globalThis.chrome = oldChrome; globalThis.fetch = oldFetch }
 })
 
-test('抖音收藏夹新增图文：通过独立图文页读描述，不查视频字幕，提交为图文代读', async () => {
+test('抖音收藏夹新增图文：通过独立图文页读描述，不查视频字幕，先提交图文推荐', async () => {
   const oldChrome = globalThis.chrome, oldFetch = globalThis.fetch
   const store = {}, posts = [], tabs = new Map(), metadata = {}, transcriptCalls = []
   let listener, nextId = 0
@@ -578,7 +581,7 @@ test('抖音收藏夹新增图文：通过独立图文页读描述，不查视�
   globalThis.fetch = async (url, init) => {
     if (url.includes('/video-transcript?')) { transcriptCalls.push(url); return ok({ transcript: null }) }
     if (url.endsWith('/video-conversations')) return ok({ videos: [] })
-    if (url.endsWith('/ping')) return ok({ noteReadingVersion: 1 })
+    if (url.endsWith('/ping')) return ok({ noteReadingVersion: 1, videoRecommendationVersion: 1 })
     const body = JSON.parse(init.body)
     if (url.endsWith('/video-meta')) {
       for (const [key, entry] of Object.entries(body.entries)) metadata[key] = { ...(metadata[key] || {}), ...entry }
@@ -598,10 +601,10 @@ test('抖音收藏夹新增图文：通过独立图文页读描述，不查视�
     await command('check')
     assert.equal(posts.length, 1, store.coreadDouyinFavoriteBinding.jobs[id]?.error || '新增图文应当提交代读')
     assert.equal(posts[0].bookId, 'video_dy_' + id)
-    assert.equal(posts[0].guidedReading.scope, 'note')
-    assert.equal(posts[0].guidedReading.text, noteText)
-    assert.equal(posts[0].guidedReading.sourceUrl, noteUrl)
-    assert.equal(posts[0].content, '图文代读\n\n图文标题')
+    assert.equal(posts[0].videoRecommendation.scope, 'note')
+    assert.equal(posts[0].videoRecommendation.text, noteText)
+    assert.equal(posts[0].videoRecommendation.sourceUrl, noteUrl)
+    assert.equal(posts[0].content, '笔记推荐\n\n图文标题')
     assert.equal(metadata['dy_' + id].cover, 'https://p3-pc-sign.douyinpic.com/a.jpeg')
     assert.equal(transcriptCalls.length, 0, '图文不查视频字幕')
     assert.equal(tabs.size, 0, '关闭扩展自动打开的标签页')
@@ -644,4 +647,73 @@ test('重新打开设置页时，本机服务已恢复就清掉上次的“未�
     assert.equal(pings, 2)
     assert.equal(down.state.error, downError, '服务真的没起来时错误要保留')
   } finally { globalThis.chrome = oldChrome; globalThis.fetch = oldFetch }
+})
+
+test('收藏执行队列：直接并行投递到上限，空出名额自动续跑，不等下一次发现轮询', async () => {
+  const oldChrome = globalThis.chrome, oldFetch = globalThis.fetch
+  const ids = ['BVqueue1', 'BVqueue2', 'BVqueue3', 'BVqueue4', 'BVqueue5']
+  const items = ids.map(bvid => ({ bvid, title: '排队视频' + bvid.slice(-1), addedAt: 1 }))
+  const store = {}, history = [], posts = [], alarms = new Map()
+  let listener
+  globalThis.chrome = {
+    storage: { local: {
+      get: async key => structuredClone({ [key]: store[key] }),
+      set: async value => { Object.assign(store, structuredClone(value)) },
+    } },
+    tabs: {
+      query: async () => [{ id: 1, url: 'https://www.bilibili.com/' }],
+      sendMessage: async (_, msg) => {
+        if (msg.action === 'coreadFavoritePage') {
+          if (msg.folderId === '0') return { ok: true, items: [] }
+          return { ok: true, title: '待读', more: false, items }
+        }
+        if (msg.action === 'coreadVideoCovers') return { ok: true, covers: {} }
+        assert.equal(msg.action, 'coreadVideoTranscript')
+        return { ok: true, text: '字幕正文', title: items.find(item => item.bvid === msg.video.bvid).title }
+      },
+    },
+    runtime: { getURL: () => 'chrome-extension://test/',
+      onMessage: { addListener: fn => { listener = fn } }, onStartup: { addListener() {} }, onInstalled: { addListener() {} } },
+    alarms: { get: async name => alarms.get(name), create: async (name, value) => alarms.set(name, value),
+      clear: async name => alarms.delete(name), onAlarm: { addListener() {} } },
+  }
+  globalThis.fetch = async (url, init) => {
+    if (url.endsWith('/ping')) return { ok: true, json: async () => ({ noteReadingVersion: 1, videoRecommendationVersion: 1 }) }
+    if (url.endsWith('/video-conversations')) return { ok: true, json: async () => ({ videos: structuredClone(history) }) }
+    const body = JSON.parse(init.body)
+    if (url.endsWith('/video-meta')) return { ok: true, json: async () => ({ entries: {}, viewed: [] }) }
+    assert.ok(url.endsWith('/chat'))
+    posts.push(body)
+    history.push({ key: body.bookId, pending: true, pendingSince: Date.now(), updatedAt: Date.now() })
+    return { ok: true, json: async () => ({ ok: true }) }
+  }
+  const command = message => new Promise(resolve => listener({ action: 'coreadFavoriteBinding', ...message },
+    { url: 'chrome-extension://test/sidebar.html' }, resolve))
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const waitUntil = async (check, label) => {
+    for (let i = 0; i < 200; i++) { if (check()) return; await sleep(5) }
+    assert.fail(label)
+  }
+  try {
+    installFavoriteBackground('bilibili', { drainTickMs: 15 })
+    const bound = await command({ operation: 'bind', input: '123', includeExisting: true })
+    assert.equal(bound.ok, true)
+    assert.equal(posts.length, 3, '绑定补读时已检出的 5 项直接并行提交 3 项，达到上限')
+    assert.deepEqual(ids.map(id => store.coreadFavoriteBinding.jobs[id].status), ['submitted', 'submitted', 'submitted', 'waiting', 'waiting'])
+    await sleep(50)
+    assert.equal(posts.length, 3, '三项都在途时不能超投')
+    history.find(v => v.key === 'video_BVqueue2').pending = false
+    await waitUntil(() => posts.length === 4, '一项完成后应自动补位下一项')
+    assert.equal(store.coreadFavoriteBinding.jobs.BVqueue4.status, 'submitted')
+    assert.equal(history.filter(v => v.pending).length, 3, '同一时刻最多三项在途')
+    history.find(v => v.key === 'video_BVqueue1').pending = false
+    await waitUntil(() => posts.length === 5, '每空出一个名额就续跑一项')
+    assert.equal(store.coreadFavoriteBinding.jobs.BVqueue5.status, 'submitted')
+    await sleep(40)
+    assert.equal(posts.length, 5, '全部提交后不再重复')
+    assert.equal(alarms.has('coreadFavoritePollDrain'), false, '没有排队项后撤掉续跑闹钟')
+  } finally {
+    await sleep(30)
+    globalThis.chrome = oldChrome; globalThis.fetch = oldFetch
+  }
 })

@@ -315,11 +315,6 @@ async function captureScreen() {
 }
 
 // ── 配置 ──────────────────────────────────────────────────────────────────────
-/** 工具箱里的翻译开关。enabled 缺省为 true（没写过这个键 = 没关过）。 */
-async function readEnabled() {
-  const store = await chrome.storage.local.get([STORE_KEYS.enabled])
-  return store[STORE_KEYS.enabled] !== false
-}
 
 /**
  * 工具箱状态：翻译开关和“配没配、用哪个模型”来自本机服务；不含地址与 Key。
@@ -431,13 +426,15 @@ let jsonModeRejected = false
  *   请求必须关掉（prompt 里没有 JSON 字样，开了反而可能被判格式不符）。
  * @param {string} system 文本翻译的角色与规则（2026-10-24 起与正文分开）。图片那几条路
  *   不传：图片块只能出现在 user 消息里，见 buildImageContent。
+ * @param {boolean} vision 这一发属于截图 / 识图流程（含解析失败后的纯文字重试），必须走识图模型。
+ *   平时按 content 里有没有图自动分：纯文字用对话模型，带图用识图模型；重试请求本身没图，靠这个标记。
  * @param {boolean} noThinking 要不要显式关思考。默认 true（快、稳、便宜）——2026-10-24
  *   的实测里，关思考对难句会**不稳定**（同一段两次跑出一对一错）；false 时省略 thinking
  *   字段，模型会先推一遍再答，短段约 5 秒、1900 字长段约 25 秒。只有「精译」传 false。
  */
 async function chat({
   content, system = '', maxTokens = 8192, jsonMode = true, noThinking = true,
-  timeoutMs = TRANSLATE_CHAT_TIMEOUT_MS,
+  timeoutMs = TRANSLATE_CHAT_TIMEOUT_MS, vision = false,
 }) {
   // 降级顺序见 translate-protocol.js 的 planChatAttempts（纯函数、有单测）：
   // 第一发按调用方的要求（精译要的就是 noThinking:false = 不传 thinking 字段）；
@@ -450,7 +447,7 @@ async function chat({
   for (let i = 0; i < attempts.length; i++) {
     const opt = attempts[i]
     resp = await postTranslateChat(
-      { content, system, maxTokens, jsonMode: opt.jsonMode, noThinking: opt.noThinking, timeoutMs },
+      { content, system, maxTokens, jsonMode: opt.jsonMode, noThinking: opt.noThinking, timeoutMs, ...(vision ? { vision: true } : {}) },
       timeoutMs,
     )
     if (!resp.ok) return resp
@@ -484,7 +481,7 @@ async function chat({
       return fail('TRUNCATED',
         '模型把输出额度（' + maxTokens + ' tokens）用完了，答案没写完就被截断'
         + (used ? '，其中 ' + used + ' 花在"思考"上' : '')
-        + '。请重试；若反复如此，请在工具箱里换一个非推理模型')
+        + '。请重试；若反复如此，请在「模型配置」里换一个非推理模型')
     }
     return { ok: false, error: { code: 'UPSTREAM', message: '模型未返回内容' } }
   }
@@ -499,7 +496,7 @@ async function chat({
  * 配置来源、本机服务转发、上游错误分类全部沿用翻译那套，不新开一条配置来源。
  */
 export async function visionChat({ prompt, dataUrl, maxTokens = 4096 }) {
-  return chat({ content: buildImageContent(prompt, dataUrl), maxTokens, jsonMode: false })
+  return chat({ content: buildImageContent(prompt, dataUrl), maxTokens, jsonMode: false, vision: true })
 }
 
 async function translateImage(msg) {
@@ -509,13 +506,13 @@ async function translateImage(msg) {
   if (!dataUrl.startsWith('data:image/')) {
     return fail('BAD_REQUEST', '未收到截图数据')
   }
-  const first = await chat({ content: buildImageContent(IMAGE_PROMPT, dataUrl) })
+  const first = await chat({ content: buildImageContent(IMAGE_PROMPT, dataUrl), vision: true })
   if (!first.ok) return first
   try {
     return { ok: true, data: parseTranslation(first.text) }
   } catch {
     // 解析失败补救一次：把上一次输出贴回去，要求只吐 JSON
-    const retry = await chat({ content: buildTextContent(RETRY_PROMPT, first.text) })
+    const retry = await chat({ content: buildTextContent(RETRY_PROMPT, first.text), vision: true })
     if (retry.ok) {
       try {
         return { ok: true, data: parseTranslation(retry.text), retried: true }
@@ -541,12 +538,12 @@ async function recognizeImage(msg) {
   if (!dataUrl.startsWith('data:image/')) {
     return fail('BAD_REQUEST', '未收到截图数据')
   }
-  const first = await chat({ content: buildImageContent(RECOGNIZE_PROMPT, dataUrl) })
+  const first = await chat({ content: buildImageContent(RECOGNIZE_PROMPT, dataUrl), vision: true })
   if (!first.ok) return first
   try {
     return { ok: true, data: { original: parseRecognized(first.text) } }
   } catch {
-    const retry = await chat({ content: buildTextContent(RETRY_RECOGNIZE_PROMPT, first.text) })
+    const retry = await chat({ content: buildTextContent(RETRY_RECOGNIZE_PROMPT, first.text), vision: true })
     if (retry.ok) {
       try {
         return { ok: true, data: { original: parseRecognized(retry.text) }, retried: true }
@@ -652,7 +649,7 @@ async function relocateAnchor(msg) {
   if (!dataUrl) return fail('CAPTURE_FAILED', '截图返回空数据')
 
   const prompt = buildRelocatePrompt(text, msg?.hint)
-  const r = await chat({ content: buildImageContent(prompt, dataUrl), maxTokens: 256 })
+  const r = await chat({ content: buildImageContent(prompt, dataUrl), maxTokens: 256, vision: true })
   if (!r.ok) return r
   const parsed = parseRelocateReply(r.text)
   if (parsed.reason === 'notvisible') {
@@ -1580,7 +1577,7 @@ async function setTranslationRef(msg) {
     return fail(
       'NO_BOOK',
       isReaderUrl(tab && tab.url)
-        ? '阅读器里还没打开 PDF，无法设为引用。'
+        ? '阅读器里还没打开书，无法设为引用。'
         : '当前页面未关联任何书籍，无法设为引用。仅支持微信读书阅读页、CoRead 阅读器，或已「加入一本书」的页面。',
     )
   }
@@ -1706,7 +1703,24 @@ async function openReaderBook(msg) {
     const opened = await chrome.tabs.query({ url: chrome.runtime.getURL('reader.html') + '*' })
     if (opened && opened.length) {
       reused = true
-      const tab = opened[0]
+      /** 这个阅读器标签页是不是已经在读这本书（网址上带 open 或页面自己报的 bookId）。 */
+      const isReadingBook = async (candidate) => {
+        let sameBook = false
+        try {
+          const cur = new URL(candidate.url || '')
+          sameBook = (cur.searchParams.get('open') || '').toLowerCase() === hash
+        } catch (e) {}
+        // 阅读器打开书后会清掉 ?open，或从书库换书；网址不能代表实际正在读的书。
+        let infoTimer
+        try {
+          const info = await Promise.race([
+            chrome.tabs.sendMessage(candidate.id, { action: 'readerBookInfo' }),
+            new Promise(resolve => { infoTimer = setTimeout(() => resolve(null), 500) }),
+          ])
+          if (info?.ok && !info.loading) sameBook = String(info.book?.bookId || '').toLowerCase() === base.toLowerCase()
+        } catch {} finally { clearTimeout(infoTimer) }
+        return sameBook
+      }
       /**
        * ⚠️ **已经开着这一本、又没有指定要翻到哪一章时，只切前台，不做任何导航。**
        *
@@ -1716,21 +1730,16 @@ async function openReaderBook(msg) {
        *
        * 这条规则对所有调用方都成立（侧栏的 📍、书里的入口、书单的「读」），
        * 所以修在这里最省事、也最不容易漏：**没有新意图就不要重新加载页面**。
+       *
+       * ⚠️ 原来只检查 opened[0]：已经开着多个阅读器标签页时，如果第一个是空的 /
+       * 在读别的书，就会把它导航成这一本，而真正在读这一本的那个还留着 ——
+       * 同一本书同时出现在两个标签页里。所以先在所有阅读器标签页里找这一本。
        */
+      let tab = opened[0]
       let sameBook = false
-      try {
-        const cur = new URL(tab.url || '')
-        sameBook = (cur.searchParams.get('open') || '').toLowerCase() === hash
-      } catch (e) {}
-      // 阅读器打开书后会清掉 ?open，或从书库换书；网址不能代表实际正在读的书。
-      let infoTimer
-      try {
-        const info = await Promise.race([
-          chrome.tabs.sendMessage(tab.id, { action: 'readerBookInfo' }),
-          new Promise(resolve => { infoTimer = setTimeout(() => resolve(null), 500) }),
-        ])
-        if (info?.ok && !info.loading) sameBook = String(info.book?.bookId || '').toLowerCase() === base.toLowerCase()
-      } catch {} finally { clearTimeout(infoTimer) }
+      for (const candidate of opened) {
+        if (await isReadingBook(candidate)) { tab = candidate; sameBook = true; break }
+      }
       if (sameBook && wantChapter === 0) {
         await chrome.tabs.update(tab.id, { active: true })
         action = `focus tab ${tab.id}（已在读这一本，不重新加载）`
@@ -1767,10 +1776,7 @@ async function openReaderBook(msg) {
   return { ok: true, reused, hash, url, action }
 }
 
-/** 工具箱里关掉翻译时，四个入口统一挡在这里（「测试连接」不受影响，方便关着也能验证配置）。 */
+/** 2026-12-27：「翻译」页签移除后没有开关了，各翻译入口始终可用（旧 stEnabled=false 不再拦截）。 */
 async function requireEnabled() {
-  if (await readEnabled()) return null
-  // 快捷键路径没有面板可点，用角标给个反馈，否则按键像没反应
-  flashBadge('关', '翻译已在工具箱中关闭')
-  return fail('DISABLED', '翻译已在工具箱中禁用。请在侧栏「⋯ → 工具箱 → 翻译」中启用')
+  return null
 }

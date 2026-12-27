@@ -5,6 +5,7 @@ import fs from 'node:fs'
 const html = fs.readFileSync(new URL('../sidebar.html', import.meta.url), 'utf8')
 const js = fs.readFileSync(new URL('../sidebar.js', import.meta.url), 'utf8')
 const receiver = fs.readFileSync(new URL('../../receiver/index.js', import.meta.url), 'utf8')
+const receiverHostState = fs.readFileSync(new URL('../../receiver/qq-host-state.js', import.meta.url), 'utf8')
 
 test('随身共读关闭时只保留总开关，账号、接收设置和高级设置都在开关之后才展开', () => {
   const page = html.slice(html.indexOf('<div class="tb-page qq-page"'), html.indexOf('id="agreement-overlay"'))
@@ -93,7 +94,9 @@ test('接收账号把状态放到号码下方，姓名获得整行宽度；正�
 
 test('两个 QQ 抢登录时：明确说清电脑上的 QQ 即使登录别的账号也会冲突，退出后自动恢复', () => {
   assert.ok(receiver.includes('function otherQqRunning(') && receiver.includes('function reconcileQqConflict('))
-  assert.ok(receiver.includes("CommandLine -notmatch '--type='") && receiver.includes('ParentProcessId -ne $boot'))
+  assert.ok(receiver.includes('buildOtherQqCheckScript(qqHostPaths().napcatDir, bootPid)'), 'receiver 走统一的普通 QQ 判定脚本')
+  assert.ok(receiverHostState.includes("CommandLine -notmatch '--type='") && receiverHostState.includes('$boots -notcontains [int]$_.ParentProcessId'), '判定脚本排除自有 NapCat 引导器拉起的 QQ')
+  assert.ok(!receiverHostState.includes('ParentProcessId -ne $boot'), '不再只排除状态文件里的单个 bootPid')
   assert.ok(receiver.includes('otherQqOpen: conflict.otherOpen'))
   assert.ok(receiver.includes("code: 'OTHER_QQ_OPEN'"))
   assert.ok(receiver.includes('if (qqBlockedByOtherQq) { reconcileQqConflict(false); return }'))

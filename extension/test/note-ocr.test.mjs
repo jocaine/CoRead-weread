@@ -77,7 +77,7 @@ test('模型不支持图片输入：直接返回原因，不继续烧后面的�
       fetchImage: async () => 'data:image/webp;base64,AAA',
       chat: async () => {
         calls++
-        return { ok: false, error: { code: 'MODEL_NO_VISION', message: '当前模型不支持图片输入。请在「模型 API 配置 → 翻译与识图」中换一个支持图片输入的模型' } }
+        return { ok: false, error: { code: 'MODEL_NO_VISION', message: '当前模型不支持图片输入。请在「模型配置 → 识图」中换一个支持图片输入的模型' } }
       },
     },
   )

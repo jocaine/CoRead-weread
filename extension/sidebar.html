@@ -2509,7 +2509,7 @@ color-scheme: light;
     /* 对话附属区域有各自的刷新时机，断线期间即使迟到的消息重画它们也不露出来。 */
     body:has(> #nb-connection:not([hidden])) :is(
       #exit-conversation, #manual-banner, #mm-exit-manual, #free-conv-bar,
-      #coach-card, #ref-current, #free-refs, #attach-chip, #jump-fab, #jump-tip
+      #ref-current, #free-refs, #attach-chip, #jump-fab, #jump-tip
     ) { display: none !important; }
     /* 居中只在放得下时成立：侧栏很矮时 min-height:0 让这格缩进可视区，
        safe center 退成顶部对齐并可滚动，连接提示不会被居中挤出画面。 */
@@ -2534,29 +2534,15 @@ color-scheme: light;
     .nb-connection-help:hover { background: var(--co-accent-soft); }
     .nb-connection-help:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
     .nb-connection-help svg { width: 14px; height: 14px; }
-    /* 页签行（书籍 / 视频）：**必须是这一页的第一个元素**，不能挪到状态卡下面。
-       踩过（2026-12）：原先它排在 .nb-head 之后，视频页签又把 .nb-head 整张藏掉，
-       于是上面少了 85px、下面所有东西往上一跳 —— 用户看到的就是"点视频页签，
-       页签自己换了位置"。
-       根治办法不是给状态卡留空，而是把导航放到内容之上：这样无论下面那张卡显不显示、
-       文案换几行、搜索框出不出来，页签都钉在同一个位置。 */
+    /* 页签行（书籍 / 视频）：**必须是这一页的第一个元素**，钉在内容之上。
+       无论下面书单/搜索框怎么变，页签都不跳位置。 */
     .nb-tabbar {
       display: flex;
       align-items: baseline;
       gap: 6px;
-      padding: 14px 16px 0;
+      padding: 12px 16px;
       flex-shrink: 0;
     }
-    /* 标题块：一页的开头（就是"这个页面在说什么"），不是一张提示卡 */
-    .nb-head {
-      display: flex;
-      align-items: flex-start;
-      gap: 10px;
-      padding: 12px 16px 8px;
-      flex-shrink: 0;
-    }
-    /* display:flex 会盖掉 [hidden] 的 UA 样式，显式写一条：视频页签下这张卡让位给空态 */
-    .nb-head[hidden] { display: none; }
     /* 图标底座：浅绿圆角块 + 绿色线性图标。不用彩色 emoji —— 它是整页最花的东西，
        和插件的绿/灰配色打架 */
     .nb-badge {
@@ -2575,11 +2561,6 @@ color-scheme: light;
     /* 空态里的同一枚图标，放大一圈（sidebar.js 的消息里用） */
     .nb-badge.lg { width: 44px; height: 44px; border-radius: 12px; }
     .nb-badge.lg svg { width: 22px; height: 22px; }
-    .nb-head-text { min-width: 0; padding-top: 1px; }
-    .nb-title { font-size: 15px; font-weight: 600; color: var(--co-text-1); line-height: var(--lh-ui); }
-    /* 两行辅助说明（2026-12-09 用户定调：不能贴在一起，要松）：
-       12px 字配 24px 行距（≈2.0）；标题→说明 6px。颜色 var(--co-text-3)（4.9:1）。 */
-    .nb-desc { margin-top: 6px; font-size: 12px; color: var(--co-text-3); line-height: 24px; }
     /* 状态卡里那条"外部"入口（PDF 阅读器，2026-11 加）──
        位置经过一轮实测改动，别凭感觉挪：
          · 第一版钉在状态卡里、做成整页唯一的**实心主绿**按钮 → 用户说"首页排版不太好看"
@@ -2604,12 +2585,9 @@ color-scheme: light;
       cursor: pointer;
     }
     .nb-reader-btn:hover { background: var(--co-accent-soft); border-color: var(--co-accent-border); }
-    /* 面板被拖得很矮时：说明文字让位给书单 —— 它只是解释，不是内容。
-       （不这么做的话，300px 高的面板里两行说明能把整屏吃掉，只看得见一本书） */
+    /* 面板被拖得很矮时：页签行收紧一点内边距 */
     @media (max-height: 460px) {
-      .nb-desc { display: none; }
-      .nb-tabbar { padding-top: 12px; }
-      .nb-head { padding: 10px 16px 0; }
+      .nb-tabbar { padding: 8px 16px; }
     }
     /* 书单区：书单自己滚，搜索框固定在上面 */
     .nb-books { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -2641,20 +2619,27 @@ color-scheme: light;
     }
     .nb-count[hidden] { display: none; }
     .nb-search {
-      margin: 0 16px 4px;
+      box-sizing: border-box;
+      height: 36px;
+      margin: 0 16px 8px;
       border: 1px solid transparent;
-      background: var(--co-sep-2);
+      background-color: var(--co-surface);
       border-radius: 8px;
-      padding: 7px 10px;
-      font-size: 12px;
+      padding: 0 12px 0 34px;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2386868b' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='10.8' cy='10.8' r='6.3'/%3E%3Cpath d='m15.6 15.6 4.2 4.2'/%3E%3C/svg%3E");
+      background-repeat: no-repeat; background-position: 11px center; background-size: 15px 15px;
+      font-size: 13px;
+      line-height: var(--lh-ui);
       font-family: inherit;
-      color: #333;
+      color: var(--co-text-1);
       outline: none;
       flex-shrink: 0;
+      transition: background-color 120ms, border-color 120ms, box-shadow 120ms;
     }
     .nb-search::placeholder { color: var(--co-text-4); }
-    .nb-search:focus { background: var(--co-canvas); border-color: var(--co-accent-text); }
+    .nb-search:focus { background: var(--co-canvas); border-color: var(--co-focus); box-shadow: 0 0 0 3px rgba(10, 125, 67, .18); }
     .nb-search[hidden] { display: none; }
+    @media (pointer: coarse) { .nb-search { height: 44px; } }
     .nb-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 12px; }
     .nb-list[hidden] { display: none; }
     /* 书单条目复用弹窗那套 .bp-item / .bi-*（同一个 buildBookItem 渲染）：这里不要
@@ -2673,12 +2658,21 @@ color-scheme: light;
     #nb-list .bp-item:last-child { border-bottom: 0; }
     #nb-list .bp-item:hover { background: transparent; }
     #nb-list .bp-item:hover .bi-title { color: var(--co-text-1); }
-    #nb-list .bp-item .bi-title { line-height: var(--lh-ui); }
+    #nb-list .bp-item .bi-title { line-height: var(--lh-ui); font-weight: 400; }
     /* 删除按钮收小一号：它是常驻的 flex 项，24px 会把每一行都撑高 6px */
-    #nb-list .bp-item .bi-del { width: 20px; height: 20px; }
-    #nb-list .bi-del { opacity: 0; }
-    #nb-list .bp-item:hover .bi-del,
-    #nb-list .bi-del:focus-visible { opacity: 1; }
+    #nb-list .bp-item .bi-del { width: 20px; height: 20px; color: var(--co-text-4); }
+    #nb-list .bp-item .bi-del:hover { color: var(--co-danger-text); background: var(--co-danger-soft); }
+    #nb-list .bp-item .bi-del:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    /* 行尾的「读」：无底色的文字按钮。之前是浅绿描边小方块，每行一个，
+       和页签、找书、底部入口堆在一起，整页都是绿框；现在只在悬停/按下给底色。 */
+    #nb-list .bp-item .bi-open {
+      height: 28px; padding: 0 8px; border: 0; border-radius: 8px;
+      background: transparent; color: var(--co-accent-text);
+      font-size: 12px; font-weight: 600;
+    }
+    #nb-list .bp-item .bi-open:hover { background: var(--co-accent-soft); }
+    #nb-list .bp-item .bi-open:active { background: var(--co-accent-border); }
+    #nb-list .bp-item .bi-open:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
     /* 书脊色块：书名首字 + 按书 ID 取的一个固定色（见 sidebar.js spineOf）。
        一长串书名看着是一堵墙，有这枚色块才有"每本书各是各的"的辨识度。
        六色都是低饱和的中间调，白字在它们上面的对比度 3.6:1 以上，不刺眼也读得清。 */
@@ -2707,7 +2701,7 @@ color-scheme: light;
       text-align: center;
     }
     .nb-msg[hidden] { display: none; }
-    /* 空态标题/说明要和上面那张状态卡同一层级（同是空态，不该一个 15/600 一个 13/400）。 */
+    /* 空态标题/说明的层级（同是空态，不该一个 15/600 一个 13/400）。 */
     .nb-msg-title { font-size: 15px; font-weight: 600; color: var(--co-text-1); line-height: var(--lh-ui); }
     .nb-msg-sub { margin-top: 6px; font-size: 12px; color: var(--co-text-3); line-height: 24px; }
     /* 视频卡在上面时，「在视频页发起代读」这句就多余了（入口已经在眼前），只留标题 */
@@ -2819,8 +2813,7 @@ color-scheme: light;
     .nb-video-act[hidden] { display: none; }
     /* 视频搜索框在所有内容**之上**（2026-12 用户要求：放最上面）；有它在时
        下面的「当前视频」卡少让一点空隙，避免两块之间的空档过大。 */
-    #nb-video-search { margin: 12px 16px 0; }
-    #nb-video-search:not([hidden]) + #nb-video-card { margin-top: 10px; }
+    #nb-video-search:not([hidden]) + #nb-video-card { margin-top: 0; }
     #nb-favorite-binding { color: var(--co-text-1); font-size: 12px; line-height: var(--lh-ui); }
     #nb-favorite-binding [hidden], #nb-favorite-shortcut[hidden] { display: none; }
     .nb-favorite-summary { display: flex; align-items: center; gap: 8px; flex-shrink: 0; margin: 4px 16px 12px; padding: 10px 12px; border: 1px solid var(--co-border); border-radius: 12px; background: var(--co-canvas); color: var(--co-text-1); font: inherit; cursor: pointer; transition: background-color 120ms ease-out; }
@@ -2944,12 +2937,21 @@ color-scheme: light;
       display: flex;
       align-items: flex-start;
       gap: 10px;
-      padding: 10px 0;
+      margin: 0 -8px;
+      padding: 10px 8px;
       border-bottom: 1px solid var(--co-sep-2);
+      border-radius: 8px;
       cursor: pointer;
+      transition: background-color 120ms cubic-bezier(.4, 0, .2, 1);
     }
     .nv-item:last-child { border-bottom: 0; }
-    .nv-item:hover .nv-title { color: var(--co-text-1); }
+    /* 整行是鼠标的快捷热区：悬停 / 按下要能看出"这一整块能点"。
+       不写 :hover 标题变深——标题本来就是 text-1，改了等于零变化（2026-12 实查）。 */
+    @media (hover: hover) {
+      .nv-item:hover { background: var(--co-surface); }
+    }
+    .nv-item:has(:focus-visible) { background: var(--co-surface); }
+    .nv-item:active { background: var(--co-border); }
     /* 缩略图：4:3 定宽（2026-12 用户定）。原先是 16:9：小红书封面多是 3:4 竖图，
        塞进 16:9 槽位后只剩中间 42% 的高度，人物/标题大半被裁掉。
        现在**不裁切**：封面完整缩放进来（object-fit: contain），空出来的部分用黑边填
@@ -3061,6 +3063,20 @@ color-scheme: light;
       -webkit-box-orient: vertical;
       overflow: hidden;
     }
+    /* 有结果可开时，标题是真按钮：Tab 能到、Enter/Space 能开；鼠标仍可点整行。
+       它只是把标题做回链接，不改标题的字号、行数或视觉位置。 */
+    button.nv-title {
+      width: calc(100% + 8px);
+      margin: -2px -4px;
+      padding: 2px 4px;
+      border: 0;
+      border-radius: 4px;
+      background: transparent;
+      font-family: inherit;
+      text-align: left;
+      cursor: pointer;
+    }
+    button.nv-title:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
     .nv-unread .nv-thumb-wrap::after {
       content: '';
       position: absolute;
@@ -3164,11 +3180,10 @@ color-scheme: light;
     .nv-item:has(.nv-recommendation) {
       display: grid;
       grid-template-columns: auto minmax(0, 1fr);
-      row-gap: 4px;
     }
-    /* 评分与代读各占一个点击区。评语另起一行，展开时按钮不会跟着下移。 */
+    /* 评分与代读各占一个点击区。结论留在标题列原来的位置；只有展开内容通栏。 */
+    .nv-main > .nv-recommendation { margin-top: 4px; }
     .nv-recommendation {
-      grid-column: 1 / -1;
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
       column-gap: 8px;
@@ -3189,40 +3204,69 @@ color-scheme: light;
       font: inherit;
       white-space: nowrap;
       user-select: none;
+      transition: background-color 120ms cubic-bezier(.4, 0, .2, 1);
     }
     .nv-recommendation button:enabled { cursor: pointer; }
     .nv-recommendation button:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
-    .nv-recommendation button:enabled:active { opacity: .6; }
-    .nv-recommendation-summary { color: var(--co-text-1); font-variant-numeric: tabular-nums; }
-    .nv-recommendation-score { min-width: 2ch; font-size: 15px; font-weight: 600; }
-    .nv-recommendation-scale {
-      flex: 0 1 clamp(32px, 30vw - 36px, 96px);
-      margin-left: 8px;
-      height: 4px;
-      border-radius: 2px;
-      background: var(--co-border);
+    /* 折叠行只留结论。分数、量纲、分项和评语都收进展开里，汇总行不再当仪表盘。 */
+    .nv-recommendation-summary { color: var(--co-text-2); }
+    /* 这一行在悬停里明确它是能展开评语的按钮；整行悬停是 co-surface，这里再深一档。 */
+    .nv-recommendation-summary { margin-left: -6px; padding: 0 6px; }
+    .nv-recommendation-summary:enabled:hover { background: var(--co-border); }
+    .nv-recommendation-summary:enabled:active { background: var(--co-border-strong); }
+    .nv-recommendation-advice { display: inline-flex; align-items: center; white-space: nowrap; }
+    /* 推荐=绿、不推荐=红：这是状态语义，不违背 HIG；颜色之外仍保留 ✓ / — 和文字，
+       不只靠颜色传意。做成软底小徽标，和右侧的绿色文字动作有形状区分。
+       对比度：绿 4.88:1 / 红 6.13:1（各自的 soft 底）。 */
+    .nv-recommendation-verdict {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      min-height: 20px;
+      padding: 0 6px;
+      border-radius: 4px;
+      background: var(--co-danger-soft);
+      color: var(--co-danger-text);
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
     }
-    .nv-recommendation-scale > span {
-      display: block;
-      height: 100%;
-      border-radius: inherit;
-      background: var(--co-text-4);
-    }
-    .nv-recommendation-scale > .is-recommended { background: var(--co-accent); }
-    .nv-recommendation-verdict { margin-left: 10px; color: var(--co-text-2); }
+    .nv-recommendation-verdict.is-positive { background: var(--co-accent-soft); color: var(--co-accent-text); }
+    .nv-recommendation-mark { display: inline-flex; width: 12px; height: 12px; flex: none; }
+    .nv-recommendation-mark svg { display: block; width: 100%; height: 100%; }
     .nv-recommendation-chevron {
       width: 16px;
       height: 16px;
       margin-left: 2px;
       flex: none;
       color: var(--co-text-3);
-      transition: transform 160ms ease-out;
+      transition: transform 180ms cubic-bezier(.4, 0, .2, 1);
     }
     .nv-recommendation-chevron svg { display: block; }
     .nv-recommendation-summary[aria-expanded="true"] .nv-recommendation-chevron { transform: rotate(90deg); }
     .nv-recommendation-summary:hover .nv-recommendation-chevron { color: var(--co-text-1); }
-    .nv-recommendation-comment {
+    /* 展开 / 收起：外层 0fr↔1fr，内容连续变高，而不是 hidden 瞬切。
+       body 的 hidden 仍是真实状态（收起时跳过无障碍树）；这里用 display:grid
+       覆盖 UA 的 display:none，才能让收起与展开都有过渡。 */
+    .nv-recommendation-body {
       grid-column: 1 / -1;
+      /* 从右栏向左跨过封面列（96px 封面 + 10px 间距），从整行左缘起铺满；
+         结论行不跟着挪位置，展开的长评语也不再被右侧文字列挤窄。 */
+      margin-left: calc(-96px - 10px);
+      width: calc(100% + 96px + 10px);
+      display: grid;
+      grid-template-rows: 1fr;
+      opacity: 1;
+      transition: grid-template-rows 180ms cubic-bezier(.4, 0, .2, 1), opacity 180ms ease-out;
+    }
+    .nv-recommendation-body[hidden] {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .nv-recommendation-clip { min-height: 0; overflow: hidden; }
+    .nv-recommendation-comment {
       margin: 4px 0;
       color: var(--co-text-2);
       font-size: 13px;
@@ -3238,12 +3282,53 @@ color-scheme: light;
       line-height: 1.5;
     }
     .nv-recommendation-comment > dd { margin: 3px 0 0; }
+    /* 分项分跟在对应小标题右边，做成轻量分值签，不打断正文的阅读节奏。 */
+    .nv-recommendation-part-score {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 0 4px;
+      border-radius: 4px;
+      background: var(--co-surface);
+      color: var(--co-text-3);
+      font-size: 11px;
+      font-weight: 400;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .nv-recommendation-total {
+      margin: 6px 0 2px;
+      color: var(--co-text-3);
+      font-size: 11px;
+      line-height: var(--lh-ui);
+      font-variant-numeric: tabular-nums;
+    }
     .nv-recommendation-comment > dd + dt {
       margin-top: 10px;
       padding-top: 10px;
       border-top: 1px solid var(--co-border);
-      color: var(--co-accent-text);
+      color: var(--co-danger-text);
     }
+    /* 「对你而言」跟结论同色：不推荐暗红、推荐深绿；视频质量标题保持中性。 */
+    .nv-recommendation.is-positive .nv-recommendation-comment > dd + dt { color: var(--co-accent-text); }
+    /* 展开评语后才露出的依据入口：看字幕原文（图文笔记是原文），不抢右侧「深度代读」。 */
+    .nv-source {
+      display: inline-flex;
+      align-items: center;
+      min-height: 32px;
+      margin: 0 0 2px -6px;
+      padding: 0 6px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--co-accent-text);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background-color 120ms cubic-bezier(.4, 0, .2, 1);
+    }
+    .nv-source:enabled:hover { background: var(--co-accent-soft); }
+    .nv-source:enabled:active { background: var(--co-accent-border); }
     .nv-deep {
       grid-column: 2;
       grid-row: 1;
@@ -3253,16 +3338,27 @@ color-scheme: light;
       font-weight: 500;
     }
     .nv-deep:enabled:hover { background: var(--co-accent-soft); }
+    .nv-deep:enabled:active { background: var(--co-accent-border); }
     .nv-deep:disabled { color: var(--co-text-3); }
-    @media (max-width: 239px) {
-      .nv-recommendation-scale { display: none; }
-      .nv-recommendation-verdict { margin-left: 6px; }
-    }
     @media (pointer: coarse) {
-      .nv-recommendation-summary, .nv-deep { min-height: 44px; }
+      .nv-recommendation-summary, .nv-deep, .nv-source { min-height: 44px; }
+      /* 手指没有 hover：删除按钮不能等悬停才出现。给它单独占位与 44×44 命中区，
+         不盖在站名上（2026-12 实查：22×22 + 悬停才现＝指尖够不着）。 */
+      .nv-has-del .nv-meta { padding-right: 44px; }
+      .nv-del {
+        width: 44px;
+        height: 44px;
+        opacity: 1;
+        pointer-events: auto;
+      }
     }
     @media (prefers-reduced-motion: reduce) {
-      .nv-recommendation-chevron { transition: none; }
+      .nv-item,
+      .nv-recommendation-summary,
+      .nv-deep,
+      .nv-source,
+      .nv-recommendation-chevron,
+      .nv-recommendation-body { transition: none; }
     }
     .nb-web-desc { font-size: 12px; color: var(--co-text-3); line-height: 24px; margin-top: 8px; }
     .nb-web-act {
@@ -3319,87 +3415,10 @@ color-scheme: light;
     .mb-exit { color: var(--co-text-3); border-color: var(--co-border); }
     .mb-exit:hover { border-color: var(--co-danger-text); color: var(--co-danger-text); }
 
-    /* ── 会意图引导卡（2026-10-20）──
-       出现的时机只有一个：用户**第一个**知识点节点自然产生的那一刻（见 sidebar.js 的
-       maybeCoachFirstNode）。所以它不该长得像"常驻横幅"，而像一个刚发生的事的通知：
-       浅绿底 + 标题行 + 三段正文 + 两颗按钮。看过就写 graphCoachSeen，不再出现。 */
-    #coach-card {
-      background: var(--co-surface);
-      border-bottom: 1px solid var(--co-border);
-      padding: 10px 12px 8px;
-      flex-shrink: 0;
-      font-size: 12px;
-      color: var(--co-text-2);
-      line-height: var(--lh-read);
-    }
-    #coach-card[hidden] { display: none; }
-    #coach-card .cc-head {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      margin-bottom: 6px;
-    }
-    #coach-card .cc-badge {
-      flex: 0 0 auto;
-      width: 18px; height: 18px;
-      border-radius: 50%;
-      background: var(--co-accent);
-      color: var(--co-canvas);
-      font-size: 11px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-    }
-    #coach-card .cc-title {
-      flex: 1;
-      min-width: 0;
-      font-weight: 600;
-      color: #1f7a49;
-      font-size: 12px;
-    }
-    #coach-card .cc-close {
-      flex: 0 0 auto;
-      border: 0; background: transparent;
-      color: #8aa79a; cursor: pointer; font-size: 12px; padding: 0 2px;
-    }
-    #coach-card .cc-close:hover { color: var(--co-danger-text); }
-    #coach-card .cc-body p { margin: 0 0 4px; }
-    #coach-card .cc-body b { color: #1f7a49; }
-    #coach-card .cc-acts { display: flex; gap: 8px; margin-top: 8px; }
-    #coach-card .cc-preview-note {
-      background: #fffbe6;
-      border: 1px solid #f0e2b6;
-      color: #8a6d1f;
-      padding: 4px 8px;
-      border-radius: 4px;
-    }
-    #coach-card .cc-btn {
-      border: 1px solid var(--co-accent-border);
-      background: var(--co-canvas);
-      color: var(--co-accent-text);
-      border-radius: 4px;
-      padding: 3px 10px;
-      font-size: 11px;
-      cursor: pointer;
-      font-family: inherit;
-    }
-    #coach-card .cc-btn:hover { border-color: var(--co-accent-hover); color: var(--co-accent-hover); }
-    #coach-card .cc-primary {
-      background: var(--co-accent); border-color: var(--co-accent-text); color: var(--co-canvas); font-weight: 600;
-    }
-    #coach-card .cc-primary:hover { background: var(--co-accent-hover); border-color: var(--co-accent-hover); color: var(--co-canvas); }
-    /* ◎ 脉冲：卡片出来时把入口闪一下，否则用户找不到该点哪儿 */
-    @keyframes gv-pulse {
-      0%, 100% { box-shadow: 0 0 0 0 rgba(7, 193, 96, 0.55); }
-      50% { box-shadow: 0 0 0 5px rgba(7, 193, 96, 0); }
-    }
-    .hdr-icon.pulse { animation: gv-pulse 1.2s ease-out 3; border-radius: 50%; }
     /* 视觉规格的硬要求：尊重"减少动态效果"（系统里的开关）。这条以前四个样式文件里 0 次。 */
     @media (prefers-reduced-motion: reduce) {
       #more-menu.on { animation: none; }
       .mm-item, .fs-btn, .nb-tab, .hdr-icon { transition: none; }
-      .hdr-icon.pulse { animation: none; }
-      #coach-card { transition: none; }
       .api-combo-btn svg { transition: none; }
       .api-combo-pop { animation: none; }
     }
@@ -3515,9 +3534,9 @@ color-scheme: light;
     .bp-msg { text-align: center; color: var(--co-text-4); font-size: 12px; padding: 22px 10px; }
     .bp-msg.bp-err { color: var(--co-danger); }
 
-    /* ── 模型 API 配置弹窗（2026-10）──────────────────────────────
+    /* ── 模型配置弹窗（2026-10）──────────────────────────────
        入口在头部「⋯」菜单（#mm-api-config）；首次使用 / 当前未配置时打开插件自动弹出
-       （sidebar.js checkApiConfigOnOpen）。五个页签：对话模型 / 翻译与识图 / 向量模型 / 语音识别 / 语音合成。
+        （sidebar.js checkApiConfigOnOpen）。五个页签：对话 / 识图 / 语音识别 / 语音合成 / 向量（向量放最后：它是低频设置一次就不动的）。
        对话模型保存走后端 POST /api-config → agent/api-config.json，保存即生效、无需重启；
        语音识别方式先暂存选择，点「保存」后才写入（/speech/provider）。
        z-index 1300：盖住书籍选择弹窗(1100) 与删除确认(1200)，但低于会意图拓扑图(1500)。 */
@@ -3577,6 +3596,8 @@ color-scheme: light;
     .api-tab[aria-selected="true"] { color: var(--co-accent-text); border-bottom-color: var(--co-accent-text); font-weight: 600; }
     .api-tab:focus-visible, .api-embedding-refresh:focus-visible { outline: 2px solid var(--co-accent-text); outline-offset: 2px; }
     .api-body { padding: 12px 16px 0; }
+    /* 页签下的一句话：这组模型影响哪些功能。12px 次要文字档、不加深底色、不加图标。 */
+    .api-scope { margin: 0 0 12px; font-size: 12px; line-height: 20px; color: var(--co-text-2); }
     .api-embedding { padding: 12px 16px 16px; color: var(--co-text-2); font-size: 12px; line-height: var(--lh-read); }
     .api-embedding-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .api-embedding-status { font-weight: 600; color: var(--co-text-2); }
@@ -3590,10 +3611,6 @@ color-scheme: light;
     .api-embedding-details > div { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 8px; padding: 4px 0; }
     .api-embedding-details dt { color: var(--co-text-3); }
     .api-embedding-details dd { margin: 0; color: var(--co-text-1); overflow-wrap: anywhere; }
-    .api-embedding-description { margin: 9px 0 0; }
-    .api-embedding-description p { margin: 0; }
-    .api-embedding-description p + p { margin-top: 6px; }
-    .api-embedding-description strong { color: #333; }
     .api-hint { font-size: 11px; color: var(--co-text-3); line-height: 20px; margin-bottom: 10px; }
     /* 首次使用提示（未配置自动弹出时显示）：琥珀色，与红色错误行区分 */
     .api-first {
@@ -3606,6 +3623,12 @@ color-scheme: light;
       line-height: var(--lh-read);
       margin-bottom: 10px;
     }
+    #api-first:not([hidden]) ~ #privacy-settings { display: none; }
+    #privacy-settings summary { cursor: pointer; font-size: 12px; color: var(--co-text-2); line-height: 24px; }
+    #privacy-settings:not([open]) #usage-open { display: none; }
+    #usage-open { display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%; min-height: 40px; margin-top: 4px; padding: 8px 10px; border-radius: 8px; background: var(--co-surface); color: var(--co-text-1); text-align: left; }
+    #usage-open:hover { background: var(--co-border); text-decoration: none; }
+    #usage-desc { flex: none; color: var(--co-text-3); font-size: 11px; }
     .api-first[hidden] { display: none; }
     /* 当前配置来自 .env 时的说明行：保存后以插件配置为准 */
     .api-src { font-size: 11px; color: var(--co-text-3); line-height: var(--lh-read); margin: -4px 0 10px; }
@@ -3759,8 +3782,7 @@ color-scheme: light;
     .api-save:hover { background: var(--co-accent-solid-hover); }
     .api-save:disabled { background: #9fd9bb; cursor: default; }
     @media (max-height: 520px) { #api-config { padding-top: 12px; } .api-panel { max-height: calc(100vh - 24px); } }
-    @media (pointer: coarse) { #api-speech-page .speech-choice { min-height: 44px; } }
-
+    
     /* 工具箱（入口：头部「⋯」菜单）：外壳复用 .api-* 的样式，里面按 tab 分页 */
     #toolbox {
       display: none;
@@ -4006,6 +4028,17 @@ color-scheme: light;
     .qq-hero { padding: 2px 2px 18px; }
     .qq-hero-title { margin: 0 0 6px; font-size: 17px; font-weight: 700; line-height: var(--lh-tight); letter-spacing: -.01em; color: var(--co-text-1); }
     .qq-hero-sub { margin: 0; font-size: 13px; line-height: var(--lh-read); color: var(--co-text-3); }
+    .qq-hero-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+    .qq-hero-row .qq-hero-title { margin: 0; }
+    .qq-online-chip { appearance: none; display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; min-height: 32px; padding: 4px 8px; margin: -4px -8px -4px 0; border: 0; border-radius: 8px; background: transparent; color: var(--co-text-2); font: inherit; font-size: 12px; font-weight: 400; line-height: var(--lh-ui); white-space: nowrap; cursor: pointer; transition: background-color 120ms cubic-bezier(.4,0,.2,1); }
+    .qq-online-chip:hover { background: var(--co-surface); }
+    .qq-online-chip:active { background: var(--co-border); }
+    .qq-online-chip:focus-visible { outline: none; background: var(--co-surface); box-shadow: 0 0 0 3px rgba(10, 125, 67, 0.18); }
+    .qq-online-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--co-text-4); flex-shrink: 0; }
+    .qq-online-chip[data-state="on"] .qq-online-dot { background: var(--co-accent); }
+    .qq-online-chip[data-state="off"] .qq-online-dot { background: var(--co-danger); }
+    @media (pointer: coarse) { .qq-online-chip { min-height: 44px; } }
+    @media (prefers-reduced-motion: reduce) { .qq-online-chip { transition: none; } }
     .qq-card { background: var(--co-canvas); border-radius: 12px; margin-bottom: 12px; overflow: hidden; box-shadow: 0 1px 4px rgba(0, 0, 0, .06); }
     .qq-row { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; padding: 0 16px; box-sizing: border-box; }
     .qq-row + .qq-row::before { content: ''; position: absolute; top: 0; left: 16px; right: 0; height: 1px; background: var(--co-sep); }
@@ -4156,6 +4189,10 @@ color-scheme: light;
     .qq-modal-title { margin: 0 0 10px; font-size: 17px; font-weight: 700; line-height: var(--lh-tight); color: var(--co-text-1); }
     .qq-modal-desc { margin: 0 0 10px; font-size: 13px; line-height: var(--lh-read); color: var(--co-text-2); }
     .qq-modal-desc strong { font-weight: 600; color: var(--co-text-1); font-variant-numeric: tabular-nums; }
+    .qq-online-hint { margin: 12px 0 0; padding: 10px 12px; border-radius: 8px; background: var(--co-surface); color: var(--co-text-2); font-size: 12px; line-height: var(--lh-read); }
+    #qq-online-dialog .qq-modal-card { width: min(360px, 100%); }
+    .qq-online-guide { display: block; width: auto; max-width: 100%; max-height: 220px; margin: 12px auto 0; border: 1px solid var(--co-border); border-radius: 8px; background: #ffffff; box-sizing: border-box; }
+    .qq-online-guide[hidden] { display: none; }
     .qq-modal-actions { display: flex; gap: 8px; margin-top: 16px; }
     .qq-modal-actions button { flex: 1; min-height: 44px; }
     @keyframes qq-sheet-in { from { opacity: 0; transform: translateY(6px) scale(.99); } to { opacity: 1; transform: none; } }
@@ -4312,7 +4349,7 @@ color-scheme: light;
     #reading-start { background: var(--co-accent); border-color: var(--co-accent-text); color: var(--co-canvas); }
     .reading-actions button:disabled { opacity: .5; cursor: wait; }
 
-    /* ── 对话很久没继续 → 收口提醒（7 天到期，全局弹窗每周最多一次）── */
+    /* ── 对话很久没继续 → 收口提醒（满 7 天提醒；再 7 天自动整理；全局弹窗每周最多一次）── */
                 .ib-btn { border:1px solid var(--co-border-strong); background:var(--co-canvas); color:var(--co-text-2); border-radius:8px; padding:4px 10px; font:inherit; font-size:12px; line-height:1.6; cursor:pointer; transition:background 120ms, border-color 120ms; }
     .ib-btn:hover { border-color:var(--co-text-4); }
     .ib-btn:active { background:var(--co-surface); }
@@ -4333,9 +4370,233 @@ color-scheme: light;
     .idle-note { font-size:11px; color:var(--co-text-3); line-height:1.6; margin-top:8px; }
     .idle-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:12px; }
     @media (prefers-reduced-motion: reduce) { .ib-btn, .idle-row { transition:none; } }
-    #usage-dialog { width:min(360px,88vw); padding:18px; color:var(--co-text-1); background:var(--co-surface); border:0; border-radius:12px; line-height:1.65 }
-    #usage-dialog::backdrop { background:rgba(0,0,0,.32) }
-    #usage-dialog p { margin:12px 0 }
+    /* 使用统计弹窗（2026-12）：把“会发送 / 不会发送”排成对账卡，
+       让用户一眼看懂边界；全部走角色色与五套刻度，不再依赖浏览器原生按钮。 */
+    #usage-dialog {
+      width: min(392px, calc(100vw - 24px));
+      max-width: none;
+      max-height: min(88vh, 660px);
+      padding: 0;
+      border: 0;
+      border-radius: 12px;
+      background: var(--co-canvas);
+      color: var(--co-text-1);
+      box-shadow: 0 12px 40px rgba(0, 0, 0, .28);
+      overflow: hidden;
+    }
+    #usage-dialog::backdrop { background: rgba(20, 24, 21, .38); }
+    #usage-dialog:focus { outline: none; }
+    #usage-dialog[open] { animation: usage-dialog-in 260ms cubic-bezier(.4, 0, .2, 1); }
+    @keyframes usage-dialog-in {
+      from { opacity: 0; transform: translateY(8px) scale(.985); }
+      to { opacity: 1; transform: none; }
+    }
+    .usage-card { display: flex; flex-direction: column; max-height: min(88vh, 660px); }
+    .usage-head { display: flex; align-items: flex-start; gap: 12px; padding: 20px 20px 12px; }
+    .usage-mark {
+      flex: none; width: 36px; height: 36px; border-radius: 8px;
+      display: inline-flex; align-items: center; justify-content: center;
+      background: var(--co-accent-soft); color: var(--co-accent-text);
+      box-shadow: inset 0 0 0 1px var(--co-accent-border);
+    }
+    .usage-mark svg { width: 18px; height: 18px; }
+    .usage-head h3 { font-size: 17px; font-weight: 700; line-height: var(--lh-ui); letter-spacing: -.01em; color: var(--co-text-1); }
+    .usage-lead { margin-top: 4px; font-size: 13px; line-height: var(--lh-read); color: var(--co-text-2); }
+    .usage-body { display: flex; flex-direction: column; gap: 12px; padding: 0 20px; overflow-y: auto; }
+    .usage-dest { font-size: 12px; line-height: var(--lh-read); color: var(--co-text-3); overflow-wrap: anywhere; }
+    #usage-recipient {
+      display: inline-block; margin-left: 6px; padding: 2px 6px; border-radius: 4px;
+      background: var(--co-surface); color: var(--co-text-2);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px; line-height: var(--lh-ui);
+    }
+    #usage-recipient:empty { display: none; }
+    .usage-ledger {
+      display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      padding: 12px; border-radius: 8px; background: var(--co-shell);
+      box-shadow: inset 0 0 0 1px var(--co-sep);
+    }
+    .usage-ledger section + section { padding-left: 12px; border-left: 1px solid var(--co-sep); }
+    .usage-ledger h4 { font-size: 11px; font-weight: 600; line-height: var(--lh-tight); letter-spacing: .02em; color: var(--co-accent-text); }
+    .usage-ledger section + section h4 { color: var(--co-text-3); }
+    .usage-ledger ul { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; list-style: none; }
+    .usage-ledger li { position: relative; padding-left: 10px; font-size: 12px; line-height: var(--lh-read); color: var(--co-text-2); }
+    .usage-ledger li::before { content: ""; position: absolute; left: 0; top: .65em; width: 4px; height: 4px; border-radius: 50%; background: var(--co-accent-text); }
+    .usage-ledger section + section li::before { background: var(--co-text-4); }
+    .usage-note { font-size: 11px; line-height: var(--lh-read); color: var(--co-text-3); }
+    #usage-status {
+      position: relative; min-height: 40px; display: flex; align-items: center;
+      padding: 8px 12px 8px 24px; border-radius: 8px;
+      background: var(--co-surface); color: var(--co-text-2);
+      font-size: 12px; line-height: var(--lh-read); font-weight: 400;
+    }
+    #usage-status::before {
+      content: ""; position: absolute; left: 10px; top: 50%; width: 6px; height: 6px;
+      border-radius: 50%; background: var(--co-text-4); transform: translateY(-50%);
+    }
+    #usage-status[data-state="on"] { background: var(--co-accent-soft); color: var(--co-accent-text); }
+    #usage-status[data-state="on"]::before { background: var(--co-accent-text); }
+    #usage-status[data-state="warn"] { background: var(--co-warn-soft); color: var(--co-warn); }
+    #usage-status[data-state="warn"]::before { background: var(--co-warn); }
+    #usage-status[data-state="error"] { background: var(--co-danger-soft); color: var(--co-danger-text); }
+    #usage-status[data-state="error"]::before { background: var(--co-danger); }
+    .usage-foot { display: flex; gap: 8px; padding: 16px 20px 20px; }
+    .usage-foot button {
+      height: 40px; border: 0; border-radius: 8px; font: inherit;
+      font-size: 13px; font-weight: 600; cursor: pointer;
+      transition: background 120ms, color 120ms, box-shadow 120ms, transform 120ms;
+    }
+    .usage-foot button:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    .usage-foot button:active:not(:disabled) { transform: scale(.98); }
+    .usage-return { flex: none; padding: 0 16px; background: var(--co-surface); color: var(--co-text-2); }
+    .usage-return:hover { background: var(--co-border); color: var(--co-text-1); }
+    #usage-toggle { flex: 1; min-width: 0; padding: 0 12px; background: var(--co-accent-text); color: var(--co-canvas); }
+    #usage-toggle:hover:not(:disabled) { background: var(--co-accent-solid-hover); }
+    #usage-toggle[data-on="true"] { background: transparent; color: var(--co-text-2); box-shadow: inset 0 0 0 1px var(--co-border); }
+    #usage-toggle[data-on="true"]:hover:not(:disabled) { background: var(--co-danger-soft); color: var(--co-danger-text); }
+    #usage-toggle:disabled { background: var(--co-surface); color: var(--co-text-5); box-shadow: none; cursor: default; }
+    @media (max-width: 360px) {
+      .usage-head, .usage-body { padding-left: 16px; padding-right: 16px; }
+      .usage-foot { padding: 16px 16px 20px; }
+      .usage-ledger { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+      .usage-ledger section + section { padding-left: 0; padding-top: 10px; border-left: 0; border-top: 1px solid var(--co-sep); }
+    }
+    @media (pointer: coarse) { .usage-foot button { min-height: 44px; } }
+    @media (prefers-reduced-motion: reduce) {
+      #usage-dialog[open] { animation: none; }
+      .usage-foot button { transition: none; }
+    }
+    /* ── 找书（中文书 · 书格古籍 + 古腾堡中文公版书）：输入框旁入口 + 独立面板（2026-12） ──
+       视觉依据：test\scratch\book-finder-apple-mockup.png（用户定稿：「找书」）.
+       入口在无书页的书籍页签，跟「搜索读过的书」并排；找书面板占满无书页这一格。
+       强调色只用于可点操作、选中和状态；结果卡片、版本行全部用中性色和细线分隔。 */
+    .nb-finder-row { display: flex; align-items: stretch; gap: 8px; margin: 0 16px 8px; flex: none; }
+    .nb-finder-row[hidden] { display: none; }
+    .nb-finder-row .nb-search {
+      flex: 1; min-width: 0; margin: 0;
+    }
+    .nb-find-btn {
+      flex: none; height: 36px; padding: 0 10px; border: 0; border-radius: 8px;
+      background: transparent; color: var(--co-accent-text);
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px; font: inherit;
+      font-size: 12px; line-height: var(--lh-ui); font-weight: 600; cursor: pointer;
+      transition: background 120ms cubic-bezier(.4,0,.2,1), transform 120ms cubic-bezier(.4,0,.2,1);
+    }
+    .nb-find-btn svg { width: 16px; height: 16px; flex: none; }
+    .nb-find-btn:hover { background: var(--co-accent-soft); }
+    .nb-find-btn:active { background: var(--co-accent-border); transform: scale(.98); }
+    .nb-find-btn:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    @media (pointer: coarse) { .nb-find-btn { height: 44px; } }
+
+    #book-finder { flex: 1; min-height: 0; overflow-y: auto; background: var(--co-surface); color: var(--co-text-1); }
+    #book-finder[hidden] { display: none; }
+    #book-finder .bf-page { width: 100%; max-width: 640px; margin: 0 auto; padding: 0 16px 20px; }
+    #book-finder .bf-nav { height: 44px; position: relative; display: flex; align-items: center; justify-content: center; }
+    #book-finder .bf-nav-title { margin: 0; color: var(--co-text-1); font-size: 15px; line-height: 20px; font-weight: 600; }
+    #book-finder .bf-back {
+      position: absolute; left: -8px; top: 0; height: 36px; padding: 0 8px 0 4px;
+      display: inline-flex; align-items: center; gap: 2px; border: 0; border-radius: 8px;
+      background: transparent; color: var(--co-accent-text); font: inherit; font-size: 13px;
+      line-height: 18px; font-weight: 500; cursor: pointer; transition: background 120ms;
+    }
+    #book-finder .bf-back svg { width: 16px; height: 16px; flex: none; }
+    #book-finder .bf-back:hover { background: var(--co-surface-2); }
+    #book-finder .bf-back:active { background: var(--co-border); }
+    #book-finder .bf-back:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    #book-finder .bf-search {
+      margin-top: 4px;
+      height: 36px; display: flex; align-items: center; gap: 6px; padding: 0 4px 0 10px;
+      background: var(--co-surface); border: 1px solid transparent; border-radius: 8px;
+      transition: background-color 120ms, border-color 120ms, box-shadow 120ms;
+    }
+    #book-finder .bf-search:focus-within { background: var(--co-canvas); border-color: var(--co-focus); box-shadow: 0 0 0 3px rgba(10,125,67,.18); }
+    #book-finder .bf-search > svg { width: 15px; height: 15px; color: var(--co-text-4); flex: none; }
+    #book-finder .bf-query { flex: 1; min-width: 0; height: 100%; border: 0; outline: none; background: transparent; color: var(--co-text-1); font: inherit; font-size: 13px; line-height: var(--lh-ui); padding: 0; }
+    #book-finder .bf-query::placeholder { color: var(--co-text-4); }
+    #book-finder .bf-clear { flex: none; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; background: rgba(60,60,67,.12); color: var(--co-text-2); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: background 120ms, color 120ms; }
+    #book-finder .bf-clear[hidden] { display: none; }
+    #book-finder .bf-clear:hover { background: rgba(60,60,67,.2); color: var(--co-text-1); }
+    #book-finder .bf-clear:active { background: rgba(60,60,67,.28); }
+    #book-finder .bf-clear:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    #book-finder .bf-clear svg { width: 10px; height: 10px; }
+    #book-finder .bf-search-go {
+      height: 28px; min-width: 44px; padding: 0 10px; border: 0; border-radius: 8px;
+      background: transparent; color: var(--co-accent-text); font: inherit; font-size: 12px;
+      line-height: 16px; font-weight: 600; cursor: pointer; transition: background 120ms;
+    }
+    #book-finder .bf-search-go:hover { background: var(--co-accent-soft); }
+    #book-finder .bf-search-go:active { background: var(--co-accent-border); }
+    #book-finder .bf-search-go:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 1px; }
+    #book-finder .bf-search-go:disabled { opacity: .45; cursor: default; background: transparent; }
+    #book-finder .bf-results { min-height: 1px; }
+    #book-finder .bf-count { margin: 12px 2px 0; color: var(--co-text-3); font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; }
+    #book-finder .bf-list { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+    #book-finder .bf-card { margin-top: 0; background: var(--co-canvas); border-radius: 12px; padding: 12px; box-shadow: 0 1px 3px rgba(0,0,0,.045), 0 0 0 1px rgba(60,60,67,.045); }
+    #book-finder .bf-title { margin: 0; color: var(--co-text-1); font-size: 13px; line-height: var(--lh-ui); font-weight: 600; letter-spacing: -.01em; overflow-wrap: anywhere; }
+    #book-finder .bf-byline { margin-top: 2px; color: var(--co-text-2); font-size: 12px; line-height: var(--lh-ui); overflow-wrap: anywhere; }
+    #book-finder .bf-meta { margin-top: 4px; color: var(--co-text-3); font-size: 11px; line-height: var(--lh-ui); }
+    #book-finder .bf-meta i { padding: 0 4px; color: var(--co-text-3); font-style: normal; }
+    #book-finder .bf-public { margin-top: 2px; color: var(--co-text-3); font-size: 11px; line-height: var(--lh-ui); }
+    #book-finder .bf-divider { height: 1px; margin: 8px 0; background: var(--co-border); opacity: .55; }
+    #book-finder .bf-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    #book-finder .bf-save-to { display: inline-flex; align-items: center; gap: 4px; color: var(--co-text-2); font-size: 12px; line-height: 16px; }
+    #book-finder .bf-save-to svg { width: 14px; height: 14px; flex: none; color: var(--co-text-3); }
+    #book-finder .bf-links { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    #book-finder .bf-download {
+      flex: none; height: 36px; padding: 0 12px; border: 0; border-radius: 8px;
+      background: var(--co-accent-text); color: #fff; display: inline-flex; align-items: center; justify-content: center;
+      gap: 6px; font: inherit; font-size: 12px; line-height: 16px; font-weight: 600;
+      cursor: pointer; transition: background 120ms, transform 120ms; text-decoration: none;
+    }
+    #book-finder .bf-links .bf-download { height: auto; min-height: 36px; padding: 6px 10px; white-space: normal; text-align: left; }
+    #book-finder .bf-download-secondary { background: var(--co-canvas); color: var(--co-accent-text); box-shadow: inset 0 0 0 1px var(--co-accent-border); }
+    #book-finder .bf-download svg { width: 15px; height: 15px; flex: none; }
+    #book-finder .bf-download:hover { background: var(--co-accent-solid-hover); }
+    #book-finder .bf-download-secondary:hover { background: var(--co-accent-soft); }
+    #book-finder .bf-download:active { background: var(--co-accent-solid-hover); transform: scale(.98); }
+    #book-finder .bf-download:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    #book-finder .bf-download:disabled { opacity: .55; cursor: default; transform: none; }
+    #book-finder .bf-message { margin: 8px 0 0; font-size: 12px; line-height: 18px; color: var(--co-text-2); overflow-wrap: anywhere; }
+    #book-finder .bf-message.ok { color: var(--co-accent-text); }
+    #book-finder .bf-message.err { color: var(--co-danger-text); }
+    #book-finder .bf-pager-wrap { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px 0 8px; }
+    #book-finder .bf-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px; }
+    #book-finder .bf-page-btn, #book-finder .bf-page-edge {
+      min-width: 32px; height: 32px; padding: 0 8px; border: 0; border-radius: 8px;
+      background: transparent; color: var(--co-text-2); display: inline-flex; align-items: center; justify-content: center;
+      font: inherit; font-size: 12px; line-height: 16px; font-weight: 600; font-variant-numeric: tabular-nums;
+      cursor: pointer; transition: background-color 120ms, color 120ms;
+    }
+    #book-finder .bf-page-edge { padding: 0; }
+    #book-finder .bf-page-edge svg { width: 15px; height: 15px; }
+    #book-finder .bf-page-btn:hover, #book-finder .bf-page-edge:hover:not(:disabled) { background: var(--co-surface-2); color: var(--co-text-1); }
+    #book-finder .bf-page-btn:active, #book-finder .bf-page-edge:active:not(:disabled) { background: var(--co-border); }
+    #book-finder .bf-page-btn:focus-visible, #book-finder .bf-page-edge:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 1px; }
+    #book-finder .bf-page-btn[aria-current="page"] { background: var(--co-accent-soft); color: var(--co-accent-text); }
+    #book-finder .bf-page-btn:disabled, #book-finder .bf-page-edge:disabled { opacity: .4; cursor: default; }
+    #book-finder .bf-page-btn[aria-current="page"]:disabled { opacity: 1; }
+    #book-finder .bf-page-gap { min-width: 20px; height: 32px; display: inline-flex; align-items: center; justify-content: center; color: var(--co-text-4); font-size: 12px; line-height: 16px; }
+    #book-finder .bf-page-loading { margin: 0; display: inline-flex; align-items: center; gap: 6px; color: var(--co-text-3); font-size: 11px; line-height: 16px; }
+    #book-finder .bf-page-loading .bf-spinner { width: 12px; height: 12px; }
+    #book-finder .bf-page-error { margin: 0; color: var(--co-danger-text); font-size: 12px; line-height: 18px; text-align: center; overflow-wrap: anywhere; }
+    @media (pointer: coarse) {
+      #book-finder .bf-page-btn, #book-finder .bf-page-edge { min-width: 44px; height: 44px; }
+    }
+    #book-finder .bf-empty { padding: 40px 20px 24px; color: var(--co-text-2); text-align: center; font-size: 12px; line-height: var(--lh-ui); }
+    #book-finder .bf-empty > svg { display: block; width: 28px; height: 28px; margin: 0 auto 10px; color: var(--co-text-4); }
+    #book-finder .bf-empty strong { display: block; margin-bottom: 4px; color: var(--co-text-1); font-size: 15px; line-height: 20px; font-weight: 600; }
+    #book-finder .bf-empty-note { display: block; color: var(--co-text-3); font-size: 12px; line-height: 18px; }
+    #book-finder .bf-loading { display: inline-flex; align-items: center; gap: 8px; color: var(--co-text-2); font-size: 12px; line-height: var(--lh-ui); }
+    #book-finder .bf-spinner { width: 14px; height: 14px; flex: none; border: 2px solid var(--co-border); border-top-color: var(--co-accent-text); border-radius: 50%; animation: bf-spin .8s linear infinite; }
+    @keyframes bf-spin { to { transform: rotate(360deg); } }
+    #book-finder .bf-retry { display: inline-flex; align-items: center; min-height: 32px; margin-top: 10px; padding: 4px 12px; border: 0; border-radius: 8px; background: var(--co-surface-2); color: var(--co-accent-text); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; transition: background 120ms; }
+    #book-finder .bf-retry:hover { background: var(--co-accent-soft); }
+    #book-finder .bf-retry:active { background: var(--co-accent-border); }
+#book-finder .bf-retry:focus-visible { outline: 2px solid var(--co-focus); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) {
+      .nb-find-btn, #book-finder .bf-back, #book-finder .bf-search-go, #book-finder .bf-clear, #book-finder .bf-download, #book-finder .bf-retry, #book-finder .bf-page-btn, #book-finder .bf-page-edge { transition: none; }
+      #book-finder .bf-spinner { animation: none; }
+    }
   </style>
   <link rel="stylesheet" href="speech-ui.css">
 </head>
@@ -4348,7 +4609,6 @@ color-scheme: light;
     <symbol id="ico-library" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="5" width="4" height="14" rx="1"/><rect x="10" y="5" width="4" height="14" rx="1"/><path d="M17 5.6 19.6 18.8"/></symbol>
     <symbol id="ico-back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M18.5 12H5.5M11 6.5 5.5 12l5.5 5.5"/></symbol>
     <symbol id="ico-target" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/></symbol>
-    <symbol id="ico-pulse" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12h4l2.5-5 4 10 2.5-5h4"/></symbol>
     <symbol id="ico-rules" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 4.5h8l3 3v12h-11z"/><path d="M9 8.5h3M9 11.5h6M9 14.5h6"/></symbol>
   </defs>
 </svg>
@@ -4373,18 +4633,14 @@ color-scheme: light;
         <button class="fs-btn" id="fs-down" title="减小字号">Ａ−</button>
         <button class="fs-btn" id="fs-up" title="增大字号">Ａ＋</button>
       </div>
-      <div class="mm-item" role="menuitem" tabindex="0" id="mm-api-config" title="配置模型 API（地址 / Key / 模型），保存后立即生效">
-        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-key"></use></svg></span><span class="mm-name">模型 API 配置</span>
+      <div class="mm-item" role="menuitem" tabindex="0" id="mm-api-config" title="模型配置（地址 / Key / 模型），保存后立即生效">
+        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-key"></use></svg></span><span class="mm-name">模型配置</span>
         <span class="mm-desc" id="mm-api-desc">读取中…</span>
       </div>
-      <div class="mm-item" role="menuitem" tabindex="0" id="mm-usage">
-        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-pulse"></use></svg></span>
-        <span class="mm-name">使用统计</span><span class="mm-desc" id="mm-usage-desc">已关闭</span>
-      </div>
-      <!-- PDF 阅读器入口 2026-12 从「⋯」菜单移除（用户要求）：菜单只留设置/工具类入口。
-           阅读器仍可从托盘双击、无书界面底部的「打开 PDF →」打开。 -->
+      <!-- 阅读器入口 2026-12 从「⋯」菜单移除（用户要求）：菜单只留设置/工具类入口。
+            阅读器仍可从托盘双击、无书界面底部的「打开电子书 →」打开。 -->
       <div class="mm-item" role="menuitem" tabindex="0" id="mm-toolbox">
-        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-tool"></use></svg></span><span class="mm-name">工具箱</span>
+        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-tool"></use></svg></span><span class="mm-name">拓展功能与快捷键</span>
 
       </div>
       <!-- 相处规则（2026-12）：把原先藏在斜杠菜单里的 /相处 提到「⋯」菜单，行为一致——
@@ -4396,7 +4652,7 @@ color-scheme: light;
 
       </div>
       <!-- 收口进知识库（2026-12）：一场对话只用一次的动作，不常驻界面——放「⋯」菜单。
-           不点也没关系：这场对话超过 7 天没继续，系统会提醒；再拖 7 天自动整理。 -->
+           不点也没关系：超过 7 天没继续会提醒，满 14 天自动整理；弹窗里每行写明还剩几天。 -->
       <div class="mm-item" role="menuitem" tabindex="0" id="mm-consolidate" title="把读书讨论整理进知识库">
         <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-target"></use></svg></span><span class="mm-name">归档对话知识点</span>
         <span class="mm-desc" id="mm-consolidate-desc">整理读书讨论</span>
@@ -4409,11 +4665,10 @@ color-scheme: light;
         <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-back"></use></svg></span><span class="mm-name">停止手动选书</span>
 
       </div>
-      <!-- 会意图引导（2026-10-20；10-21 扩成完整三步）：正式出现只有一次（第一个知识点诞生时）。
-           这里点一下就走**完整流程**：照 ◎ → 打开图并落到那个点 → 讲什么叫命中。
-           它不写"看过"标记，所以点多少次都不影响以后自动出现。 -->
-      <div class="mm-item" role="menuitem" tabindex="0" id="mm-graph-coach" title="走一遍完整引导（三步）：会意图入口、节点详情、命中怎么发生">
-        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-target"></use></svg></span><span class="mm-name">会意图引导</span>
+      <!-- 使用教程（2026-12-27）：帮助页托管在官网，点开新标签打开。
+           取代原来的「会意图引导」——会意图已经写进教程页面，不再需要应用内引导。 -->
+      <div class="mm-item" role="menuitem" tabindex="0" id="mm-help" title="打开 CoRead 使用教程（新标签页）">
+        <span class="mm-ico" aria-hidden="true"><svg><use href="#ico-book"></use></svg></span><span class="mm-name">使用教程</span>
 
       </div>
       <!-- 自检入口 2026-12 从「⋯」菜单移除（用户要求）；selfcheck.html 本身仍在。 -->
@@ -4454,13 +4709,12 @@ color-scheme: light;
   <!-- 无书默认界面（2026-10；2026-11 改版）：读书模式未检测到阅读书籍时显示，替代
        "残留上一本书内容"的旧行为。
        改版要点（用户要求）：**已读书籍直接列在这里**，不再需要先点「从已读书籍中选择」
-       再进弹窗；顶部那段文案缩成一张状态卡，回答"为什么是空的 / 怎么让它自动跟过来"，
-       书单自己带一行小标题。
-       结构：页签行（.nb-tabbar）→ 状态卡（.nb-head）→ 书单区（.nb-books，自己滚）→
+       再进弹窗；书单自己带一行小标题。
+       结构：页签行（.nb-tabbar）→ 书单区（.nb-books，自己滚）→
        网页阅读源卡片（AI-021，常驻底部）。显示 / 隐藏与书单渲染见
        sidebar.js renderNoBookView / renderNoBookList。 -->
   <div id="no-book-view" hidden>
-    <!-- 两枚图标各写一遍：状态卡 / 空态（sidebar.js 的消息里）都用 <use> 引
+    <!-- 两枚图标各写一遍：空态（sidebar.js 的消息里）都用 <use> 引
          · nb-book-glyph —— 书本，讲"书"的地方用
          · nb-video-glyph —— 电视 + 播放三角，讲"视频"的地方用（以前视频空态借的是书本图标，
            图标和内容说的是两件事） -->
@@ -4477,8 +4731,7 @@ color-scheme: light;
         <path d="M10.4 9.3 15.2 12l-4.8 2.7z" fill="currentColor" stroke="none"/>
       </symbol>
     </svg>
-    <!-- 页签行是这一页的**第一行**：必须钉在内容之上，不能排到 .nb-head 后面去
-         （2026-12 修：原先排在状态卡之后，视频页签一藏状态卡，页签就跟着上移了） -->
+    <!-- 页签行是这一页的**第一行**：必须钉在内容之上 -->
     <div class="nb-tabbar">
       <!-- 书籍 / 视频两个页签（2026-12）：视频一天可能几十个，和"读三周的一本书"
            不是同一种东西，混在一个列表里会被冲垮。视频页签先给空态，代读接入后再填。 -->
@@ -4487,15 +4740,6 @@ color-scheme: light;
         <button type="button" class="nb-tab" data-tab="video" role="tab" aria-selected="false">代读</button>
       </div>
       <span class="nb-count" id="nb-books-count" hidden></span>
-    </div>
-    <div class="nb-head">
-      <span class="nb-badge"><svg><use href="#nb-book-glyph"></use></svg></span>
-      <div class="nb-head-text">
-        <!-- 文案是静态的：这张卡只在书籍页签出现（视频页签整张让位给居中空态），
-             没有任何代码改它的字，所以不留 id。 -->
-        <div class="nb-title">未检测到正在阅读的书籍</div>
-        <div class="nb-desc">打开微信读书中的书籍后自动同步该书讨论<br>已读过的书，点开可翻看以前的讨论</div>
-      </div>
     </div>
     <div class="nb-books">
       <!-- 视频搜索框放**最上面**（2026-12 用户要求）：这一格是"我读过的视频"的检索，
@@ -4516,8 +4760,15 @@ color-scheme: light;
       <!-- 代读过的视频（2026-12）：按视频一场对话，标题取视频标题；点一行 = 打开最近那份
            代读结果。这一格替代原先的「还没有代读过视频」在**读过之后**继续骗人。 -->
       <div id="nb-video-list" hidden></div>
-      <!-- 搜索框只在书多时出现（sidebar.js renderNoBookList 按数量显示） -->
-      <input type="text" id="nb-search" class="nb-search" dir="ltr" placeholder="搜索书名…" hidden>
+      <!-- 搜书框只在书多时出现（sidebar.js renderNoBookList 按数量显示）；「找书」入口始终在旁边。
+           两个不同的动作：搜索读过的书 / 找中文书（书格古籍 + 古腾堡中文公版书）。设计稿见 test\scratch\book-finder-apple-mockup.png。 -->
+      <div class="nb-finder-row" id="nb-finder-row">
+        <input type="text" id="nb-search" class="nb-search" dir="ltr" placeholder="搜索读过的书…" hidden>
+        <button type="button" class="nb-find-btn" id="nb-find-btn" title="找书：苦瓜书盘、Z-Library">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 5.3A2.3 2.3 0 0 1 6.8 3H19v15.5H6.8a2.3 2.3 0 0 0-2.3 2.3z"/><path d="M4.5 5.3v15.5"/><path d="M12 7.4v6M9 10.4h6"/></svg>
+          <span>找书</span>
+        </button>
+      </div>
       <div class="nb-list" id="nb-list"></div>
       <div class="nb-msg" id="nb-empty" hidden></div>
     </div>
@@ -4533,31 +4784,44 @@ color-scheme: light;
       <div class="nb-web-desc">将当前页面加入一本书后，在本页选中文字即可划线共读。</div>
       <button class="nb-web-act" id="nb-bind-btn" title="将当前页面加入一本书">加入一本书</button>
     </div>
-    <!-- PDF 阅读器常驻条（2026-11）：无书时**取代输入框那一格**（见 sidebar.js 的
-         renderNoBookView，两者互斥）。
+    <!-- 阅读器常驻条（2026-11 加；2026-12 起是主要的阅读入口）：无书时**取代输入框那一格**
+        （见 sidebar.js 的 renderNoBookView，两者互斥）。
 
-        文案按**产品定位**定（2026-11 用户明确）：PDF 的默认路径是**传进微信读书**读
-         （排版好、能划线共读），本地阅读器留给两类情况——
-          ① **外文 PDF**：微读的转版对版式复杂的外文书最不友好，翻译体验也差，
-             而我们这边是"划词就译 + 译文按段落锚定在原文上"；
-          ② 中文 PDF 里**微读转不了 / 转成电子书会错版**的（扫描件最典型）。
-        所以这条说的是**判断**（"外文 → 用这里"），不是功能描述：读者一眼就知道
-        自己属不属于这个场景。
+        2026-12 用户定调：这里已经是**主要的阅读入口**，而且阅读器不只读 PDF，还支持 EPUB、MOBI。
+        文案跟着定位走：
+          · 左边说场景——"本地电子书，在这里读"，平实说明这一格是干什么的，
+            不再把自己框成"外文 PDF 的备选路线"，也不写成口号（"读书，从这里开始"被打回过）；
+          · 按钮说动作——「打开电子书 →」，与阅读器顶栏的「打开电子书」同一个叫法。
+            点了弹出来的是选文件对话框（PDF / EPUB / MOBI 都收），再喊"打开 PDF"已经不准确。
 
-        ⚠️ 这一格的字被用户打回过三次，教训留在这儿，别再往回走：
-          ① "也可以直接读本地 PDF" —— 陈述功能，看完不知道该干什么；
-          ② "PDF 也能直接打开" —— **没有主语**：谁能打开？打开什么？"也能"是比什么也能？
-          ③ "本地 PDF 也能读" —— 补上了主语，但**没说什么时候该用**，等于没说；
-        三次同源：想在一条窄栏里同时说完"是什么 + 定位 + 约束"，就成了必须解码的句子。
-        现在只留**一个场景**（外文）——那是最强的那个；中文书的兜底场景不塞进这七个字，
-        留给阅读器空态去讲。
-
-        按钮写「打开 PDF →」而不是「打开阅读器 →」：点了弹出来的是**选文件**对话框，
-        而本地 PDF 是它唯一能选的东西（书库里的书要进阅读器里再点「书库」）。 -->
+        历史（别再走回去）：2026-11 那一版是"外文 PDF，用这里读" /「打开 PDF →」，
+        对应的是"PDF 默认传进微读、本地阅读器只做兜底"的旧定位；定位变了，话也跟着变。
+        更早那几次被打回的共同毛病仍然成立：窄栏里只写一句人话——谁、该干什么，别写成功能清单。 -->
     <div id="nb-reader-bar" hidden>
-      <span class="nb-reader-txt">外文 PDF，用这里读</span>
+      <span class="nb-reader-txt">本地电子书，在这里读</span>
       <button class="nb-reader-btn" id="nb-reader-btn" type="button"
-              title="CoRead 阅读器：划词就译、译文按段落锚在原文上（微读传不上去的那种 PDF 也能读）">打开 PDF →</button>
+              title="用 CoRead 阅读器打开电子书（PDF、EPUB、MOBI）：划词就译，译文按段落锚在原文上">打开电子书 →</button>
+    </div>
+  </div>
+
+  <!-- 找书（2026-12 用户定调）：只保留苦瓜书盘 + Z-Library 两个内置源。
+       苹果式克制：只留导航、搜索框、结果，不堆说明文字、书源管理、外链购买入口。 -->
+  <div id="book-finder" hidden>
+    <div class="bf-page">
+      <div class="bf-nav">
+        <button type="button" class="bf-back" id="bf-back" title="返回书籍" aria-label="返回书籍">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></svg>
+          <span>书籍</span>
+        </button>
+        <h2 class="bf-nav-title" id="bf-title">找书</h2>
+      </div>
+      <form class="bf-search" id="bf-form" role="search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m15.6 15.6 4.2 4.2"/></svg>
+        <input type="text" id="bf-query" class="bf-query" dir="ltr" maxlength="120" autocomplete="off" spellcheck="false" placeholder="书名或作者" aria-label="书名或作者">
+        <button type="button" class="bf-clear" id="bf-clear" title="清除" aria-label="清除搜索" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M7 7l10 10M17 7 7 17"/></svg></button>
+        <button type="submit" class="bf-search-go" id="bf-search-go">搜索</button>
+      </form>
+      <div class="bf-results" id="bf-results" role="region" aria-label="找书结果"></div>
     </div>
   </div>
 
@@ -4584,27 +4848,6 @@ color-scheme: light;
     <!-- 归档/收口不再常驻在这里：一场只用一次的动作收进右上角「⋯」菜单的「收口进知识库」。 -->
   </div>
   <!-- 很久没继续的对话：只在"已到期"时出现的一次性提示（不是常驻按钮） -->
-
-  <!-- 会意图引导（2026-10-20）：教程 PDF 里不讲会意图（用户定调），所以这段由程序在
-       **恰当的时机**给——用户第一个知识点节点自然产生的那一刻（sidebar.js 的
-       maybeCoachFirstNode）。讲两件事：① 这个点是什么、去哪儿看；② 以后怎么在会话里
-       用它（节点命中）。只出现一次，看过写 graphCoachSeen；⋯ 菜单里有「重看会意图引导」。 -->
-  <div id="coach-card" hidden>
-    <div class="cc-head">
-      <span class="cc-badge">◎</span>
-      <span class="cc-title">第一个知识点出来了</span>
-      <button class="cc-close" id="cc-close" title="知道了，不再提示">✕</button>
-    </div>
-    <div class="cc-body">
-      <p>上一场讨论已收口为一个知识点。打开会意图即定位到它。</p>
-      <p><b>怎么用：</b>说清是哪个说法——「之前聊过的『授权是自下而上的』，跟这个是一回事吗？」</p>
-      <p class="cc-preview-note" hidden><b>预览：</b>图里还没有点，打开后不会圈出任何点。</p>
-    </div>
-    <div class="cc-acts">
-      <button class="cc-btn cc-primary" id="cc-open">打开看看</button>
-      <button class="cc-btn" id="cc-later">知道了</button>
-    </div>
-  </div>
 
   <div id="msgs">
     <!-- 会话开场（2026-11）：这场对话还没有任何气泡时落在这里，内容由 sidebar.js
@@ -4769,9 +5012,9 @@ color-scheme: light;
   <div id="idle-overlay" role="dialog" aria-modal="true" aria-labelledby="idle-title">
     <div class="idle-box">
       <div class="idle-title" id="idle-title">这几场对话很久没继续了</div>
-      <div class="idle-desc" id="idle-desc">超过 7 天没再打开的对话，系统会把里面聊过的内容整理成知识点存进知识库，以后提问时还能用上，不会白白忘掉。到时会先问你；一直没人管，才会自动整理。正在聊的对话不会动。你也可以现在就整理。</div>
+      <div class="idle-desc" id="idle-desc">超过 7 天没再打开的对话会提醒你；满 14 天会把里面聊过的内容整理成知识点存进知识库。正在聊的对话不会动。也可以现在手动整理。</div>
       <div class="idle-list" id="idle-list"></div>
-      <div class="idle-note" id="idle-note">不用手动收口：只有很久没用的对话才会自动整理。</div>
+      <div class="idle-note" id="idle-note">正在聊的对话不会动；每行都写明还剩几天自动整理。</div>
       <div class="idle-actions">
         <button class="fa-btn" id="idle-later" type="button">先放着</button>
         <button class="fa-btn fa-ok" id="idle-ok" type="button">现在整理</button>
@@ -4806,28 +5049,26 @@ color-scheme: light;
     </div>
   </div>
 
-  <!-- 模型 API 配置弹窗（2026-10）：入口 = 头部「⋯」菜单的「🔑 模型 API 配置」；
+  <!-- 模型配置弹窗（2026-10）：入口 = 头部「⋯」菜单的「🔑 模型配置」；
        当前未配置 API 时打开插件自动弹出（sidebar.js checkApiConfigOnOpen）。
        三项都是普通输入框（地址 / Key / 模型），保存 → POST /api-config → agent 立即生效 -->
   <div id="api-config">
     <div class="api-panel">
       <div class="api-head">
-        <span class="api-title">模型 API 配置</span>
+        <span class="api-title">模型配置</span>
         <button class="api-close" id="api-close-btn" title="关闭">✕</button>
       </div>
       <div class="api-tabs" id="api-tabs" role="tablist" aria-label="配置类别">
         <button type="button" class="api-tab" id="api-chat-tab" role="tab" aria-label="对话模型" title="对话模型" aria-selected="true" aria-controls="api-chat-page">对话</button>
-        <button type="button" class="api-tab" id="api-vision-tab" role="tab" aria-label="翻译与识图" title="翻译与识图" aria-selected="false" aria-controls="api-vision-page" tabindex="-1">翻译</button>
+        <button type="button" class="api-tab" id="api-vision-tab" role="tab" aria-label="识图模型" title="识图模型" aria-selected="false" aria-controls="api-vision-page" tabindex="-1">识图</button>
+        <button type="button" class="api-tab" id="api-speech-tab" role="tab" aria-label="语音识别模型" title="语音识别模型" aria-selected="false" aria-controls="api-speech-page" tabindex="-1">语音识别</button>
+        <button type="button" class="api-tab" id="api-tts-tab" role="tab" aria-label="语音合成模型" title="语音合成模型" aria-selected="false" aria-controls="api-tts-page" tabindex="-1">语音合成</button>
         <button type="button" class="api-tab" id="api-embedding-tab" role="tab" aria-label="向量模型" title="向量模型" aria-selected="false" aria-controls="api-embedding-page" tabindex="-1">向量</button>
-        <button type="button" class="api-tab" id="api-speech-tab" role="tab" aria-label="语音识别" title="语音识别" aria-selected="false" aria-controls="api-speech-page" tabindex="-1">识别</button>
-        <button type="button" class="api-tab" id="api-tts-tab" role="tab" aria-label="语音合成" title="语音合成" aria-selected="false" aria-controls="api-tts-page" tabindex="-1">朗读</button>
       </div>
       <section id="api-chat-page" role="tabpanel" aria-labelledby="api-chat-tab">
       <div class="api-body">
-        <div class="api-hint">填写服务地址、Key 和模型名。保存后立即生效。</div>
-        <div class="api-first" id="api-first" hidden>先完成模型配置，才能开始共读。
-          <button type="button" id="usage-intro" class="voice-link" hidden>使用统计设置（可选）</button>
-        </div>
+        <p class="api-scope">用于共读对话、自由对话、代读和划词翻译。</p>
+        <div class="api-first" id="api-first" hidden>先完成模型配置，才能开始共读。</div>
         <div class="api-src" id="api-src" hidden>当前配置来自 agent/.env，在此保存后以插件配置为准。</div>
         <div class="api-field">
           <label class="api-label" for="api-base">API 地址</label>
@@ -4850,6 +5091,12 @@ color-scheme: light;
           <input type="text" class="api-input" id="api-model" dir="ltr" placeholder="deepseek-flash" autocomplete="off" spellcheck="false">
         </div>
         <div class="api-err" id="api-err"></div>
+        <details id="privacy-settings" class="api-field">
+          <summary>隐私设置</summary>
+          <button type="button" class="voice-link" id="usage-open" aria-haspopup="dialog" aria-controls="usage-dialog">
+            使用统计<span id="usage-desc">读取中…</span>
+          </button>
+        </details>
         <!-- 预设清单（2026-10-21）：候选值**只写在这里**，extension/api-presets.js 从 DOM 读，
              不另存一份表 —— 两处各存一份迟早会分叉（改了这里忘了那里，下拉里出现的值保存后跑不通）。
              加一家服务商 = 在下面各加一行 <option>：
@@ -4875,11 +5122,16 @@ color-scheme: light;
       </section>
       <section id="api-tts-page" role="tabpanel" aria-labelledby="api-tts-tab" hidden>
         <div class="api-body">
+          <p class="api-scope">用于朗读回复和 QQ 语音回复。</p>
           <fieldset class="segmented model-source" id="tts-source" aria-label="朗读服务来源">
             <label class="segmented-option"><input type="radio" name="tts-source" id="tts-follow" value="chat"><span>跟随对话模型</span></label>
             <label class="segmented-option"><input type="radio" name="tts-source" id="tts-independent" value="custom" checked><span>单独设置</span></label>
           </fieldset>
           <p class="tts-caption" id="tts-source-note" role="status" hidden>本机程序尚未支持保存跟随设置。请重启 CoRead 后重新打开此页。</p>
+          <div class="speech-capability-row" id="tts-capability-row" hidden>
+            <span class="speech-capability" id="tts-capability" role="status"></span>
+            <button type="button" class="voice-link" id="tts-capability-recheck">重新检测</button>
+          </div>
           <div id="tts-linked" hidden>
             <div class="tts-group">
               <div class="tts-row"><span>服务</span><span id="tts-linked-host"></span></div>
@@ -4921,6 +5173,19 @@ color-scheme: light;
               </div>
             </details>
           </div>
+          <div class="tts-speed">
+            <p class="voice-label" id="tts-speed-label">语速</p>
+            <fieldset id="tts-speed-choice" class="segmented" aria-labelledby="tts-speed-label">
+              <label class="segmented-option"><input type="radio" name="tts-speed" value="0.75"><span>0.75×</span></label>
+              <label class="segmented-option"><input type="radio" name="tts-speed" value="1" checked><span>1×</span></label>
+              <label class="segmented-option"><input type="radio" name="tts-speed" value="1.25"><span>1.25×</span></label>
+              <label class="segmented-option"><input type="radio" name="tts-speed" value="1.5"><span>1.5×</span></label>
+            </fieldset>
+            <div class="voice-actions">
+              <button type="button" class="voice-button" id="tts-test">试听</button>
+              <span class="voice-test-status" id="tts-test-status" role="status"></span>
+            </div>
+          </div>
           <details id="tts-advanced">
             <summary>高级设置</summary>
             <label class="api-key-clear" id="tts-key-clear-wrap" hidden><input type="checkbox" id="tts-key-clear">清除已存密钥</label>
@@ -4939,7 +5204,6 @@ color-scheme: light;
         </div>
         <div class="api-actions">
           <button class="api-cancel" id="tts-cancel-btn">取消</button>
-          <button class="api-cancel" id="tts-preview-btn">保存并试听</button>
           <button class="api-save" id="tts-save-btn">保存</button>
         </div>
       </section>
@@ -4947,11 +5211,16 @@ color-scheme: light;
            三项都留空 = 沿用对话模型；填哪项覆盖哪项，语义与旧覆盖项完全一致。 -->
       <section id="api-vision-page" role="tabpanel" aria-labelledby="api-vision-tab" hidden>
         <div class="api-body">
-          <fieldset class="segmented model-source" id="vision-source" aria-label="翻译与识图服务来源">
+          <p class="api-scope">用于框选翻译、框选识别和图片文字识别。</p>
+          <fieldset class="segmented model-source" id="vision-source" aria-label="识图模型服务来源">
             <label class="segmented-option"><input type="radio" name="vision-source" id="vision-follow" value="chat"><span>跟随对话模型</span></label>
             <label class="segmented-option"><input type="radio" name="vision-source" id="vision-independent" value="custom" checked><span>单独设置</span></label>
           </fieldset>
           <p class="tts-caption" id="vision-source-note" role="status" hidden>本机程序尚未支持保存跟随设置。请重启 CoRead 后重新打开此页。</p>
+          <div class="speech-capability-row" id="vision-capability-row" hidden>
+            <span class="speech-capability" id="vision-capability" role="status"></span>
+            <button type="button" class="voice-link" id="vision-capability-recheck">重新检测</button>
+          </div>
           <div id="vision-linked" hidden>
             <div class="tts-group">
               <div class="tts-row"><span>服务</span><span id="vision-linked-host"></span></div>
@@ -4989,6 +5258,7 @@ color-scheme: light;
         </div>
       </section>
       <section class="api-embedding" id="api-embedding-page" role="tabpanel" aria-labelledby="api-embedding-tab" hidden>
+        <p class="api-scope">用于个人数据库：在本机找回旧讨论。</p>
         <div class="api-embedding-head">
           <span class="api-embedding-status" id="api-embedding-status" role="status"></span>
           <button type="button" class="api-embedding-refresh" id="api-embedding-refresh">刷新状态</button>
@@ -5000,31 +5270,70 @@ color-scheme: light;
           <div id="api-embedding-size-row" hidden><dt>模型文件</dt><dd id="api-embedding-size"></dd></div>
           <div><dt>匹配方式</dt><dd id="api-embedding-rule"></dd></div>
         </dl>
-        <p class="api-embedding-description">用来查找相关的旧讨论，匹配在本机完成。</p>
       </section>
       <section id="api-speech-page" role="tabpanel" aria-labelledby="api-speech-tab" hidden>
         <div class="api-body">
-          <p class="speech-intro">语音输入和视频转写会使用这里选定的方式。</p>
-          <fieldset id="speech-provider-choice" class="speech-choices" aria-label="语音识别方式">
-            <label class="speech-choice">
-              <input type="radio" name="speech-provider" value="deepseek" checked>
-              <span><strong>云端识别</strong><small id="speech-api-summary">使用对话模型的 API。音频会发送到服务商，并按时长计费。</small></span>
-            </label>
-            <label class="speech-choice">
-              <input type="radio" name="speech-provider" value="local">
-              <span><strong>本机识别</strong><small id="speech-local-summary">音频留在本机，不产生 API 费用。</small>
-                <span class="speech-local-status" id="speech-local-status" role="status"></span>
-                <progress id="speech-download-progress" aria-label="模型下载进度" hidden></progress>
-                <span class="speech-actions">
-                  <button type="button" class="voice-button" id="speech-download">下载模型 · 241 MB</button>
-                  <button type="button" class="voice-button" id="speech-remove" hidden>卸载模型</button>
-                  <button type="button" class="voice-button" id="speech-local-recheck">重新检测</button>
-                </span>
-              </span>
-            </label>
+          <p class="api-scope">用于语音输入和视频转写。</p>
+          <fieldset id="speech-provider-choice" class="segmented model-source" aria-label="语音识别方式">
+            <label class="segmented-option"><input type="radio" name="speech-provider" value="deepseek" checked><span>使用对话模型</span></label>
+            <label class="segmented-option"><input type="radio" name="speech-provider" value="local"><span>本机模型</span></label>
+            <label class="segmented-option"><input type="radio" name="speech-provider" value="custom"><span>其他 API</span></label>
           </fieldset>
+          <div id="speech-follow-panel">
+            <p class="speech-intro" id="speech-api-summary">沿用对话模型的地址和 Key，调用同一服务商的语音识别接口。</p>
+            <div id="speech-follow-status-row" class="speech-capability-row">
+              <span class="speech-capability" id="speech-follow-capability" role="status"></span>
+              <button type="button" class="voice-link" id="speech-capability-recheck">重新检测</button>
+            </div>
+          </div>
+          <div id="speech-local-panel" hidden>
+            <p class="speech-intro" id="speech-local-summary">音频留在本机，不产生 API 费用。</p>
+            <span class="speech-local-status" id="speech-local-status" role="status"></span>
+            <progress id="speech-download-progress" aria-label="模型下载进度" hidden></progress>
+            <span class="speech-actions">
+              <button type="button" class="voice-button" id="speech-download">下载模型 · 241 MB</button>
+              <button type="button" class="voice-button" id="speech-remove" hidden>卸载模型</button>
+              <button type="button" class="voice-button" id="speech-local-recheck">重新检测</button>
+            </span>
+          </div>
           <p class="voice-status" id="speech-api-status" role="status"></p>
           <button type="button" class="voice-link" id="speech-open-chat" hidden>去对话模型配置 API</button>
+          <div id="speech-remote-settings">
+            <div id="speech-custom-fields" hidden>
+              <div class="tts-group">
+                <div class="tts-row">
+                  <label class="api-label" for="speech-custom-base">地址</label>
+                  <input type="text" class="api-input" id="speech-custom-base" dir="ltr" placeholder="https://…" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="tts-row">
+                  <label class="api-label" for="speech-custom-key">Key</label>
+                  <input type="text" class="api-input" id="speech-custom-key" dir="ltr" placeholder="该服务的 API Key" autocomplete="off" autocapitalize="off" spellcheck="false">
+                  <label class="api-key-clear" id="speech-custom-key-clear-wrap" hidden><input type="checkbox" id="speech-custom-key-clear">清除已保存的 Key</label>
+                </div>
+              </div>
+            </div>
+            <div class="tts-group">
+              <div class="tts-row">
+                <label class="api-label" for="speech-protocol">接口类型</label>
+                <select class="api-input" id="speech-protocol">
+                  <option value="auto">自动识别</option>
+                  <option value="deepseek">DeepSeek 语音接口</option>
+                  <option value="openai">OpenAI 兼容语音接口</option>
+                  <option value="custom">自定义请求模板</option>
+                </select>
+              </div>
+              <div class="tts-row" id="speech-model-row">
+                <label class="api-label" for="speech-model">识别模型</label>
+                <input type="text" class="api-input" id="speech-model" dir="ltr" placeholder="如 whisper-1" aria-label="语音识别模型" autocomplete="off" spellcheck="false">
+              </div>
+            </div>
+            <p class="tts-caption" id="speech-protocol-hint">自动：DeepSeek 官方地址走它自己的语音接口，其余按 OpenAI 兼容接口试；认不出请手动选。</p>
+            <div id="speech-template-row" hidden>
+              <label class="api-label" for="speech-template">自定义请求模板</label>
+              <textarea class="api-input" id="speech-template" rows="8" spellcheck="false"></textarea>
+              <div class="api-hint">JSON：path 填追加到地址后的路径（或完整 http(s) 地址），headers 里的密钥用 {{key}}，body 里用 {{audio}} 引用音频（base64 WAV）、{{model}} 引用模型名；field 指定返回文字在 JSON 里的位置。</div>
+            </div>
+          </div>
         </div>
         <div class="api-actions">
           <button type="button" class="api-cancel" id="speech-cancel-btn">取消</button>
@@ -5037,7 +5346,7 @@ color-scheme: light;
   <!-- 工具箱（入口：头部「⋯」菜单与代读页底部）：按 tab 分页。
        加新工具 = 在 #tb-tabs 里加一个 data-tab 按钮 + 在 .tb-body 里加一个同名的 .tb-page，
        切换逻辑在 sidebar.js 里是通用的，不用改代码。
-       2026-12 整理：翻译 / 识图的模型配置已搬进「模型 API 配置 → 翻译与识图」，
+       2026-12 整理：翻译 / 识图的模型配置已搬进「模型配置 → 识图」，
        工具箱里的翻译页只留「要不要用、怎么用」的偏好（开关、动作、快捷键、译文记录）。
 
        ⚠️ 2026-11：**PDF 阅读器从这里移走了**（原本它是第二个 tab）。理由不是"藏得深"
@@ -5049,47 +5358,17 @@ color-scheme: light;
   <div id="toolbox" role="dialog" aria-labelledby="tb-title" data-guide-pin>
     <div class="api-panel tb-panel">
       <div class="api-head">
-        <span class="api-title" id="tb-title">工具箱</span>
+        <span class="api-title" id="tb-title">拓展功能与快捷键</span>
         <button class="api-close" id="tb-close-btn" title="关闭">✕</button>
       </div>
       <div class="tb-tabs" id="tb-tabs">
-        <!-- 2026-12-19 按产品重要度排序：先讲 CoRead 独有的「代读 + 随身续聊」，
-             再放通用能力（翻译 / 语音输入），最后才是设置一次就不再动的快捷键。
-             默认选中第一项「自动代读」。 -->
-        <button class="tb-tab on" data-tab="reading" aria-pressed="true">自动代读</button>
-        <button class="tb-tab" data-tab="qq" aria-pressed="false">随身共读</button>
-        <button class="tb-tab" data-tab="translate" aria-pressed="false">翻译</button>
-        <button class="tb-tab" data-tab="voice" aria-pressed="false">语音输入</button>
+        <!-- 2026-12-27 用户定：随身共读放第一并默认选中；翻译、语音输入两个页签去掉。
+             朗读语速在「模型配置 → 语音合成」；这里只剩扩展功能与快捷键。 -->
+        <button class="tb-tab on" data-tab="qq" aria-pressed="true">随身共读</button>
+        <button class="tb-tab" data-tab="reading" aria-pressed="false">自动代读</button>
         <button class="tb-tab" data-tab="shortcuts" aria-pressed="false">快捷键</button>
       </div>
       <div class="tb-body">
-        <div class="tb-page" data-page="translate">
-          <div class="tr-enable-row">
-            <span class="tr-enable-label">启用翻译</span>
-            <button class="mode-switch on" id="tr-enable" role="switch" aria-checked="true"
-                    title="关闭后，Alt+S / Alt+T 与下方按钮均停用">
-              <span class="ms-state" id="tr-enable-off">禁用</span>
-              <span class="ms-track"><span class="ms-thumb"></span></span>
-              <span class="ms-state act" id="tr-enable-on">启用</span>
-            </button>
-          </div>
-          <div class="api-hint">框选屏幕区域，或按快捷键翻译选中的文字。</div>
-          <button class="tr-act" id="tr-region-btn">框选翻译<span class="tr-key" id="tr-key-region">Alt+S</span></button>
-          <button class="tr-act" id="tr-selection-btn">划词翻译<span class="tr-key" id="tr-key-selection">Alt+T</span></button>
-          <!-- 最近一次翻译的诊断：放在动作按钮正下方，不用滚动就能看到 -->
-          <div class="tr-diag" id="tr-diag" hidden></div>
-          <div class="tr-row">
-            <span class="tr-label">本页译文记录</span>
-            <span class="tr-record">
-              <button class="tr-link" id="tr-restore-btn">贴回页面<span id="tr-record-count"></span></button>
-              <button class="tr-link" id="tr-clear-btn">清除</button>
-            </span>
-          </div>
-          <div class="api-err" id="tr-err"></div>
-          <div class="tr-actions">
-            <button id="tr-test-btn">测试连接</button>
-          </div>
-        </div>
         <div class="tb-page" data-page="reading" id="nb-favorite-binding" hidden>
           <section class="nb-platform-accounts" id="nb-platform-accounts" aria-label="平台账号">
             <div class="nb-platform-heading">
@@ -5186,49 +5465,6 @@ color-scheme: light;
             <p class="nb-favorite-hint" id="nb-favorite-auto-error" role="alert" hidden></p>
           </div>
         </div>
-        <div class="tb-page" data-page="voice" hidden>
-          <section class="voice-section">
-            <div class="tr-enable-row">
-              <span class="tr-enable-label">懒人模式</span>
-              <button class="mode-switch" id="voice-lazy" role="switch" aria-checked="false"
-                      title="开启后自动发送识别结果并朗读回答；关闭时文字只进输入框">
-                <span class="ms-state" id="voice-lazy-off">关</span>
-                <span class="ms-track"><span class="ms-thumb"></span></span>
-                <span class="ms-state act" id="voice-lazy-on">开</span>
-              </button>
-            </div>
-            <p class="api-hint voice-summary">开启后自动发送并朗读回答；关闭时识别结果只停在输入框。</p>
-          </section>
-          <section class="voice-section">
-            <h3 class="voice-section-title">语音输入</h3>
-            <div class="tr-row">
-              <span class="tr-label">快捷键</span>
-              <span class="tr-key" id="voice-key">…</span>
-            </div>
-            <button type="button" class="voice-link" id="voice-config-btn">配置语音识别</button>
-          </section>
-          <section class="voice-section">
-            <h3 class="voice-section-title">朗读</h3>
-            <div id="tts-tool-picker"></div>
-            <div class="tts-service-line">
-              <span id="tts-api-status" role="status"></span>
-              <button type="button" class="voice-link" id="tts-open-chat">配置服务</button>
-            </div>
-            <div class="voice-group">
-              <p class="voice-label" id="tts-speed-label">速度</p>
-              <fieldset id="tts-speed-choice" class="segmented" aria-labelledby="tts-speed-label">
-                <label class="segmented-option"><input type="radio" name="tts-speed" value="0.75"><span>0.75×</span></label>
-                <label class="segmented-option"><input type="radio" name="tts-speed" value="1" checked><span>1×</span></label>
-                <label class="segmented-option"><input type="radio" name="tts-speed" value="1.25"><span>1.25×</span></label>
-                <label class="segmented-option"><input type="radio" name="tts-speed" value="1.5"><span>1.5×</span></label>
-              </fieldset>
-            </div>
-            <div class="voice-actions">
-              <button type="button" class="voice-button" id="tts-test" disabled>试听</button>
-              <span class="voice-test-status" id="tts-test-status" role="status"></span>
-            </div>
-          </section>
-        </div>
         <div class="tb-page" data-page="shortcuts" hidden>
           <div class="api-hint">当前快捷键。点下方按钮修改。</div>
           <div class="tr-row"><span class="tr-label">打开 CoRead 面板</span><span class="tr-key" id="sc-open">…</span></div>
@@ -5246,14 +5482,19 @@ color-scheme: light;
           </div>
           <div class="api-hint">开启：在对话输入框按回车直接发送，Shift+回车换行。关闭：回车只换行，改用发送按钮。</div>
           <div class="tr-links">
-            <button class="tr-link" id="sc-shortcuts-btn">在 Chrome 中修改快捷键</button>
+            <button class="tr-link" id="sc-shortcuts-btn">在浏览器中修改快捷键</button>
           </div>
           <div class="tr-warn" id="sc-voice-warn" role="status" hidden></div>
-          <div class="api-hint">语音输入可在 Chrome 后台使用；其余快捷键仅在 Chrome 内生效。</div>
         </div>
-        <div class="tb-page qq-page" data-page="qq" hidden>
+        <div class="tb-page qq-page" data-page="qq">
           <header class="qq-hero">
-            <h2 class="qq-hero-title">随身共读</h2>
+            <div class="qq-hero-row">
+              <h2 class="qq-hero-title">随身共读</h2>
+              <button class="qq-online-chip" id="qq-online-status" type="button" data-state="unknown" aria-haspopup="dialog" aria-controls="qq-online-dialog" title="查看在线模式说明">
+                <span class="qq-online-dot" aria-hidden="true"></span>
+                <span id="qq-online-status-text">在线模式检测中</span>
+              </button>
+            </div>
             <p class="qq-hero-sub">在手机 QQ 里继续和 CoRead 对话，也能把完成的代读送到你手里。</p>
           </header>
 
@@ -5373,6 +5614,20 @@ color-scheme: light;
               <div class="qq-modal-actions">
                 <button class="qq-secondary" id="qq-switch-cancel" type="button">取消</button>
                 <button class="qq-primary" id="qq-switch-confirm" type="button">退出并切换</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 登录成功后，如果托盘在线模式没开：说明睡眠会停掉 QQ 和自动检查，并告诉用户在哪开启。 -->
+          <div class="qq-modal" id="qq-online-dialog" role="dialog" aria-modal="true" aria-labelledby="qq-online-title" aria-describedby="qq-online-desc" hidden>
+            <div class="qq-modal-scrim" id="qq-online-scrim"></div>
+            <div class="qq-modal-card">
+              <h3 class="qq-modal-title" id="qq-online-title">在线模式未开启</h3>
+              <p class="qq-modal-desc" id="qq-online-desc">电脑睡眠或合盖后，QQ 和自动代读都会暂停。</p>
+              <img class="qq-online-guide" id="qq-online-guide" src="online-mode-tray-guide.png" alt="右键托盘里的 CoRead 图标，点击在线模式" width="393" height="325">
+              <p class="qq-online-hint">右键托盘 CoRead 图标，打开「在线模式」</p>
+              <div class="qq-modal-actions">
+                <button class="qq-primary" id="qq-online-dismiss" type="button">知道了</button>
               </div>
             </div>
           </div>
@@ -5513,14 +5768,46 @@ color-scheme: light;
   <script src="video-url.js"></script>
   <script src="voice-focus.js"></script>
   <script src="local-speech.js"></script>
-  <dialog id="usage-dialog" aria-labelledby="usage-title">
-    <form method="dialog">
-      <h3 id="usage-title">分享使用统计</h3>
-      <p>开启后，本机程序会把是否安装当天首次开启、模型是否已配置、功能操作、时间、耗时、版本、随机安装和任务编号发送给火山引擎，帮助我们改进首次使用、问答和代读。此设置对连接这份本机程序的浏览器生效。</p>
-      <p>不发送书名、正文、提问、网址、账号或密钥。关闭后清空本机待发记录，已发送的数据不会撤回。</p>
-      <p id="usage-status" role="status">正在读取设置…</p>
-      <button type="submit" class="api-cancel">返回</button>
-      <button type="button" id="usage-toggle" class="api-save" disabled>同意并开启</button>
+  <dialog id="usage-dialog" tabindex="-1" aria-labelledby="usage-title" aria-describedby="usage-lead">
+    <form method="dialog" class="usage-card">
+      <header class="usage-head">
+        <span class="usage-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <path d="M5 19v-7"/><path d="M12 19V5"/><path d="M19 19v-5"/>
+          </svg>
+        </span>
+        <div>
+          <h3 id="usage-title">分享使用统计</h3>
+          <p id="usage-lead" class="usage-lead">使用记录只用来改进首次使用、问答和代读。</p>
+        </div>
+      </header>
+      <div class="usage-body">
+        <p class="usage-dest">发送到 CoRead 自建的统计服务<span id="usage-recipient"></span></p>
+        <div class="usage-ledger">
+          <section aria-labelledby="usage-send-title">
+            <h4 id="usage-send-title">会发送</h4>
+            <ul>
+              <li>是否在安装当天开启</li>
+              <li>模型是否已配置</li>
+              <li>使用的功能与耗时</li>
+              <li>扩展版本、随机编号</li>
+            </ul>
+          </section>
+          <section aria-labelledby="usage-no-send-title">
+            <h4 id="usage-no-send-title">不会发送</h4>
+            <ul>
+              <li>书名、正文、提问</li>
+              <li>网址、账号、模型密钥</li>
+            </ul>
+          </section>
+        </div>
+        <p class="usage-note">所有连接这份本机程序的浏览器共用此设置。关闭后停止发送并清空本机待发记录，已发送的数据不会撤回。</p>
+        <p id="usage-status" role="status" data-state="idle">正在读取设置…</p>
+      </div>
+      <footer class="usage-foot">
+        <button type="submit" class="usage-return">返回</button>
+        <button type="button" id="usage-toggle" class="usage-toggle" data-on="false" disabled>同意并开启</button>
+      </footer>
     </form>
   </dialog>
   <script src="usage.js"></script>

@@ -17,7 +17,7 @@ dialog[data-rd-delete] button:focus-visible{outline:2px solid var(--rd-accent,#0
   document.head.appendChild(style)
 }
 
-export function confirmReadingDelete() {
+export function confirmReadingDelete({ title: dialogTitle = '删除代读结果？', message: dialogMessage = '删除后无法恢复，原文本身不受影响。' } = {}) {
   return new Promise(resolve => {
     ensureStyle()
     const dialog = document.createElement('dialog')
@@ -32,12 +32,12 @@ export function confirmReadingDelete() {
     const title = document.createElement('strong')
     title.id = 'rd-delete-title'
     Object.assign(title.style, { display: 'block', fontSize: '15px', fontWeight: '600' })
-    title.textContent = '删除代读结果？'
+    title.textContent = dialogTitle
     const message = document.createElement('p')
     Object.assign(message.style, { margin: '8px 0 0', fontSize: '12px', lineHeight: '1.7', color: 'var(--rd-muted,#6b7280)' })
     // 中性说法：这个确认框同时服务书页代读、PDF 代读和视频代读（2026-12 文案体检：
     // 原先写"原书正文不受影响"，视频代读时"原书"没有所指）。
-    message.textContent = '删除后无法恢复，原文本身不受影响。'
+    message.textContent = dialogMessage
     const actions = document.createElement('div')
     Object.assign(actions.style, { display: 'flex', gap: '12px', justifyContent: 'flex-end', marginTop: '20px' })
     const cancel = document.createElement('button')

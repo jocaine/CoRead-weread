@@ -186,7 +186,7 @@ async function run() {
     const book = await pickLibraryBook()
     out.book = book
     check('书库里至少有一本 PDF（自检的靶子）', !!book,
-      book ? book.name + ' / ' + book.hash.slice(0, 12) : '书库是空的：先在阅读器里「打开 PDF」放一本进来')
+      book ? book.name + ' / ' + book.hash.slice(0, 12) : '书库是空的：先在阅读器里「打开电子书」放一本进来')
 
     if (!book) {
       // 书相关的那几段没得跑。如实报，不写假绿。

@@ -15,7 +15,7 @@ function load(fetch, extra = {}) {
   return vm.runInContext('localSpeech', context)
 }
 
-test('语音设置都在模型 API 配置的页签里，旧的独立入口已经移除', () => {
+test('语音设置都在模型配置的页签里，旧的独立入口已经移除', () => {
   const ids = new Set()
   for (const source of [speechSource, sidebarSource]) {
     for (const match of source.matchAll(/getElementById\((['"])((?:api-)?(?:speech|tts)[^'"]*)\1\)/g)) ids.add(match[2])
@@ -45,7 +45,7 @@ test('语音合成页提供本机朗读语速选项，并用扩展存储记住�
   assert.match(html, /name="tts-speed" value="1"/)
   assert.match(html, /name="tts-speed" value="1\.25"/)
   assert.match(html, /name="tts-speed" value="1\.5"/)
-  assert.match(html, /id="tts-speed-label">速度</)
+  assert.match(html, /id="tts-speed-label">语速</)
   assert.match(html, /<script src="speech-stretch\.js"><\/script>[\s\S]{0,120}<script src="sidebar\.js"><\/script>/)
   assert.match(sidebarSource, /chrome\.storage\.local\.get\(TTS_SPEED_KEY\)/)
   assert.match(sidebarSource, /chrome\.storage\.local\.set\(\{ \[TTS_SPEED_KEY\]: speed \}\)/)
@@ -64,11 +64,31 @@ test('语音合成页提供本机朗读语速选项，并用扩展存储记住�
   assert.equal(helpers.normalizeTtsSpeed(undefined), 1)
 })
 
-test('工具语音页：只保留懒人模式与语音输入、朗读分组，不再出现自动划线口令', () => {
+test('语音合成只留独立的「试听」和「保存」，不再有「保存并试听」', () => {
+  const start = html.indexOf('id="api-tts-page"')
+  const end = html.indexOf('</section>', start)
+  const page = html.slice(start, end)
+  assert.ok(page.includes('id="tts-test"') && page.includes('>试听</button>'))
+  assert.ok(page.includes('id="tts-save-btn">保存</button>'))
+  assert.ok(!html.includes('保存并试听'))
+  assert.ok(!html.includes('tts-preview-btn'))
+  assert.ok(sidebarSource.includes("document.getElementById('tts-test')?.addEventListener('click'") )
+  assert.ok(!sidebarSource.includes('saveTtsConfig(true)'))
+  assert.ok(sidebarSource.includes('fetch(`${RECEIVER}/speech/preview`'))
+  assert.ok(sidebarSource.includes('JSON.stringify(ttsFormPayload())'))
+  assert.ok(sidebarSource.includes('test.disabled = voiceTtsPending || unsupported'))
+  assert.ok(!sidebarSource.includes("voiceField('preview-btn')"), '删按钮后不能再引用 preview-btn，否则打开模型配置会抛错')
+})
+
+test('朗读语速归「模型配置 → 语音合成」，旧语音输入页与其中的朗读分组已移除', () => {
   assert.doesNotMatch(html, /voice-quote-trigger|自动划线口令/)
   assert.doesNotMatch(sidebarSource, /VOICE_QUOTE_TRIGGER|voiceQuoteTrigger/)
-  assert.match(html, /class="voice-section-title">语音输入</)
-  assert.match(html, /class="voice-section-title">朗读</)
+  assert.doesNotMatch(html, /voice-section-title|voice-lazy|tts-tool-picker/)
+  const start = html.indexOf('id="api-tts-page"')
+  const end = html.indexOf('</section>', start)
+  assert.ok(start >= 0 && end > start, '找不到语音合成页')
+  assert.ok(html.slice(start, end).includes('id="tts-speed-choice"'), '语速选择应在语音合成页内')
+  assert.ok(html.slice(start, end).includes('id="tts-test-status"'), '试听状态应在语音合成页内')
 })
 
 test('DeepSeek API 就绪时，即使没装本地模型和运行组件也能直接用', async () => {
@@ -78,7 +98,7 @@ test('DeepSeek API 就绪时，即使没装本地模型和运行组件也能直�
   assert.equal(await speech.prepare(), true)
 })
 
-test('识别方式没就绪时，打开模型 API 配置的语音识别页并提示再试', async () => {
+test('识别方式没就绪时，打开模型配置的语音识别页并提示再试', async () => {
   const calls = []
   const opened = []
   const toasts = []
@@ -97,9 +117,9 @@ test('识别方式没就绪时，打开模型 API 配置的语音识别页并提
   assert.deepEqual(calls, ['http://127.0.0.1:7239/speech/status'])
 })
 
-test('朗读设置保存独立音色与模板，保存完成后再试听', async () => {
+test('保存就只保存：写入配置、关闭面板，不顺带试听', async () => {
   const elements = {}
-  for (const id of ['tts-type','tts-speaker','tts-resource','tts-template','tts-base','tts-model','tts-err','tts-preview-btn']) {
+  for (const id of ['tts-type','tts-speaker','tts-resource','tts-template','tts-base','tts-model','tts-err']) {
     assert.ok(html.includes('id="'+id+'"'))
     elements[id] = {value:''}
   }
@@ -108,12 +128,43 @@ test('朗读设置保存独立音色与模板，保存完成后再试听', async
   const calls = []
   const start = sidebarSource.indexOf('function ttsFormPayload(')
   const end = sidebarSource.indexOf("document.getElementById('tts-save-btn')",start)
-  await vm.runInNewContext(sidebarSource.slice(start,end)+'\nsaveTtsConfig(true)',{
+  await vm.runInNewContext(sidebarSource.slice(start,end)+'\nsaveTtsConfig()',{
     RECEIVER:'', voiceListType:'doubao', document:{getElementById:id=>elements[id]},
     fetch:async (_,o)=>{calls.push(JSON.parse(o.body).speech.voice);return {ok:true,json:async()=>({ok:true})}},
+    closeApiConfig:()=>calls.push('close'), showToast:()=>calls.push('toast'),
     refreshVoiceSettings:async()=>calls.push('refresh'),testTts:async()=>calls.push('play')
   })
-  assert.deepEqual(calls,['voice','refresh','play'])
+  assert.deepEqual(calls,['voice','close','toast'])
+})
+
+test('试听只预览当前表单的草稿，不保存也不改配置', async () => {
+  const start = sidebarSource.indexOf('async function testTts()')
+  const end = sidebarSource.indexOf('function openApiConfig(', start)
+  assert.ok(start >= 0 && end > start, '找不到 testTts')
+  const fields = { 'tts-test-status': { dataset: {}, textContent: '' } }
+  const calls = []
+  const ctx = vm.createContext({
+    voiceTtsPending: false, voiceStatus: null, RECEIVER: 'http://127.0.0.1:7239',
+    normalizeTtsSpeed: Number,
+    document: {
+      getElementById: id => fields[id] ?? null,
+      querySelector: sel => sel === '#tts-speed-choice input:checked' ? { value: '1.25' } : null,
+    },
+    ttsFormPayload: () => ({ ttsBase: 'https://voice.example/v1', ttsKey: 'sk-draft', ttsModel: 'tts-model', followChat: false, speech: { type: 'doubao', voice: 'draft-voice' } }),
+    setVoiceBusy: busy => calls.push('busy:' + busy),
+    stopTtsPreview: () => calls.push('stopPreview'),
+    stopReplySpeech: () => calls.push('stopReply'),
+    playTtsBlob: async (_blob, speed) => calls.push('play:' + speed),
+    renderVoiceSettings: () => calls.push('renderVoiceSettings'),
+    fetch: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return { ok: true, blob: async () => ({ size: 3 }) } },
+  })
+  await vm.runInNewContext(sidebarSource.slice(start, end) + '\ntestTts()', ctx)
+  const req = calls.find(c => c && c.url)
+  assert.equal(req.url, 'http://127.0.0.1:7239/speech/preview', '试听应走只预览、不保存的接口')
+  assert.equal(req.body.ttsKey, 'sk-draft')
+  assert.equal(req.body.speech.voice, 'draft-voice')
+  assert.ok(calls.includes('play:1.25'), '按选中的语速播放')
+  assert.equal(fields['tts-test-status'].textContent, '正在播放…')
 })
 
 test('音色搜索支持名称、场景和方言组合筛选',()=>{
@@ -156,7 +207,7 @@ test('切换服务后忽略旧清单，听官方样例不保存也不发合成�
   assert.equal(fields['tts-speaker'].value,'new')
 })
 
-test('工具箱与模型页共用音色选择，切换豆包音色保留模型和模板，不重发密钥', async()=>{
+test('模型页只有一个音色选择；应用音色时保留模型和模板，不重发密钥', async()=>{
   assert.doesNotMatch(html,/name="tts-voice"/)
   assert.equal(html.match(/id="tts-picker"/g).length,1)
   const saved = {custom:{apiBase:'https://example.org',model:'doubao-seed-tts-3.0',speech:{type:'auto',template:'{}'}}}
@@ -197,7 +248,7 @@ test('旧后台仍可点跟随，提示升级并阻止误保存，重新连接�
   const getElementById=id=>fields[id]??={dataset:{},addEventListener(_,fn){this.change=fn}}
   const code=sidebarSource.slice(sidebarSource.indexOf('function renderModelSource('),sidebarSource.indexOf('function fillVisionForm('))
   const ctx=vm.createContext({document:{getElementById},voiceHost:()=>'',voiceField:id=>getElementById('tts-'+id),
-    fetchApiConfig:async()=>({tts:{followChat:false}}),scheduleVoices(){}})
+    fetchApiConfig:async()=>({tts:{followChat:false}}),scheduleVoices(){},renderTtsSettings(){}})
   vm.runInContext(code+'\nfillModelSource("tts",{tts:{}})',ctx)
   assert.ok(!fields['tts-follow'].disabled)
   assert.equal(fields['tts-source-note'].hidden,false)

@@ -8,8 +8,8 @@ const sidebarSource = fs.readFileSync(new URL('../sidebar.js', import.meta.url),
 const speechSource = fs.readFileSync(new URL('../local-speech.js', import.meta.url), 'utf8')
 const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'))
 
-test('翻译 / 识图模型配置在「模型 API 配置」里，工具箱不再有那三个覆盖输入框', () => {
-  assert.match(html, /id="api-vision-tab"[^>]*aria-label="翻译与识图"[^>]*>翻译</)
+test('识图模型配置在「模型配置」里，工具箱不再有那三个覆盖输入框', () => {
+  assert.match(html, /id="api-vision-tab"[^>]*aria-label="识图模型"[^>]*>识图</)
   assert.match(html, /id="api-vision-page"/)
   for (const id of ['vision-base', 'vision-key', 'vision-model', 'vision-save-btn', 'vision-err']) {
     assert.ok(html.includes(`id="${id}"`), '模型配置缺少 #' + id)
@@ -23,17 +23,19 @@ test('翻译 / 识图模型配置在「模型 API 配置」里，工具箱不再
   assert.match(sidebarSource, /fetch\(`\$\{RECEIVER\}\/api-config\/vision`/)
 })
 
-test('工具箱有「语音输入」「快捷键」页签，语音页有懒人模式开关与语音快捷键显示', () => {
-  assert.match(html, /data-tab="voice"[^>]*>语音输入</)
+test('拓展功能与快捷键：页签只剩随身共读 / 自动代读 / 快捷键，旧翻译、语音输入页已移除', () => {
+  assert.match(html, /<span class="api-title" id="tb-title">拓展功能与快捷键<\/span>/)
+  assert.match(html, /<span class="mm-name">拓展功能与快捷键<\/span>/)
   assert.match(html, /data-tab="shortcuts"[^>]*>快捷键</)
-  assert.match(html, /data-page="voice"/)
   assert.match(html, /data-page="shortcuts"/)
-  for (const id of ['voice-lazy', 'voice-key', 'voice-config-btn', 'sc-open', 'sc-region', 'sc-selection', 'sc-voice', 'sc-shortcuts-btn', 'sc-voice-warn']) {
-    assert.ok(html.includes(`id="${id}"`), '工具箱缺少 #' + id)
+  for (const bad of ['data-tab="translate"', 'data-tab="voice"', 'data-page="translate"', 'data-page="voice"']) assert.ok(!html.includes(bad), '旧页签/页应已移除：' + bad)
+  for (const id of ['sc-open', 'sc-region', 'sc-selection', 'sc-voice', 'sc-shortcuts-btn', 'sc-voice-warn']) {
+    assert.ok(html.includes(`id="${id}"`), '快捷键页缺少 #' + id)
   }
   // 快捷键页签里要能列出「截图（框选翻译）」和「语音输入」
   assert.match(html, /框选翻译（截图）[\s\S]{0,200}id="sc-region"/)
   assert.match(html, /语音输入[\s\S]{0,200}id="sc-voice"/)
+  assert.ok(!html.includes('语音输入可在 Chrome 后台使用'), '快捷键页不再写 Chrome 专属的生效范围说明')
 })
 
 test('manifest 新增语音输入快捷键；后台与侧栏之间有唯一的语音命令通道', () => {
@@ -49,18 +51,22 @@ test('manifest 新增语音输入快捷键；后台与侧栏之间有唯一的�
   assert.match(sidebarSource, /action !== 'coreadVoiceInput'/)
   assert.match(sidebarSource, /function requestVoiceToggle\(/)
   assert.match(sidebarSource, /async function consumePendingVoiceCommand\(/)
-  assert.match(sidebarSource, /Alt\+V 被 Chrome 占用/)
+  assert.ok(sidebarSource.includes('Alt+V 被浏览器占用'))
+  assert.ok(html.includes('id="sc-shortcuts-btn">在浏览器中修改快捷键</button>'))
+  assert.ok(!html.includes('在 Chrome 中修改快捷键'))
+  assert.ok(sidebarSource.includes('edge://extensions/shortcuts'))
+  assert.ok(sidebarSource.includes('chrome://extensions/shortcuts'))
 })
 
-test('工具箱页签按产品重要度排序：自动代读 → 随身共读 → 翻译 → 语音输入 → 快捷键，默认落在自动代读', () => {
+test('拓展功能与快捷键页签排序：随身共读第一 → 自动代读 → 快捷键，默认落在随身共读', () => {
   const start = html.indexOf('id="tb-tabs"')
   const end = html.indexOf('</div>', start)
   const tabs = [...html.slice(start, end).matchAll(/<button class="tb-tab([^"]*)" data-tab="([^"]+)"/g)]
     .map(m => ({ on: m[1].includes('on'), tab: m[2] }))
-  assert.deepEqual(tabs.map(t => t.tab), ['reading', 'qq', 'translate', 'voice', 'shortcuts'])
-  assert.ok(tabs[0].on, '默认选中的应是第一项自动代读')
+  assert.deepEqual(tabs.map(t => t.tab), ['qq', 'reading', 'shortcuts'])
+  assert.ok(tabs[0].on, '默认选中的应是第一项随身共读')
   assert.ok(tabs.slice(1).every(t => !t.on), '其他页签不应默认选中')
-  assert.match(sidebarSource, /getElementById\('mm-toolbox'\)[^\n]*openToolbox\('reading'\)/)
+  assert.match(sidebarSource, /getElementById\('mm-toolbox'\)[^\n]*openToolbox\('qq'\)/)
 })
 
 test('懒人模式的开关、自动发送与自动朗读都有接线', () => {

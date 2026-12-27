@@ -63,16 +63,16 @@ export async function reportExtensionToHost() {
   }
 }
 /**
- * chrome.storage.local 的键。侧栏工具箱写入，translate-background 读取。
+ * chrome.storage.local 的键。translate-background 写入诊断，侧栏读取显示。
  *
- * 配置策略（2026-12 整理后）：模型配置只有一个入口 = 侧栏「模型 API 配置」，
- * 翻译与识图是其中一个页签（visionBase / visionKey / visionModel，存在 agent/api-config.json）。
- * 这里只留扩展本地的偏好（翻译开关）与诊断信息。
+ * 配置策略（2026-12 整理后）：模型配置只有一个入口 = 侧栏「模型配置」，
+ * 识图是其中一个页签（visionBase / visionKey / visionModel，存在 agent/api-config.json）。
+ * 这里只留扩展本地的诊断信息；翻译开关随「翻译」页签一起移除。
  * 旧版存在本地的 stApiBaseOverride / stApiKeyOverride / stModelOverride / stVisionModel
  * 只由侧栏迁移一次，后台不再读取。
  */
 export const STORE_KEYS = {
-  enabled: 'stEnabled',                  // 翻译总开关，缺省视为启用
+  enabled: 'stEnabled',                  // 旧翻译开关（页签移除后不再读取，键名保留）
   // 最近一次翻译的诊断（锚点拿到了没有、文字落在哪个 frame）。
   // 特意存在扩展本地而不是只写进 receiver：诊断信息要能在不重启任何进程的情况下看到。
   lastDiag: 'stLastDiag',
@@ -460,7 +460,7 @@ export function classifyHttpError(status, bodyText) {
   if (isVisionUnsupported(status, bodyText)) {
     return {
       code: 'MODEL_NO_VISION',
-      message: '当前模型不支持图片输入。请在「模型 API 配置 → 翻译与识图」中换一个支持图片输入的模型',
+      message: '当前模型不支持图片输入。请在「模型配置 → 识图」中换一个支持图片输入的模型',
       detail,
     }
   }

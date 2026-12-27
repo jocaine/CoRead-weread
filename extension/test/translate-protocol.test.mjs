@@ -5,6 +5,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 
 import {
   IMAGE_PROMPT,
@@ -274,7 +275,7 @@ test('isVisionUnsupported 只看 400/404/422 且正文提到图片', () => {
 test('classifyHttpError 把 400 图片不支持映射成 MODEL_NO_VISION', () => {
   const out = classifyHttpError(400, '{"error":{"message":"This model does not support image input"}}')
   assert.equal(out.code, 'MODEL_NO_VISION')
-  assert.match(out.message, /翻译与识图/)
+  assert.match(out.message, /识图/)
   assert.match(out.message, /支持图片/)
 })
 
@@ -441,4 +442,14 @@ test('报到：拿不到 chrome.runtime.id 时直接返回 false，且不发请�
 test('报到：chrome 整个不存在（在 node 里跑）也不抛', async () => {
   const ok = await withStubs({ chrome: undefined, fetch: undefined }, () => reportExtensionToHost())
   assert.equal(ok, false)
+})
+
+test('截图 / 识图流程：首次带图，解析失败后的纯文字重试也标注 vision', () => {
+  const src = fs.readFileSync(new URL('../translate-background.js', import.meta.url), 'utf8')
+  assert.match(src, /timeoutMs = TRANSLATE_CHAT_TIMEOUT_MS, vision = false/)
+  assert.match(src, /\.\.\.\(vision \? \{ vision: true \} : \{\}\)/)
+  assert.match(src, /buildTextContent\(RETRY_PROMPT, first\.text\), vision: true/)
+  assert.match(src, /buildTextContent\(RETRY_RECOGNIZE_PROMPT, first\.text\), vision: true/)
+  assert.match(src, /buildImageContent\(IMAGE_PROMPT, dataUrl\), vision: true/)
+  assert.match(src, /buildImageContent\(RECOGNIZE_PROMPT, dataUrl\), vision: true/)
 })

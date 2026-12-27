@@ -92,7 +92,7 @@ const localSpeech = (() => {
     if (typeof window !== 'undefined' && typeof window.CoreadOpenSpeechRecognition === 'function') {
       window.CoreadOpenSpeechRecognition()
     }
-    if (typeof showToast === 'function') showToast('请在「模型 API 配置」的语音识别页完成设置后再试', true)
+    if (typeof showToast === 'function') showToast('请在「模型配置 → 语音识别」完成设置后再试', true)
     return false
   }
 
@@ -241,12 +241,12 @@ const localSpeech = (() => {
     const status = await request('status', undefined, undefined, signal)
     signal?.throwIfAborted()
     if (!status.ready) {
-      if (!options || options.background) throw Error('请先在「模型 API 配置」的语音识别页准备好识别方式（DeepSeek API 或本地模型）')
+      if (!options || options.background) throw Error('请先在「模型配置 → 语音识别」准备好识别方式（使用对话模型、本机模型或其他 API）')
       await prepare(status)
       return null
     }
     const duration = Number(media.duration) || 0
-    const provider = status.provider === 'local' ? 'local' : 'deepseek'
+    const provider = status.provider === 'local' ? 'local' : status.provider === 'custom' ? 'custom' : 'deepseek'
     const legacy = !status.videoChunkSeconds
     if (legacy && duration > 1800) throw Error('长视频转写需要更新并重启 CoRead 主程序。')
     if (duration > 1800 && provider !== 'local' && options?.confirmCloud &&

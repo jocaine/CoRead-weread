@@ -178,7 +178,7 @@ function makeXhsEnv() {
   }
   globalThis.fetch = async (url, init) => {
     if (url.endsWith('/video-conversations')) return ok({ videos: [] })
-    if (url.endsWith('/ping')) return ok({ noteReadingVersion: 1 })
+    if (url.endsWith('/ping')) return ok({ noteReadingVersion: 1, videoRecommendationVersion: 1 })
     if (url.endsWith('/video-meta')) return ok({ entries: {} })
     if (url.endsWith('/chat')) { requests.push(JSON.parse(init.body)); return ok({}) }
     throw Error('未预期请求：' + url)
@@ -247,10 +247,10 @@ test('小红书笔记页被安全限制：立刻中止，不再兜底开专辑�
   try {
     env.album([{ id, title: '待读笔记', url: xhsNoteUrl(id, token), token }])
     env.install()
-    assert.equal((await env.command('bind', 'https://www.xiaohongshu.com/board/abc', true)).ok, true)
-    assert.equal(env.store.coreadXhsFavoriteBinding.jobs[id].status, 'waiting')
-    const boardTabs = env.created.filter(url => /\/board\//.test(url)).length
     env.blockNote(true)
+    assert.equal((await env.command('bind', 'https://www.xiaohongshu.com/board/abc', true)).ok, true)
+    assert.equal(env.store.coreadXhsFavoriteBinding.jobs[id].status, 'waiting', '被平台拦下后保留待读，不提交')
+    const boardTabs = env.created.filter(url => /\/board\//.test(url)).length
     const result = await env.command('check')
     assert.equal(result.ok, true, result.error)
     const state = env.store.coreadXhsFavoriteBinding
@@ -260,7 +260,7 @@ test('小红书笔记页被安全限制：立刻中止，不再兜底开专辑�
     assert.equal(state.jobs[id].status, 'waiting')
     assert.equal(env.requests.length, 0, '被拦的笔记不能提交代读')
     assert.equal(env.created.filter(url => /\/board\//.test(url)).length, boardTabs + 1, '只打开一次专辑页，不触发点卡片兜底')
-    assert.equal(env.created.filter(url => /\/discovery\/item\//.test(url)).length, 1, '只试了一次签名地址')
+    assert.equal(env.created.filter(url => /\/discovery\/item\//.test(url)).length, 2, '勾选补读与手动重试各试一次签名地址，都不点卡片兜底')
     assert.equal(env.alarms.size, 0)
     env.blockNote(false)
     await env.command('check')
@@ -310,7 +310,7 @@ test('检查间隔取用户设置，改设置后后台立即按新间隔重排�
 test('定时任务：时段外自动检查只记录不代读，时段内自动代读；手动「立即检查」不受限', async () => {
   const oldChrome = globalThis.chrome, oldFetch = globalThis.fetch
   const env = makeXhsEnv()
-  const id1 = 'b'.repeat(24), id2 = 'c'.repeat(24)
+  const id1 = 'b'.repeat(24), id2 = 'c'.repeat(24), id3 = 'd'.repeat(24)
   const now = new Date()
   const toClock = minutes => `${String(Math.floor(minutes / 60) % 24).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`
   const nowMin = now.getHours() * 60 + now.getMinutes()
@@ -340,13 +340,17 @@ test('定时任务：时段外自动检查只记录不代读，时段内自动�
     assert.equal(env.store.coreadXhsFavoriteBinding.jobs[id1].status, 'waiting')
     // 手动「立即检查」是用户主动操作，不受时段限制
     await env.command('check')
-    assert.equal(env.requests.length, 1, '手动检查会立刻代读一条')
+    assert.equal(env.requests.length, 2, '手动检查会立刻把已检出的两项都交去并行代读')
     assert.equal(env.store.coreadXhsFavoriteBinding.jobs[id1].status, 'submitted')
-    assert.equal(env.store.coreadXhsFavoriteBinding.jobs[id2].status, 'waiting')
-    // 把时段改到包含此刻：自动检查应读出剩下那一条
+    assert.equal(env.store.coreadXhsFavoriteBinding.jobs[id2].status, 'submitted')
+    // 下一轮新检出的任务在读取内容期间跨出时段：提交前最后一道确认仍要拦住。
+    env.album([
+      { id: id1, title: '夜读一', url: xhsNoteUrl(id1, 'tk-1'), token: 'tk-1' },
+      { id: id2, title: '夜读二', url: xhsNoteUrl(id2, 'tk-2'), token: 'tk-2' },
+      { id: id3, title: '夜读三', url: xhsNoteUrl(id3, 'tk-3'), token: 'tk-3' },
+    ])
     await env.setSettings({ pollMinutes: 30, schedule: { enabled: true, start: toClock(hereStart), end: toClock(hereEnd) } })
     await new Promise(resolve => setTimeout(resolve, 0))
-    assert.equal(env.alarms.get('coreadXhsFavoritePoll').delayInMinutes, 0.5, '现在已允许代读，尽快检查排队项')
     env.beforeNote(() => env.setSettings({ pollMinutes: 30, schedule: { enabled: true, start: toClock(awayStart), end: toClock(awayEnd) } }))
     env.fireAlarm()
     const waitForPoll = async () => {
@@ -357,15 +361,15 @@ test('定时任务：时段外自动检查只记录不代读，时段内自动�
       assert.fail('检查应结束')
     }
     await waitForPoll()
-    assert.equal(env.requests.length, 1, '取内容时改到时段外，后台不能提交')
-    assert.equal(env.store.coreadXhsFavoriteBinding.jobs[id2].status, 'waiting')
+    assert.equal(env.requests.length, 2, '取内容时改到时段外，后台不能提交')
+    assert.equal(env.store.coreadXhsFavoriteBinding.jobs[id3].status, 'waiting')
 
     env.beforeNote(async () => {})
     await env.setSettings({ pollMinutes: 30, schedule: { enabled: true, start: toClock(hereStart), end: toClock(hereEnd) } })
     env.fireAlarm()
     await waitForPoll()
-    assert.equal(env.requests.length, 2, '时段内自动代读')
-    assert.equal(env.store.coreadXhsFavoriteBinding.jobs[id2].status, 'submitted')
-    assert.equal(env.requests[1].bookId, 'video_xhs_' + id2)
+    assert.equal(env.requests.length, 3, '时段内自动代读')
+    assert.equal(env.store.coreadXhsFavoriteBinding.jobs[id3].status, 'submitted')
+    assert.equal(env.requests[2].bookId, 'video_xhs_' + id3)
   } finally { globalThis.chrome = oldChrome; globalThis.fetch = oldFetch }
 })
