@@ -52,6 +52,19 @@
 
 本地双击 `installer\Build-Release.cmd`，产物在 `installer\build\out\`。扩展未升版时跳过商店包，目录里的历史包保留。单独执行 `node installer/pack-store-extension.cjs` 可显式重建同版商店包。
 
+### 打测试包（不升版本号、不发版）
+
+日常测试、给别人试新功能时用测试包，不要为此改任何版本号：
+
+- 双击 `installer\Build-Test.cmd`，或运行 `powershell -ExecutionPolicy Bypass -File installer\pack-portable-zip.ps1 -Test`
+- 产物在 `installer\build\test\CoRead-<版本>-test.zip`，包内顶层目录是 `CoRead-<版本>-test/`
+- 不改 `receiver/package.json`、`extension/manifest.json`、`installer/extension-release.json`，也不生成商店包、不上传任何发布源
+- 扩展直接取当前工作区的 `extension\`（包含未提交改动），所以测界面改动不需要先升扩展版本
+- 包根会多一张 `TEST-BUILD.txt`，写明这是测试包、打包时间、Git 提交与未提交改动
+- 文件名和官方更新器规则（`CoRead-<版本>-portable.zip`）不同，拖给 `Update-CoRead.cmd` 会被拒绝；测试包只能手动解压到单独的文件夹运行。需要保留数据时，把旧安装的 `data\` 整个复制进去
+- 测试包里的版本号仍是当前仓库版本，所以官方更新检查会把它当成这个版本（不会自动升到正式版；以后正式版出了更高版本，检查更新会提示）
+- 也可以在 GitHub Actions 的 `Release` 工作流里手动点 `Run workflow` 打测试包：它和正式发版是**同一个工作流、同一套检出和打包步骤**，只按触发方式分流——手动触发时打包命令多一个 `-Test`，跳过 tag 校验、OSS 上传和建 Release，只把 `CoRead-<版本>-test.zip` 作为该次运行的附件保留 7 天（外层是 GitHub 打包的 zip，里面才是测试包）。工作流文件推到默认分支后才有手动按钮；手动运行永远不会发版
+
 ### 推送发版标签
 
 先挑选本次要发布的文件加入提交，包括新增的后台文件。下面用后台从 2.0.20 升到 2.0.22 举例，标签要与实际后台版本一致。
@@ -97,8 +110,16 @@ https://coread-real.oss-cn-beijing.aliyuncs.com/releases/CoRead-<后台版本>-p
 - 上传脚本：`installer/publish/index.mjs`（CI 里先 `npm ci --prefix installer/publish`）。它只在发版时用，不进用户包。
 - 本地验证清单生成（不上传）：`node installer/publish/index.mjs --dry-run`。
 - 需要的 GitHub Repository Secrets：`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_BUCKET`（`coread-real`）、`OSS_REGION`（`cn-beijing` 或 `oss-cn-beijing`）、`RELEASE_SIGNING_PRIVATE_KEY`（发布签名私钥 PEM）。
-- Bucket 必须是**公共读**，否则扩展读到 403。
-- 换域名/换存储时，要同步改 `extension/desktop-update.js` 里的下载源和 `extension/manifest.json` 的 `host_permissions`。
+- **桶权限（2026-12-27 起）**：Bucket 的读写权限设为**私有**，把 `installer/publish/bucket-policy.json` 粘到 Bucket → 权限控制 → Bucket Policy。策略两条 Allow：
+  - `releases/` 下的清单与 `.sig`（`latest.json`、`extensions/*`、`packages/*`）对所有匿名请求可读 —— 体积很小，旧版扩展也要靠它们查版本；
+  - `releases/CoRead-*.zip`（完整包与差量包）只对 `User-Agent` 为 `CoRead-Client/*`（浏览器扩展）、`CoRead-SelfUpdate`（本机自动更新）、`CoRead-Updater`、`CoRead-Publisher`（发版脚本下载上一版算差量）的请求可读。地址栏直接打开、curl、爬虫没有这些 UA，读 zip 返回 403。
+- 生效顺序：先把带 `prepareDesktopDownload` 的扩展版本发上商店并等用户更新，再启用 Bucket Policy。旧扩展下载整包时带的是浏览器自己的 UA，会 403；已有 Windows 程序走自动更新（`self-update.ps1` 一直发 `CoRead-SelfUpdate`）不受影响。
+- 这条规则**不是强鉴权**：`User-Agent` 是写在客户端里的公开字符串，任何人手动伪造都能过。它挡的是地址栏裸链和顺手抓链的爬虫；要做到“只有我们的插件能读”，需要自建服务端签发预签名 URL。
+- 启用后可以这样验证：
+  `curl -I -A 'Mozilla/5.0' https://coread-real.oss-cn-beijing.aliyuncs.com/releases/CoRead-<版本>-portable.zip` → 403；
+  `curl -I -A 'CoRead-Client/2.0.8' https://coread-real.oss-cn-beijing.aliyuncs.com/releases/CoRead-<版本>-portable.zip` → 200；
+  不带自定义 UA 请求 `/releases/extensions/<版本>.json` → 200。
+- 换域名/换存储时，要同步改 `extension/desktop-update.js` 里的 `releaseBase`、`releaseHost` 和 `extension/manifest.json` 的 `host_permissions`，并同步 `installer/publish/bucket-policy.json` 里的桶名。
 
 ---
 
@@ -196,6 +217,7 @@ node installer\publish\index.mjs --key C:\Users\<你>\.coread\release-signing-ke
 | `-NodeDir <目录>` | 用一个已含 `node.exe` 的目录，**不联网下载**（CI 用这个） |
 | `-NodeVersion v24.15.0` | 指定要下载的 Node 版本 |
 | `-OutDir <目录>` | 换输出目录 |
+| `-Test` | 打测试包：不升版本号，扩展取当前工作区，输出到 `installer\build\test\`（也可直接双击 `Build-Test.cmd`） |
 | `-WriteFolderLabels` | 生成 desktop.ini 中文显示名（**仅对自解压包有意义**，zip 解压会丢属性，见下） |
 
 ### 打出来的包里有什么

@@ -12,6 +12,10 @@
 #   powershell -ExecutionPolicy Bypass -File installer\pack-portable-zip.ps1
 #
 # 产物：installer\build\out\CoRead-<版本>-portable.zip
+#
+# 测试包（不升版本号、不发版，扩展取当前工作区，可包含未提交改动）：
+#   powershell -ExecutionPolicy Bypass -File installer\pack-portable-zip.ps1 -Test
+# 产物：installer\build\test\CoRead-<版本>-test.zip
 
 param(
   [string]$StageDir = (Join-Path $PSScriptRoot 'build\portable'),
@@ -23,16 +27,26 @@ param(
   # 显示名不生效；更糟的是属性丢失后它会从"隐藏"变成"可见"，用户解压完
   # 会看到一堆莫名其妙的 desktop.ini，比不加更乱。
   # 只有换成自解压包（能跑"解压后脚本"补属性）时才该打开这个开关。
+  # 打测试包：不升版本号、不产出商店包、不改任何发行记录；扩展直接取当前工作区的 extension\，
+  # 产物单独放在 installer\build\test\ 下，名字带 -test，正式更新器不会把它当成官方更新包。
+  [switch]$Test,
   [switch]$WriteFolderLabels
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
+# 测试包默认用单独的暂存目录和输出目录，避免覆盖正式包（也可以显式传 -StageDir / -OutDir 覆盖）。
+if ($Test) {
+  if (-not $PSBoundParameters.ContainsKey('StageDir')) { $StageDir = Join-Path $PSScriptRoot 'build\portable-test' }
+  if (-not $PSBoundParameters.ContainsKey('OutDir'))   { $OutDir   = Join-Path $PSScriptRoot 'build\test' }
+}
+
 function Write-Step($m) { Write-Host "  $m" }
 function Fail($m) { Write-Host "[错误] $m" -ForegroundColor Red; exit 1 }
 
-Write-Host "`n=== CoRead 便携包 ===" -ForegroundColor Cyan
+if ($Test) { Write-Host "`n=== CoRead 测试包（不升版本号、不发版）===" -ForegroundColor Yellow }
+else { Write-Host "`n=== CoRead 便携包 ===" -ForegroundColor Cyan }
 Write-Host "仓库: $repo"
 Write-Host "输出: $OutDir`n"
 
@@ -404,8 +418,11 @@ if ($recvStray.Count) {
 
 # 未升扩展版本时保留已发行的扩展，供本地加载和更新器查版本。
 $browserExt = Join-Path $StageDir 'extension'
-& (Join-Path $internal 'node.exe') (Join-Path $repo 'installer\extension-source.cjs') $browserExt
-if ($LASTEXITCODE -ne 0) { Fail '准备扩展失败，请核对 installer\extension-release.json 指向的提交和扩展版本' }
+$extArgs = @('installer\extension-source.cjs')
+if ($Test) { $extArgs += '--test' }
+$extArgs += $browserExt
+& (Join-Path $internal 'node.exe') @extArgs
+if ($LASTEXITCODE -ne 0) { Fail $(if ($Test) { '准备测试扩展失败' } else { '准备扩展失败，请核对 installer\extension-release.json 指向的提交和扩展版本' }) }
 # 后台共用模块只有一份，在 extension\shared\（前端直接用，后台在仓库里也直接引用它）。
 # 打包时复制进 internal\extension\shared\，与包内后台的相对引用对上。
 $sharedOut = Join-Path $internal 'extension\shared'
@@ -429,12 +446,15 @@ if ($badRefs.Count) {
 # 用包里的程序跑旧侧栏请求和结果页回读，不能让开发目录的新扩展替旧版通过检查。
 Write-Step '检查扩展与后台能否一起完成代读...'
 $previousStage = $env:COREAD_STAGE_DIR
+$previousTestBuild = $env:COREAD_TEST_BUILD
 try {
   $env:COREAD_STAGE_DIR = (Resolve-Path -LiteralPath $StageDir).Path
+  if ($Test) { $env:COREAD_TEST_BUILD = '1' } else { Remove-Item Env:\COREAD_TEST_BUILD -EA SilentlyContinue }
   & (Join-Path $internal 'node.exe') --test (Join-Path $repo 'agent\test\desktop-extension-compat.test.js')
   if ($LASTEXITCODE -ne 0) { Fail '随包扩展与后台的代读检查未通过' }
 } finally {
   $env:COREAD_STAGE_DIR = $previousStage
+  if ($null -ne $previousTestBuild) { $env:COREAD_TEST_BUILD = $previousTestBuild } else { Remove-Item Env:\COREAD_TEST_BUILD -EA SilentlyContinue }
 }
 # 教程（2026-10-20 起）不再是一套内置的虚拟书，改成一本真 PDF 由用户放进书库，
 # 所以 extension\tutorial\ 那一整套已经删除——这里不再有关于它的任何校验。
@@ -516,6 +536,35 @@ Write-Step 'internal\instructions-zh.txt'
 # 外层一页纸说明（详细手册在 internal\instructions-zh.txt）
 Copy-Item (Join-Path $PSScriptRoot 'portable\README-FIRST.txt') $StageDir
 Write-Step 'README-FIRST.txt'
+
+# 测试包在包根放一张说明，避免和正式包混淆，也记录这次打包的提交与未提交改动。
+if ($Test) {
+  $gitHead = ''
+  try { $gitHead = [string](& git -C $repo rev-parse --short HEAD 2>$null | Select-Object -First 1) } catch { }
+  $gitLines = @()
+  try { $gitLines = @(& git -C $repo status --short 2>$null | Select-Object -First 30) } catch { }
+  $stamp = @(
+    'CoRead 测试包（不是正式发布包）',
+    '',
+    '此包由 installer\pack-portable-zip.ps1 -Test 生成，仅供本机或内部测试。',
+    '版本号沿用仓库当前值，没有升版；不要把此包上传到发布源，也不要当正式包发给用户。',
+    '扩展来自生成时的当前工作区 extension\（包含未提交改动，可能与已上架版本不同）。',
+    '',
+    ('打包时间: ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')),
+    ('后台版本: ' + $ver),
+    ('Git 提交: ' + $(if ($gitHead) { $gitHead } else { '（读取失败）' })),
+    ''
+  )
+  if ($gitLines.Count) {
+    $stamp += '打包时工作区未提交改动（git status --short，最多 30 行）:'
+    $stamp += $gitLines
+  } else {
+    $stamp += '打包时工作区没有未提交改动。'
+  }
+  [IO.File]::WriteAllText((Join-Path $StageDir 'TEST-BUILD.txt'), (($stamp -join "`r`n") + "`r`n"), [Text.Encoding]::UTF8)
+  Write-Step 'TEST-BUILD.txt（测试包标记）'
+}
+
 
 # ── 6. 给文件夹加"中文显示名" ───────────────────────────────────────
 # 做法：desktop.ini + LocalizedResourceName / LocalizedFileNames，只改**显示名**，
@@ -694,7 +743,8 @@ Write-Step '✅ 无个人数据、无密钥、无备份残留'
 # ── 6. 压成 zip（用 .NET，确保条目路径是正斜杠）──────────────────────
 Write-Host "`n--- 压缩 ---"
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
-$zipPath = Join-Path $OutDir "CoRead-$ver-portable.zip"
+if ($Test) { $zipPath = Join-Path $OutDir "CoRead-$ver-test.zip" }
+else { $zipPath = Join-Path $OutDir "CoRead-$ver-portable.zip" }
 Remove-Item $zipPath -Force -EA SilentlyContinue
 
 Add-Type -AssemblyName System.IO.Compression
@@ -703,7 +753,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 # 为什么：用户把 zip 解到 D:\ 时得到的应该是 D:\CoRead-<版本>\ 一个文件夹，
 # 而不是 Start-CoRead.vbs / internal\ / extension\ 等一堆文件直接散在 D:\ 根上。
 # 用 ZipArchive 手写前缀（不换 StageDir：后面的明细校验与说明还要用这个暂存目录）。
-$zipRoot = "CoRead-$ver"
+if ($Test) { $zipRoot = "CoRead-$ver-test" } else { $zipRoot = "CoRead-$ver" }
 $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
   $null = $archive.CreateEntry("$zipRoot/")
@@ -842,6 +892,7 @@ $need = @(
   'extension\selfcheck.html',
   'extension\selfcheck.js'
 )
+if ($Test) { $need += 'TEST-BUILD.txt' }
 $missing = 0
 foreach ($n in $need) {
   if ($names -contains $n) { Write-Step "OK   $n" } else { Write-Step "MISS $n"; $missing++ }
@@ -857,3 +908,4 @@ if ($missing) { Fail "zip 里缺 $missing 个关键文件" }
 Write-Host "`n=== 完成 ===" -ForegroundColor Green
 Write-Host "  $zipPath"
 Write-Host ("  " + $zipCount + " 个条目" )
+if ($Test) { Write-Host '  测试包：没有修改任何版本号，扩展来自当前工作区；仅用于测试，不要上传发布源。' -ForegroundColor Yellow }

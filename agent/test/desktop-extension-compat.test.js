@@ -58,19 +58,24 @@ test('后台兼容仍接收更新的每一版浏览器扩展', async t => {
     const { version } = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'))
     const plan = extensionSource.extensionPlan(repo)
     assert.equal(version, plan.version, '随包扩展版本不符')
-    if (plan.stable) {
-      // 相同版本必须真正来自已发行代码，不能拿改过的页面替旧版过关。
-      const expected = pages.get(version)
-      const files = fs.readdirSync(expected, { recursive: true }).sort()
-      assert.deepEqual(fs.readdirSync(dir, { recursive: true }).sort(), files, '随包扩展文件清单不符')
-      for (const file of files) {
-        if (fs.statSync(path.join(expected, file)).isFile()) checkCopy(expected, dir, file)
+    // 测试包故意随包当前工作区的扩展（未升版本），不要求与上架快照逐字节一致；
+    // 兼容检查仍只验证已发行的扩展版本，当前工作区扩展由扩展单测覆盖。
+    const testBuild = process.env.COREAD_TEST_BUILD === '1'
+    if (!testBuild) {
+      if (plan.stable) {
+        // 相同版本必须真正来自已发行代码，不能拿改过的页面替旧版过关。
+        const expected = pages.get(version)
+        const files = fs.readdirSync(expected, { recursive: true }).sort()
+        assert.deepEqual(fs.readdirSync(dir, { recursive: true }).sort(), files, '随包扩展文件清单不符')
+        for (const file of files) {
+          if (fs.statSync(path.join(expected, file)).isFile()) checkCopy(expected, dir, file)
+        }
       }
+      pages.set(version, dir)
     }
     const shared = path.join(programs, 'extension', 'shared')
     const repoShared = path.join(repo, 'extension', 'shared')
     for (const file of fs.readdirSync(shared)) checkCopy(repoShared, shared, file)
-    pages.set(version, dir)
   } else {
     const hooks = useReleasedModules(pages.values().next().value)
     t.after(() => hooks.deregister())
@@ -87,8 +92,12 @@ async function checkVersion(t, browser, extensionVersion) {
   const { createOnwardReadingRun } = await load(backend, 'onward-reading-graph')
   const { openChatStore } = await load(backend, 'chat-store')
   const { getReadingDocument } = await load(backend, 'guided-reading-document')
-  const { readingBlocks } = await load(browser, 'guided-reading-model')
-  const { validOnwardHandoff, handoffPartsInSelection } = await load(browser, 'onward-handoff-model')
+  // 读块规则只在后台；交代校验在前端（旧版在根目录，拆分后在 shared/）；切片函数在后台。
+  const { readingBlocks } = await load(backend, 'guided-reading-blocks')
+  const onwardDir = fs.existsSync(path.join(browser, 'onward-handoff-model.js')) ? browser : path.join(browser, 'shared')
+  const onward = await load(onwardDir, 'onward-handoff-model')
+  const validOnwardHandoff = onward.validOnwardHandoff
+  const handoffPartsInSelection = onward.handoffPartsInSelection || (await load(backend, 'reply-annotations')).handoffPartsInSelection
   const { createFunnels } = await load(backend, 'usage-funnels')
   const desktopPackage = JSON.parse(fs.readFileSync(path.join(receiver, 'package.json'), 'utf8'))
   const js = fs.readFileSync(path.join(browser, 'sidebar.js'), 'utf8')

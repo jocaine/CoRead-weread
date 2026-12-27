@@ -125,3 +125,46 @@ test('发布配套关系取自打包目录，后台或扩展版本改变后须�
   write(dir, 'receiver/package.json', { version: '2.0.24' })
   assert.throws(() => stagedVersions(stage, dir), /重新打包/)
 })
+
+test('测试包取当前工作区扩展，允许沿用版本号，暂存内容与工作区一致', t => {
+  const dir = fixture(t)
+  write(dir, 'extension/manifest.json', { version: release.version })
+  const plan = extensionPlan(dir, release, { test: true })
+  assert.equal(plan.version, release.version)
+  assert.equal(plan.stable, null)
+  assert.equal(plan.test, true)
+  // 测试包不参与发行版本比较：版本低于已发行版也照常暂存
+  write(dir, 'extension/manifest.json', { version: '1.0.0' })
+  assert.equal(extensionPlan(dir, release, { test: true }).version, '1.0.0')
+  write(dir, 'extension/manifest.json', { version: '1.0' })
+  assert.throws(() => extensionPlan(dir, release, { test: true }), /三段数字/)
+
+  // 实际暂存仓库当前工作区的扩展（不要求与已上架快照一致）
+  const out = path.join(dir, 'stage')
+  const actual = extensionPlan(root, release, { test: true })
+  const files = stageExtension(root, out, actual)
+  assert.ok(files.includes('manifest.json') && files.includes('sidebar.js'))
+  assert.ok(files.includes('shared/guided-reading-model.js'))
+  assert.ok(fs.readFileSync(path.join(out, 'sidebar.js')).equals(fs.readFileSync(path.join(root, 'extension', 'sidebar.js'))))
+})
+
+test('测试包入口与正式发版分开，包名和标记都不冒充正式包', () => {
+  const entry = path.join(root, 'installer', 'Build-Test.cmd')
+  const bytes = fs.readFileSync(entry)
+  assert.ok([...bytes].every(b => b < 128), 'Build-Test.cmd 必须纯 ASCII')
+  assert.match(bytes.toString('ascii'), /pack-portable-zip\.ps1"?\s+-Test/)
+  const pack = fs.readFileSync(path.join(root, 'installer', 'pack-portable-zip.ps1'), 'utf8')
+  assert.match(pack, /\[switch\]\$Test/)
+  assert.match(pack, /CoRead-\$ver-test\.zip/)
+  assert.match(pack, /TEST-BUILD\.txt/)
+  assert.doesNotMatch(fs.readFileSync(path.join(root, 'installer/Build-Release.cmd'), 'utf8'),
+    /pack-portable-zip\.ps1[^\r\n]*-Test/, '正式发版入口不应打测试包')
+  // 测试包和正式发版共用同一个工作流，避免两套步骤越走越不一样。
+  const workflow = fs.readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8')
+  assert.match(workflow, /workflow_dispatch:/, '正式发版工作流要能手动触发测试包')
+  assert.match(workflow, /pack-portable-zip\.ps1 -Test -NodeDir \$nodeDir/, '手动触发才带 -Test')
+  assert.match(workflow, /pack-portable-zip\.ps1 -NodeDir \$nodeDir/, '正式发版仍走原打包命令')
+  assert.match(workflow, /upload-artifact/, '测试包要作为 Actions 附件提供下载')
+  assert.ok((workflow.match(/github\.event_name == 'push'/g) || []).length >= 4, '发版步骤必须只在推 tag 时执行')
+  assert.equal(fs.existsSync(path.join(root, '.github/workflows/test-package.yml')), false, '不要维护第二套测试包工作流')
+})

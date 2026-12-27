@@ -35,8 +35,13 @@ function compareRelease(version, stable) {
   return { version, stable: null }
 }
 
-function extensionPlan(root, stable = release) {
+function extensionPlan(root, stable = release, { test = false } = {}) {
   const { version } = JSON.parse(fs.readFileSync(path.join(root, 'extension', 'manifest.json'), 'utf8'))
+  // 测试包不升版本号，也不要求版本高于已发行版；直接取当前工作区的扩展。
+  if (test) {
+    checkVersion(version)
+    return { version, stable: null, test: true }
+  }
   return compareRelease(version, stable)
 }
 
@@ -146,8 +151,12 @@ if (require.main === module) {
     console.log('已核对并记录扩展 ' + next.version + '，后续后台更新会沿用这份扩展。')
     process.exit(0)
   }
-  if (!process.argv[2] || process.argv[2].startsWith('-')) throw Error('请指定扩展暂存目录')
-  const plan = extensionPlan(root)
-  const files = stageExtension(root, path.resolve(process.argv[2]), plan)
-  console.log((plan.stable ? '沿用已发行扩展 ' : '包含新版扩展 ') + plan.version + '，共 ' + files.length + ' 个文件')
+  const args = process.argv.slice(2)
+  const test = args.includes('--test')
+  const target = args.find(name => name !== '--test')
+  if (!target || target.startsWith('-')) throw Error('请指定扩展暂存目录（可加 --test 取当前工作区扩展）')
+  const plan = extensionPlan(root, release, { test })
+  const files = stageExtension(root, path.resolve(target), plan)
+  const sourceLabel = plan.test ? '测试包使用当前工作区扩展 ' : (plan.stable ? '沿用已发行扩展 ' : '包含新版扩展 ')
+  console.log(sourceLabel + plan.version + '，共 ' + files.length + ' 个文件')
 }
