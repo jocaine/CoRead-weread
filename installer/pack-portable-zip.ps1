@@ -403,35 +403,28 @@ if ($recvStray.Count) {
 }
 
 # 未升扩展版本时保留已发行的扩展，供本地加载和更新器查版本。
-# 后台共用文件也从同一份取，防止工作区里开发中的扩展逻辑悄悄进入后台。
 $browserExt = Join-Path $StageDir 'extension'
 & (Join-Path $internal 'node.exe') (Join-Path $repo 'installer\extension-source.cjs') $browserExt
 if ($LASTEXITCODE -ne 0) { Fail '准备扩展失败，请核对 installer\extension-release.json 指向的提交和扩展版本' }
-# 后台也读取这些共用模块；包内后台在 internal 下，相对引用需要同层 extension。
-$sharedExt = Join-Path $internal 'extension'
-New-Item -ItemType Directory -Path $sharedExt -Force | Out-Null
-$sharedNames = @('onward-handoff-model.js', 'guided-reading-model.js', 'reading-source-units.js', 'reader-format.js', 'source-popover-position.js', 'reading-source-preview.js', 'translate-protocol.js')
-foreach ($name in $sharedNames) {
-  Copy-Item (Join-Path $browserExt $name) $sharedExt
-}
-# 漏拷的代价（2026-12-20 真踩到）：agent\lib\translate-chat.js 顶部 import 了
-# ../../extension/translate-protocol.js，而名单里没有它 → 便携包里 receiver 启动即
-# ERR_MODULE_NOT_FOUND（agent 能起、托盘显示 partial，receiver 每 30 秒重启一次）。
-# 所以这里改成机器核对：包内 agent / receiver 的任何文件写到 extension\ 下的相对引用，
-# 目标必须真的在 $sharedExt 里；漏一个，打包直接中止。
-$sharedMissing = @()
+# 后台共用模块只有一份，在 extension\shared\（前端直接用，后台在仓库里也直接引用它）。
+# 打包时复制进 internal\extension\shared\，与包内后台的相对引用对上。
+$sharedOut = Join-Path $internal 'extension\shared'
+New-Item -ItemType Directory -Path $sharedOut -Force | Out-Null
+Copy-Item (Join-Path $repo 'extension\shared\*.js') $sharedOut
+# 校验：包内后台所有相对的 extension\ 引用必须真的存在，且只能落在 extension\shared\ 下。
+$badRefs = @()
 $scanDirs = @($agentOut, (Join-Path $agentOut 'lib'), (Join-Path $agentOut 'scripts'), $recvOut)
 foreach ($f in @($scanDirs | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter *.js -File -EA SilentlyContinue })) {
   $text = [IO.File]::ReadAllText($f.FullName)
-  foreach ($m in [regex]::Matches($text, '[''"](\.[^''"]*extension/[^''"]+\.js)[''"]')) {
-    $target = [IO.Path]::GetFullPath((Join-Path $f.DirectoryName $m.Groups[1].Value))
-    if (-not (Test-Path -LiteralPath $target)) {
-      $sharedMissing += ($f.FullName.Substring($internal.Length + 1) + ' -> ' + $m.Groups[1].Value)
+  foreach ($m in [regex]::Matches($text, '[''"]([^''"]*extension/[^''"]+\.js)[''"]')) {
+    $rel = $m.Groups[1].Value
+    if ($rel -notmatch 'extension/shared/' -or -not (Test-Path -LiteralPath (Join-Path $f.DirectoryName $rel))) {
+      $badRefs += ($f.FullName.Substring($internal.Length + 1) + ' -> ' + $rel)
     }
   }
 }
-if ($sharedMissing.Count) {
-  Fail ('包内后台引用了 internal\extension\ 下不存在的共用模块：' + [Environment]::NewLine + '   ' + (($sharedMissing | Sort-Object -Unique) -join ([Environment]::NewLine + '   ')) + [Environment]::NewLine + '   把对应文件名补进 $sharedNames 与 zip 校验清单，否则 receiver 一启动就 ERR_MODULE_NOT_FOUND。')
+if ($badRefs.Count) {
+  Fail ('包内后台的 extension 引用有问题：' + [Environment]::NewLine + '   ' + (($badRefs | Sort-Object -Unique) -join ([Environment]::NewLine + '   ')) + [Environment]::NewLine + '   后台只允许引用 extension\shared\ 下存在的那一份共用模块。')
 }
 # 用包里的程序跑旧侧栏请求和结果页回读，不能让开发目录的新扩展替旧版通过检查。
 Write-Step '检查扩展与后台能否一起完成代读...'
@@ -776,17 +769,15 @@ $need = @(
   'internal\agent\node_modules\langsmith\package.json',
   'internal\agent\node_modules\@langchain\langgraph\package.json',
   'internal\agent\node_modules\@langchain\core\package.json',
-  'internal\extension\onward-handoff-model.js',
-  'internal\extension\guided-reading-model.js',
-  'internal\extension\source-popover-position.js',
-  'internal\extension\reading-source-preview.js',
-  'internal\extension\reading-source-units.js',
-  'internal\extension\reader-format.js',
-  'internal\extension\translate-protocol.js',
+  'internal\extension\shared\onward-handoff-model.js',
+  'internal\extension\shared\guided-reading-model.js',
+  'internal\extension\shared\source-popover-position.js',
+  'internal\extension\shared\reading-source-preview.js',
+  'internal\extension\shared\reader-format.js',
+  'internal\extension\shared\translate-protocol.js',
   'extension\manifest.json',
   'extension\reader-appearance.js',
   'extension\reader-ebook.js',
-  'extension\reader-format.js',
   'extension\vendor\foliate\epub.js',
   'extension\vendor\foliate\epubcfi.js',
   'extension\vendor\foliate\mobi.js',
@@ -854,6 +845,10 @@ $need = @(
 $missing = 0
 foreach ($n in $need) {
   if ($names -contains $n) { Write-Step "OK   $n" } else { Write-Step "MISS $n"; $missing++ }
+}
+# reader-format.js 的落点随扩展布局而变：2.0.8 及之前是 extension 根，拆分后在 extension\shared\.
+if (-not (($names -contains 'extension\reader-format.js') -or ($names -contains 'extension\shared\reader-format.js'))) {
+  Write-Step 'MISS extension\reader-format.js（或 extension\shared\reader-format.js）'; $missing++
 }
 $zipCount = $zip.Entries.Count      # 必须**先**取，下面 Dispose 之后 Entries 就空了
 $zip.Dispose()

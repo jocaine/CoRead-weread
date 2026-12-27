@@ -29,7 +29,7 @@ import {
   readingDirectionOf, isDeepReadingRequest, videoReadingPlan,
 } from './guided-reading.js'
 import { collectReadingDiscussionReports, prepareVideoMaterials } from './reading-discussion-reports.js'
-import { normalizeReadingAnchors } from '../../extension/guided-reading-model.js'
+import { normalizeReadingAnchors } from '../../extension/shared/guided-reading-model.js'
 
 export const GUIDED_READING_GRAPH_NODE_IDS = [
   'resolve_source', 'polish_video', 'attribute_citations', 'verify_citations', 'segment', 'segment_ready',

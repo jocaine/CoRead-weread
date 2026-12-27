@@ -13,7 +13,7 @@ test('视频断句收到余额不足时直接退出，不再换步骤重试', as
   await assert.rejects(flow.next(), error => error === insufficient)
   assert.deepEqual(calls, ['视频字幕断句'])
 })
-import { readingBlocks } from '../../extension/guided-reading-model.js'
+import { readingBlocks } from '../lib/guided-reading-blocks.js'
 test('视频断句遇到网络故障就停止，不降级到归属标注和分段再连失败多次', async () => {
   const calls = []
   const flow = runGuidedReading({
@@ -1494,7 +1494,7 @@ test('一场代读一次都没成功时：列表要说"失败"，点它不许静
   const reading = fs.readFileSync(path.join(root, 'agent', 'lib', 'guided-reading.js'), 'utf8')
   // 服务端：只有"没有成功结果、也不在跑"这一种才算失败态 —— 有结果的行点开就是上次的成品，
   // 后来某次失败不能把它标成失败（那会让用户以为自己没读过）。
-  assert.match(recv, /const fail = !hit && !\(Number\(pend\.n\) > 0\)/, '失败态要排除"有结果"和"在跑"两种')
+  assert.match(recv, /const failure = !hit && !Number\(pend\.n\) \? lastFail\.get\(r\.conv\) : null/, '失败态要排除"有结果"和"在跑"两种')
   assert.match(recv, /lastError: String\(fail\.error \|\| fail\.content/, '要把失败原因带回列表')
   // 侧栏：失败行要自己写"失败"，点击要把原因说出来（以前是静默 return，点了什么都不发生）
   assert.match(sidebar, /● 代读失败/, '列表行要标出失败')

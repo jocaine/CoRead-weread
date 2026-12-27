@@ -1,5 +1,10 @@
-import { validOnwardHandoff, handoffPartsInSelection } from '../../extension/onward-handoff-model.js'
-import { readingBlocks } from '../../extension/guided-reading-model.js'
+import { validOnwardHandoff } from '../../extension/shared/onward-handoff-model.js'
+import { readingBlocks } from './guided-reading-blocks.js'
+
+/** 选出与选区重叠的交代片段（后台保存回复注释时用）。 */
+export function handoffPartsInSelection(handoff, start, end) {
+  return handoff.parts.filter(p => p.start < end && p.end > start)
+}
 // 回复注释独立于问题正文保存；选区位置以侧栏正文的文字顺序为准，不把排版符号算进去。
 export function normalizeReplyAnnotations(value, { store, conv, normalizeConv = value => String(value) } = {}) {
   if (value == null) return []

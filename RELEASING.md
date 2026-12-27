@@ -46,7 +46,9 @@
 | 代读提示词、模型调用、检索等后台改动，旧扩展仍能提交和显示结果 | 只提高 `receiver/package.json` 的版本。保持扩展版本与 `installer/extension-release.json` 一致 | 已装扩展的用户只更新 Windows 程序，商店不用重新送审 |
 | 新输入框、按钮、浏览器权限或旧页面无法显示的内容 | 决定送审时才提高 `extension/manifest.json` 的版本，同时更新配套后台版本 | 另出商店包。新界面要等用户装上新版扩展才会出现 |
 
-便携包保留 `extension\`，供首次手动安装和桌面更新器读版本。扩展版本未变时，打包只取 `installer/extension-release.json` 记录的那次提交，包括后台要用的共用文件。即使开发目录有新页面也不会混进去。取不到该提交、扩展版本倒退或随包代读检查失败时停止打包。
+便携包保留 `extension\`，供首次手动安装和桌面更新器读版本。扩展版本未变时，打包只取 `installer/extension-release.json` 记录的那次提交。即使开发目录有新页面也不会混进去。取不到该提交、扩展版本倒退或随包代读检查失败时停止打包。
+
+前后端共用的模块只在 `extension/shared/` 写一份（前端直接用；后台只引用这一目录）。打包时脚本把它复制到包内 `internal/extension/shared/`，后台运行不依赖已上架扩展里的同名文件。后台引用 `extension/` 下其它文件、或引用不存在的共用文件，打包直接中止；`agent/test/backend-extension-decoupling.test.js` 在开发时也拦。
 
 本地双击 `installer\Build-Release.cmd`，产物在 `installer\build\out\`。扩展未升版时跳过商店包，目录里的历史包保留。单独执行 `node installer/pack-store-extension.cjs` 可显式重建同版商店包。
 

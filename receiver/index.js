@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { readerFormat, READER_MIME } from '../extension/reader-format.js'
-import { validOnwardHandoff } from '../extension/onward-handoff-model.js'
+import { readerFormat, READER_MIME } from '../extension/shared/reader-format.js'
+import { validOnwardHandoff } from '../extension/shared/onward-handoff-model.js'
 /**
  * CoRead 本地接收端
  * 监听来自 Chrome 扩展的标注、正文、章节事件，写入本地文件。
@@ -55,7 +55,7 @@ import { checkCapability } from '../agent/lib/model-capabilities.js'
 import { readVideoTranscript, saveVideoTranscript } from '../agent/lib/video-transcripts.js'
 import { normalizeReplyAnnotations } from '../agent/lib/reply-annotations.js'
 import { getReadingDocument, changeReadingNote, listReadingSummaries, manageReading, readingConversationAnnotation } from '../agent/lib/guided-reading-document.js'
-import { normalizeReadingAnchors } from '../extension/guided-reading-model.js'
+import { normalizeReadingAnchors } from '../extension/shared/guided-reading-model.js'
 import { syncVideoMeta, syncVideoViewed } from '../agent/lib/video-meta.js'
 
 function readingSummary(message) {

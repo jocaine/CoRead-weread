@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { openChatStore, rowToMessage } from '../lib/chat-store.js'
-import { validOnwardHandoff } from '../../extension/onward-handoff-model.js'
+import { validOnwardHandoff } from '../../extension/shared/onward-handoff-model.js'
 import { recentOnwardQuestions, onwardReader, parseOnwardSummary } from '../lib/onward-reading-prompts.js'
 
 test('同书最近的发言只取用户亲自输入的提问和备注，历史为空或消息已删时不猜', t => {

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { rowToMessage } from './chat-store.js'
-import { readingBlocks, normalizeReadingAnchors } from '../../extension/guided-reading-model.js'
+import { readingBlocks } from './guided-reading-blocks.js'
+import { normalizeReadingAnchors } from '../../extension/shared/guided-reading-model.js'
 import { cleanXhsNoteText, isXhsNoteSource } from './xhs-note-text.js'
 
 /**

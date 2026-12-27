@@ -1,5 +1,5 @@
 import { splitQuotedQuestion } from './chat-input.js'
-import { buildOnwardHandoff } from '../../extension/onward-handoff-model.js'
+import { buildOnwardHandoff } from '../../extension/shared/onward-handoff-model.js'
 
 // lead 只存在于模型和后台之间。保存、进度通知、原文回查仍使用已发行的 version 1。
 // 起句由判断步骤选定，写作时不让模型重新猜编号。旧的完整 parts 仍交给原校验器。

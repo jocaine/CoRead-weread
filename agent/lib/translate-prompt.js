@@ -1,4 +1,4 @@
-import { TRANSLATE_SYSTEM_PROMPT, TRANSLATE_SYSTEM_PROMPT_OCR } from '../../extension/translate-protocol.js'
+import { TRANSLATE_SYSTEM_PROMPT, TRANSLATE_SYSTEM_PROMPT_OCR } from '../../extension/shared/translate-protocol.js'
 
 // 2.0.7 / 2.0.8 翻译失败重试时会在原规则后加这一句，仍需沿用同一档译法。
 const retry = '\n上一次没有按格式返回。这次只输出那一个 JSON 对象，不要任何解释、前缀或代码块。'

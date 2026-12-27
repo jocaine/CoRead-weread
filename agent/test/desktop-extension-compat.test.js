@@ -25,7 +25,8 @@ function useReleasedModules(browser) {
     resolve(name, context, next) {
       if (name.startsWith('.') && context.parentURL?.startsWith('file:')) {
         const url = new URL(name, context.parentURL).href
-        if (url.startsWith(source)) return next(target + url.slice(source.length), context)
+        // 后台共用模块的唯一真源是 extension/shared/（由打包复制进包），不随旧扩展快照替换。
+        if (url.startsWith(source) && !url.startsWith(source + 'shared/')) return next(target + url.slice(source.length), context)
       }
       return next(name, context)
     },
@@ -66,8 +67,9 @@ test('后台兼容仍接收更新的每一版浏览器扩展', async t => {
         if (fs.statSync(path.join(expected, file)).isFile()) checkCopy(expected, dir, file)
       }
     }
-    const shared = path.join(programs, 'extension')
-    for (const file of fs.readdirSync(shared)) checkCopy(dir, shared, file)
+    const shared = path.join(programs, 'extension', 'shared')
+    const repoShared = path.join(repo, 'extension', 'shared')
+    for (const file of fs.readdirSync(shared)) checkCopy(repoShared, shared, file)
     pages.set(version, dir)
   } else {
     const hooks = useReleasedModules(pages.values().next().value)

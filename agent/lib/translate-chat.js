@@ -16,13 +16,12 @@
  * 本模块每次调用前重读配置（与以前一样，改完配置无需重启）；不打印、不返回 Key。
  */
 import { resolveApiConfig, resolveVisionConfig, API_CONFIG_FILE, ENV_FILE } from './api-config.js'
-import { buildChatBody, chatCompletionsUrl } from '../../extension/translate-protocol.js'
+import { buildChatBody, chatCompletionsUrl } from './translate-wire.js'
 import { translationSystem } from './translate-prompt.js'
 
-// 这两个时限是本机服务自己的策略，必须由后台自带：便携包随包发的是
-// 已发行的扩展（其 translate-protocol.js 还没有这两个导出），后台不能反过来
-// 依赖工作区里未发行的扩展常量，否则 receiver 一启动就因缺少导出而退出。
-// 数值与扩展侧约定一致：普通 60 秒，本机服务最多接受调用方要到 300 秒。
+// 这两个时限是本机服务自己的策略，由后台自己保有（见 agent/lib/shared/ 的拆分，
+// 后台运行不再引用 extension/ 里的文件）。数值与扩展侧约定一致：
+// 普通 60 秒，本机服务最多接受调用方要到 300 秒。
 const TRANSLATE_CHAT_TIMEOUT_MS = 60_000
 const TRANSLATE_CHAT_MAX_TIMEOUT_MS = 300_000
 

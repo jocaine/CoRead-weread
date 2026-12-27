@@ -21,7 +21,7 @@ import {
   readSpeechConfig, resolveAsrConfig, resolveAsrProtocol, synthesizeSpeech, isDeepSeekHost,
   transcribeDeepSeekSpeech, transcribeOpenAiSpeech, transcribeCustomSpeech,
 } from './local-speech.js'
-import { chatCompletionsUrl } from '../../extension/translate-protocol.js'
+import { chatCompletionsUrl } from './translate-wire.js'
 
 /** 1×1 红点 PNG：用作图片输入探测的最小载荷。 */
 const TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC'

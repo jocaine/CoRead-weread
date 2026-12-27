@@ -1,6 +1,6 @@
 import { createGuidedReadingRun } from '../../lib/guided-reading-graph.js'
 import { TURN_INDEX_VERSION } from '../../lib/discussion-turn-index.js'
-import { readingBlocks } from '../../../extension/guided-reading-model.js'
+import { readingBlocks } from '../../lib/guided-reading-blocks.js'
 import { evaluationModel } from './eval-model.mjs'
 
 // 候选来自固定样例。让生产代码完成派题、回看原话、取舍和成稿，不读写个人问答。

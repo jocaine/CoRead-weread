@@ -64,7 +64,7 @@ function stageExtension(root, target, plan = extensionPlan(root)) {
     // 直接从已确认的提交取出扩展。找不到该提交就报错，不能悄悄改用开发中的文件。
     const tree = stable.commit + ':extension'
     const entries = git(root, 'ls-tree', '-z', '--name-only', tree).toString('utf8').split('\0')
-      .filter(name => isRuntime(name) || ['vendor', 'icons', 'THIRD-PARTY.md', 'manifest.json'].includes(name))
+      .filter(name => isRuntime(name) || ['vendor', 'icons', 'shared', 'THIRD-PARTY.md', 'manifest.json'].includes(name))
     const archive = git(root, '-c', 'core.autocrlf=false', 'archive', '--format=tar', tree, '--', ...entries)
     execFileSync(process.platform === 'win32' ? 'tar.exe' : 'tar', ['-xf', '-', '-C', target],
       { input: archive, windowsHide: true })
@@ -73,7 +73,13 @@ function stageExtension(root, target, plan = extensionPlan(root)) {
       .toString('utf8').split('\0').filter(Boolean).map(file => file.slice('extension/'.length))
     const runtime = fs.readdirSync(src, { withFileTypes: true })
       .filter(file => file.isFile() && isRuntime(file.name)).map(file => file.name)
-    for (const file of ['manifest.json', 'THIRD-PARTY.md', ...runtime, ...tracked]) {
+    // 共用模块（extension/shared/）：前后端共用的唯一一份，打进商店扩展时一并带上。
+    const sharedDir = path.join(src, 'shared')
+    const sharedRuntime = fs.existsSync(sharedDir)
+      ? fs.readdirSync(sharedDir, { withFileTypes: true })
+        .filter(file => file.isFile() && isRuntime(file.name)).map(file => 'shared/' + file.name)
+      : []
+    for (const file of ['manifest.json', 'THIRD-PARTY.md', ...runtime, ...sharedRuntime, ...tracked]) {
       const source = path.join(src, file)
       if (!fs.lstatSync(source).isFile()) throw Error('不是普通文件：' + file)
       const output = path.join(target, file)
