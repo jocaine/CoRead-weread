@@ -155,7 +155,7 @@ test('测试包入口与正式发版分开，包名和标记都不冒充正式�
   assert.match(bytes.toString('ascii'), /pack-portable-zip\.ps1"?\s+-Test/)
   const pack = fs.readFileSync(path.join(root, 'installer', 'pack-portable-zip.ps1'), 'utf8')
   assert.match(pack, /\[switch\]\$Test/)
-  assert.match(pack, /CoRead-\$ver-test\.zip/)
+  assert.match(pack, /CoRead-\$ver-test-\$testId\.zip/)
   assert.match(pack, /TEST-BUILD\.txt/)
   assert.doesNotMatch(fs.readFileSync(path.join(root, 'installer/Build-Release.cmd'), 'utf8'),
     /pack-portable-zip\.ps1[^\r\n]*-Test/, '正式发版入口不应打测试包')

@@ -15,7 +15,7 @@
 #
 # 测试包（不升版本号、不发版，扩展取当前工作区，可包含未提交改动）：
 #   powershell -ExecutionPolicy Bypass -File installer\pack-portable-zip.ps1 -Test
-# 产物：installer\build\test\CoRead-<版本>-test.zip
+# 产物：installer\build\test\CoRead-<版本>-test-<YYYYMMDD-HHmmss>.zip（按打包时间自动命名）
 
 param(
   [string]$StageDir = (Join-Path $PSScriptRoot 'build\portable'),
@@ -119,6 +119,17 @@ if (-not (Test-Path $desktopPackage)) { Fail '找不到 receiver\package.json' }
 $ver = ([System.IO.File]::ReadAllText($desktopPackage, [System.Text.Encoding]::UTF8) | ConvertFrom-Json).version
 if ($ver -notmatch '^\d+\.\d+\.\d*[02468]$') { Fail 'Windows 后台版本必须是三段数字，最后一段为偶数' }
 Write-Host "Windows 后台版本: $ver`n"
+
+$testId = ''
+if ($Test) {
+  $baseId = Get-Date -Format 'yyyyMMdd-HHmmss'
+  $testId = $baseId
+  $n = 2
+  while (Test-Path -LiteralPath (Join-Path $OutDir "CoRead-$ver-test-$testId.zip")) {
+    $testId = "$baseId-$n"
+    $n++
+  }
+}
 
 # ── 1. 干净暂存目录 ─────────────────────────────────────────────────
 # 先检查有没有正在运行的 CoRead 占着这些目录。
@@ -550,6 +561,7 @@ if ($Test) {
     '版本号沿用仓库当前值，没有升版；不要把此包上传到发布源，也不要当正式包发给用户。',
     '扩展来自生成时的当前工作区 extension\（包含未提交改动，可能与已上架版本不同）。',
     '',
+    ('测试包标识: ' + $testId),
     ('打包时间: ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')),
     ('后台版本: ' + $ver),
     ('Git 提交: ' + $(if ($gitHead) { $gitHead } else { '（读取失败）' })),
@@ -562,7 +574,7 @@ if ($Test) {
     $stamp += '打包时工作区没有未提交改动。'
   }
   [IO.File]::WriteAllText((Join-Path $StageDir 'TEST-BUILD.txt'), (($stamp -join "`r`n") + "`r`n"), [Text.Encoding]::UTF8)
-  Write-Step 'TEST-BUILD.txt（测试包标记）'
+  Write-Step ('TEST-BUILD.txt（测试包标记，标识 ' + $testId + '）')
 }
 
 
@@ -743,7 +755,7 @@ Write-Step '✅ 无个人数据、无密钥、无备份残留'
 # ── 6. 压成 zip（用 .NET，确保条目路径是正斜杠）──────────────────────
 Write-Host "`n--- 压缩 ---"
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
-if ($Test) { $zipPath = Join-Path $OutDir "CoRead-$ver-test.zip" }
+if ($Test) { $zipPath = Join-Path $OutDir "CoRead-$ver-test-$testId.zip" }
 else { $zipPath = Join-Path $OutDir "CoRead-$ver-portable.zip" }
 Remove-Item $zipPath -Force -EA SilentlyContinue
 
@@ -753,7 +765,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 # 为什么：用户把 zip 解到 D:\ 时得到的应该是 D:\CoRead-<版本>\ 一个文件夹，
 # 而不是 Start-CoRead.vbs / internal\ / extension\ 等一堆文件直接散在 D:\ 根上。
 # 用 ZipArchive 手写前缀（不换 StageDir：后面的明细校验与说明还要用这个暂存目录）。
-if ($Test) { $zipRoot = "CoRead-$ver-test" } else { $zipRoot = "CoRead-$ver" }
+if ($Test) { $zipRoot = "CoRead-$ver-test-$testId" } else { $zipRoot = "CoRead-$ver" }
 $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
   $null = $archive.CreateEntry("$zipRoot/")
