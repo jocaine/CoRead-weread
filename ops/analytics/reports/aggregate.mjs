@@ -301,10 +301,10 @@ export function createReport(input, now = Date.now()) {
     }
     if (report.current.includesToday) report.warnings.push('含尚未过完的今天。')
     if (source.events && report.current.status === 'no_matching_events') report.warnings.push('指定范围内没有匹配记录。')
-    if (source.events && report.current.status === 'no_starts') report.warnings.push('有动作记录，但未找到符合条件的发起或新人授权。')
+    if (source.events && report.current.status === 'no_starts') report.warnings.push('有动作记录，但未找到符合条件的发起或新人首次计入。')
     report.rules = [
-      '人数按已同意统计的安装去重，不能相加各组人数。日期含首尾，版本指扩展版本。未记录的比例为 null。',
-      '按首次发起、发现收藏或首次同意的日期与版本分组，后续结果追踪至 asOf。observations 只计期间发生的事件。',
+      '人数按已计入统计的安装去重，不能相加各组人数。日期含首尾，版本指扩展版本。未记录的比例为 null。',
+      '按首次发起、发现收藏或首次计入统计的日期与版本分组，后续结果追踪至 asOf。observations 只计期间发生的事件。',
       '主动操作含书内提交和收藏绑定。requests 计书内提交和每条发现的收藏。显示不等于读完，缺少记录不代表卸载。',
       'shownWithin24h 按已满 24 小时的发起计次。full7d 只看已满 168 小时的新人。回访从首次显示后算，等目标日结束。',
       '差值为当前减对照，Points 表示百分点。样本数看 eligible 或 samples，未满观察期不能直接比较流失。',

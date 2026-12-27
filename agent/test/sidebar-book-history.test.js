@@ -52,6 +52,8 @@ function makeEl(id = '') {
     value: '',
     textContent: '',
     _html: '',
+    labels: [],
+    selectedOptions: [],
     get innerHTML() { return this._html },
     set innerHTML(v) { this._html = String(v); this.children = [] },
     title: '',
@@ -63,7 +65,9 @@ function makeEl(id = '') {
     addEventListener(t, fn) { (this._h[t] = this._h[t] || []).push(fn) },
     removeEventListener(t, fn) { this._h[t] = (this._h[t] || []).filter((f) => f !== fn) },
     dispatch(t, ev) { for (const f of (this._h[t] || []).slice()) f(ev) },
-    appendChild(c) { this.children.push(c); c.parent = this; return c },
+    appendChild(c) { if (c.parent && c.parent.children) c.parent.children = c.parent.children.filter((x) => x !== c); this.children.push(c); c.parent = this; return c }, // 真 DOM：已在树里的节点是移动，不是复制
+    append(...xs) { for (const x of xs) this.appendChild(x) },
+    before() {},
     removeChild(c) { this.children = this.children.filter((x) => x !== c); return c },
     remove() { const p = this.parent; if (p && p.children) p.children = p.children.filter((x) => x !== this) },
     querySelector() { return makeEl() },
@@ -156,7 +160,8 @@ function loadSidebar({ history = [], bookHistory = {}, failFirstBook = '' } = {}
   class EventSourceStub { constructor() { this.onopen = null; this.onmessage = null; this.onerror = null } close() {} }
   const ctx = {
     document: doc,
-    window: { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
+    window: { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }),
+      CoReadVideoUrl: { xhsId: () => '', douyinKind: () => '', isVideoUrl: () => false } },
     chrome: chromeStub,
     fetch: fetchStub,
     EventSource: EventSourceStub,
@@ -171,6 +176,7 @@ function loadSidebar({ history = [], bookHistory = {}, failFirstBook = '' } = {}
     navigator: { userAgent: 'node' },
     CoReadGraphView: undefined,
   }
+  ctx.MutationObserver = class { constructor() {} observe() {} disconnect() {} }
   ctx.globalThis = ctx
   ctx.self = ctx
 
@@ -180,6 +186,10 @@ function loadSidebar({ history = [], bookHistory = {}, failFirstBook = '' } = {}
   applyBookContext,
   bookLoaded: (base) => _bookHistLoaded.has(base),
   bookLoading: () => _bookHistLoading,
+  addUserBubble: (content, bookId) => addBubble('user', content, null, null, bookId),
+  order: (book) => document.getElementById('msgs').children
+    .filter((el) => (el.dataset.book || '') === book)
+    .map((el) => ({ cls: String(el.className), id: el.dataset.messageId || '', text: el.textContent || el.innerHTML || '' })),
   state: () => {
     const msgs = document.getElementById('msgs')
     const cls = (c) => msgs.children.filter((el) => String(el.className).split(/\\s+/).includes(c))
@@ -273,6 +283,43 @@ test('补拉失败不记账：下次切回会重试，成功后才算拉过', as
   const hits = calls.filter((c) => c.url.includes('/history?book=' + B3)).length
   assert.equal(hits, 2, '失败那次 + 重试那次')
   assert.equal(X.state().users, 2, '重试成功后气泡出来了')
+})
+
+test('历史用户消息只有 bookKey 时，提问气泡仍按书显示', async () => {
+  const oldQuestion = { role: 'user', content: '只有会话书标识的旧问题', _ts: 1788300000000, bookKey: B3 }
+  const oldAnswer = { role: 'assistant', content: '旧回答', _ts: 1788300001000, bookKey: B3 }
+  const { X } = loadSidebar({ history: [Q1, A1], bookHistory: { [B3]: [oldQuestion, oldAnswer] } })
+  await waitFor(() => X.state().users === 1, '首屏历史回放')
+
+  X.applyBookContext({ bookId: B3, bookTitle: '旧书' })
+  await waitFor(() => X.bookLoaded(B3), '按书补拉完成')
+  await flush(6)
+
+  const s = X.state()
+  assert.match(s.userText, /只有会话书标识的旧问题/, '只有 bookKey 的旧提问也要渲染')
+  assert.equal(s.visibleUsers, 1, '旧提问要带上 bookKey 对应的书标记并保持可见')
+})
+
+test('对话中途重排历史：没有落库编号的本地提问不能被甩到最前面', async () => {
+  const q1 = { id: 1, role: 'user', content: '最近这本书的问题', _ts: 1791700000000, bookId: B1 }
+  const a1 = { id: 2, role: 'assistant', content: '最近这本书的回答', _ts: 1791700001000, bookKey: B1 }
+  const q2 = { id: 10, role: 'user', content: '旧书里的老问题', _ts: 1788300000000, bookId: B2 }
+  const a2 = { id: 11, role: 'assistant', content: '旧书里的老回答', _ts: 1788300001000, bookKey: B2 }
+  const { X } = loadSidebar({ history: [q1, a1], bookHistory: { [B2]: [q2, a2] } })
+  await waitFor(() => X.state().users === 1, '首屏历史回放')
+  X.applyBookContext({ bookId: B2, bookTitle: '旧书' })
+  await waitFor(() => X.bookLoaded(B2), '按书补拉完成')
+  await flush(6)
+  // 模拟 submit 回执还没回来（或没有编号）时本地画出的提问气泡。
+  X.addUserBubble('刚问出口的问题', B2)
+  assert.deepEqual(X.order(B2).map((n) => n.id), ['10', '11', ''], '本地提问先跟在旧的回答后面')
+  // 对话中途再次触发 loadHistory（阅读器推书 / 恢复轮询都会走这里）。
+  await X.loadHistory()
+  await flush(6)
+  const after = X.order(B2)
+  assert.deepEqual(after.map((n) => n.id), ['10', '11', ''], '重排后有编号的历史仍按 id 升序，无编号的本地提问留在原位')
+  assert.match(after[2].text, /刚问出口的问题/, '提问气泡没有被甩到消息区最前面')
+  assert.doesNotMatch(after[0].text, /刚问出口的问题/, '最前面仍是旧问题，不是本地新提问')
 })
 
 // ── 静态闸门：SSE 补渲染的 assistant 气泡必须带书标记 ─────────────────────────

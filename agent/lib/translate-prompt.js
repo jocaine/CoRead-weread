@@ -10,13 +10,16 @@ const fast = [
   '保留编号、引文、脚注和代码。先去掉句中的换行再翻译，禁止在半句话中间换行。保留原有分段、诗行和列表。',
 ].join('\n')
 const precise = [
-  '通读全段，分清感知者与被感知的事物，理清引述和转折。代词易混就用具体名词替代“它”。',
-  '按现代汉语的节奏重组，长定语拆成短句，尽量用主动句。保留原文的留白、反讽、重复和语气，残句不续写。',
-  '交稿前逐句审校否定范围、条件方向、数量上下限、单位和推测强弱，不补解释或结论。只交定稿。',
-  '同一概念译名一致。已有中文只转简体，不润色。',
-  '保留编号、引文、脚注和代码。保留段落、诗行和列表。普通段落按空行分隔，段内因排版折开的句子必须连成一行。',
+  '先通读全段，理解作者在说什么、用什么口吻说，再拟一份忠实的中文初稿。已有中文只转简体，不改写。',
+  '对照原文审校初稿，检查有无误译、遗漏或擅自补充。分清观察者和观察对象，代词易混就用具体名词。核对否定、条件、推测和数量的含义。原文没有说定的，译文也不要说死。',
+  '再把译文当作中文独立读一遍。按中文习惯理顺生硬的句子，长定语可拆成独立的句子。保留作者的语气、节奏、刻意的重复和留白，译得准确自然的地方就保留。',
+  '同一概念译名一致。残句不续写，不加译注或解释。保留编号、引文、脚注和代码。',
+  '先去掉句中的换行再翻译，禁止在半句话中间换行。保留原有分段、诗行和列表。',
+  '只交定稿，不展示初稿、分析或审校意见。',
 ].join('\n')
-const terms = '习语按场景译出说话人的真实用意，切勿照字面硬译。普通叙述不附外文。仅当作者专门解释同一词的不同含义时，按“原词（中文义项）”分别译出各义，后文不重复标注。'
+const idioms = '习语按场景译出说话人的真实用意，切勿照字面硬译。普通叙述不附外文。'
+const fastTerms = idioms + '仅当作者专门解释同一词的不同含义时，按“原词（中文义项）”分别译出各义，后文不重复标注。'
+const preciseTerms = idioms + '作者讨论一词多义时，每个意思都要译成中文。可用“原词（中文义项）”区分，正文已给出中文义项时不重复加括注。'
 const scan = '正文来自截图识别。只修正上下文能确定的错字和断词，保留真正的连字符，缺损处不要猜补。'
 const output = '只输出一个完整的 JSON 对象 {"translation":"译文"}，对话用中文引号。不输出说明或代码块。'
 
@@ -28,5 +31,6 @@ export function translationSystem({ system, content, maxTokens }) {
   const original = system.slice(0, system.length - suffix.length)
   const ocr = original === TRANSLATE_SYSTEM_PROMPT_OCR
   if (!ocr && original !== TRANSLATE_SYSTEM_PROMPT) return system
-  return [task, maxTokens === 16384 ? precise : fast, terms, ocr && scan, output].filter(Boolean).join('\n') + suffix
+  const rules = maxTokens === 16384 ? [precise, preciseTerms] : [fast, fastTerms]
+  return [task, ...rules, ocr && scan, output].filter(Boolean).join('\n') + suffix
 }

@@ -51,19 +51,20 @@ test('语音识别默认用 DeepSeek API，切换方式时保留模型目录和 
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'coread-speech-config-'))
   const file = path.join(directory, 'config.json')
   try {
-    assert.deepEqual(await readSpeechConfig(file), { provider: 'deepseek', directory: '', ttsVoice: 'stella' })
+    const defaults = { protocol: 'auto', model: '', template: '', customBase: '', customKey: '' }
+    assert.deepEqual(await readSpeechConfig(file), { provider: 'deepseek', directory: '', ttsVoice: 'stella', ...defaults })
     await setSpeechProvider('local', file)
-    assert.deepEqual(await readSpeechConfig(file), { provider: 'local', directory: '', ttsVoice: 'stella' })
+    assert.deepEqual(await readSpeechConfig(file), { provider: 'local', directory: '', ttsVoice: 'stella', ...defaults })
     fs.writeFileSync(file, JSON.stringify({ provider: 'local', directory: '/models/sensevoice', ttsVoice: 'tide' }))
     await setSpeechProvider('deepseek', file)
     assert.deepEqual(await readSpeechConfig(file), {
-      provider: 'deepseek', directory: '/models/sensevoice', ttsVoice: 'tide',
+      provider: 'deepseek', directory: '/models/sensevoice', ttsVoice: 'tide', ...defaults,
     })
     await setTtsVoice('stella', file)
     assert.equal((await readSpeechConfig(file)).ttsVoice, 'stella')
     await assert.rejects(setTtsVoice('other', file), /语音音色/)
     fs.writeFileSync(file, '{')
-    assert.deepEqual(await readSpeechConfig(file), { provider: 'deepseek', directory: '', ttsVoice: 'stella' })
+    assert.deepEqual(await readSpeechConfig(file), { provider: 'deepseek', directory: '', ttsVoice: 'stella', ...defaults })
     await assert.rejects(setSpeechProvider('other', file), /不支持的语音识别方式/)
   } finally { fs.rmSync(directory, { recursive: true, force: true }) }
 })
@@ -223,7 +224,7 @@ test('DeepSeek 语音识别遇到服务繁忙会重试，格式错误不重试�
 
   await assert.rejects(transcribeDeepSeekSpeech(Buffer.alloc(2), {
     config: { apiBase: '', apiKey: '' },
-  }), /模型 API/)
+  }), /模型配置/)
 })
 
 test('DeepSeek 语音合成：请求音色与格式、返回 WAV、计费字符上限和错误提示', async () => {
@@ -258,7 +259,7 @@ test('DeepSeek 语音合成：请求音色与格式、返回 WAV、计费字符�
   }), /内容审核/)
   await assert.rejects(synthesizeDeepSeekSpeech('你好', {
     config: { apiBase: '', apiKey: '' },
-  }), /模型 API/)
+  }), /模型配置/)
 })
 
 test('DeepSeek 语音合成遇到服务繁忙会重试', async () => {

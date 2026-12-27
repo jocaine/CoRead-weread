@@ -29,6 +29,7 @@
 import fs from 'fs'
 import path from 'path'
 import { writeFileAtomic } from './atomic-write.js'
+import { formatMessageTime } from './local-time.js'
 import { legacyFreeConversationsFile } from './paths.js'
 
 // 默认自由对话：历史哨兵书 key。旧版本所有自由对话都挂在它下面，保持原样即
@@ -71,6 +72,41 @@ export function deriveTitle(text, max = 24) {
   const t = String(text || '').replace(/\s+/g, ' ').trim()
   if (!t) return ''
   return t.length > max ? t.slice(0, max) + '…' : t
+}
+
+// 与 index.js / l3-tasks.js 同一个实测校准：中文为主的历史，1 字符 ≈ 0.62 token。
+const TOKEN_PER_CHAR = 0.62
+export const FREE_HISTORY_TOKEN_BUDGET = 24000
+const estimateTokens = text => Math.ceil(String(text || '').length * TOKEN_PER_CHAR)
+
+/**
+ * 自由模式多轮对话：交给 13 入口调查 Agent 的前文。
+ * 不按消息条数截断（12 条对聊天太少）；按估算 token 从最新往前取，整轮保留、从 user 开始。
+ * 预算 24000 token ≈ 3.87 万字符，给系统提示、本轮提问和调查工具结果留出上下文余量。
+ * 助手回答里的 [R#] 是上一轮自己的局部编号，不能跨轮复用，发前删掉。
+ * 带 timestamp 的消息在开头加本地发送时间 [2026-12-25 23:50 周五]：QQ 这类消息可能隔一天才
+ * 发下一句，模型要看出中间隔了多久；时间前缀也计入 token 预算。
+ */
+export function recentFreeHistory(history, { maxTokens = FREE_HISTORY_TOKEN_BUDGET } = {}) {
+  const rows = (Array.isArray(history) ? history : [])
+    .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+    .map(m => {
+      const content = m.role === 'assistant' ? m.content.replace(/\s*\[R\d+\]/g, '') : m.content
+      const stamp = formatMessageTime(m.timestamp)
+      return { role: m.role, content: stamp ? stamp + ' ' + content : content }
+    })
+    .filter(m => m.content.trim())
+  const out = []
+  let tokens = 0
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]
+    const cost = estimateTokens(row.content)
+    if (tokens + cost > maxTokens) break
+    out.unshift(row)
+    tokens += cost
+  }
+  while (out.length && out[0].role === 'assistant') out.shift()
+  return out
 }
 
 /**

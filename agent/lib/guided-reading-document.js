@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { rowToMessage } from './chat-store.js'
 import { readingBlocks, normalizeReadingAnchors } from '../../extension/guided-reading-model.js'
+import { cleanXhsNoteText, isXhsNoteSource } from './xhs-note-text.js'
 
 /**
  * 一本书已完成的代读摘要（阅读器用它把覆盖范围标回原书页）。
@@ -51,6 +52,34 @@ export function getReadingDocument(store, id) {
   const row = store.getMessage(Number(id))
   const message = row && rowToMessage(row)
   const reading = message?.payload?.guidedReading
+  const recommendation = message?.payload?.videoRecommendation
+  // 视频 / 笔记的推荐结果保存评分、评语与用于评分的整理稿（sourceText，可能没有）；
+  // 原稿仍在发起推荐的提问里。打开字幕原文时按只读来源文档取回，不必重新抓取平台字幕。
+  if (message?.role === 'assistant' && message.status === 'ok' && !reading?.sourceText && Number.isFinite(Number(recommendation?.score))) {
+    const questionRow = message.replyTo ? store.getMessage(message.replyTo) : null
+    const question = questionRow && rowToMessage(questionRow)
+    const request = question?.role === 'user' ? question.payload?.videoRecommendation : null
+    if (request?.version === 1 && typeof request.text === 'string' && request.text.trim()) {
+      const note = request.scope === 'note'
+      const title = String(request.title || message.bookTitle || (note ? '笔记' : '视频'))
+      // 推荐时先润色再评分；查看字幕 / 原文时优先展示实际用于评分的那份整理稿。
+      // 老记录没有 sourceText，仍回落到提问里保存的原稿。
+      const cleanedFallback = isXhsNoteSource(request.sourceUrl, request.scope) ? cleanXhsNoteText(request.text) : ''
+      const sourceText = typeof recommendation.sourceText === 'string' && recommendation.sourceText.trim()
+        ? recommendation.sourceText : (cleanedFallback || request.text)
+      const url = /^https?:\/\//i.test(request.sourceUrl || '') ? request.sourceUrl : ''
+      const sourceReading = {
+        version: 1, scope: note ? '整条笔记' : '整个视频', title, sourceText, chars: sourceText.length, url,
+      }
+      const sourceKey = 'source:' + createHash('sha256').update((url || message.bookKey) + '\0' + sourceText).digest('hex')
+      const replyKey = 'reply:' + message.id
+      return { id: message.id, conversation: message.bookKey, createdAt: message.timestamp, title,
+        reading: sourceReading, content: message.content || '', sources: [], sourceOnly: true,
+        blocks: [{ id: 'source-full', kind: 'source', title: note ? '本次笔记原文' : '本次字幕',
+          start: 0, end: sourceText.length, text: sourceText }],
+        sourceKey, replyKey, notes: [...store.listReadingNotes(sourceKey), ...store.listReadingNotes(replyKey)] }
+    }
+  }
   if (message?.role !== 'assistant' || message.status !== 'ok' || (!reading?.sourceText || reading.deletedAt)) throw Error('未找到已完成的代读结果，请确认主程序已更新。')
   const sourceKey = 'source:' + createHash('sha256').update((reading.url || message.bookKey) + '\0' + reading.sourceText).digest('hex')
   const replyKey = 'reply:' + message.id

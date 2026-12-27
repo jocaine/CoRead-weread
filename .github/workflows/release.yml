@@ -38,18 +38,18 @@ jobs:
       - name: 取出代码
         uses: actions/checkout@v4
 
-      # 浅检出只包含本次提交。只发桌面版时，另取一次上架扩展对应的提交，
-      # 不拉取整个仓库历史，也不切换当前工作目录。
-      - name: 准备已发行的浏览器扩展
+      # 除本次提交外，只取仍接收后台更新的扩展。新扩展送审时也要验证上架中的版本。
+      - name: 准备仍接收更新的浏览器扩展
         shell: pwsh
         run: |
           $stable = [IO.File]::ReadAllText('installer/extension-release.json') | ConvertFrom-Json
-          $browser = [IO.File]::ReadAllText('extension/manifest.json') | ConvertFrom-Json
-          if ($browser.version -eq $stable.version) {
-            if ($stable.commit -notmatch '^[0-9a-f]{40}$') { throw '扩展来源提交无效' }
-            git fetch --no-tags --depth=1 origin $stable.commit
-            if ($LASTEXITCODE -ne 0) { throw '无法获取已发行的扩展' }
+          $commits = @($stable.commit)
+          if ($stable.previous) { $commits += $stable.previous.commit }
+          foreach ($commit in $commits) {
+            if ($commit -notmatch '^[0-9a-f]{40}$') { throw '扩展来源提交无效' }
           }
+          git fetch --no-tags --depth=1 origin $commits
+          if ($LASTEXITCODE -ne 0) { throw '无法获取已发行的扩展' }
 
       - name: 装 Node（打包程序与本地模型组件）
         uses: actions/setup-node@v4

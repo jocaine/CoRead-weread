@@ -47,6 +47,7 @@ export function createEmbeddingTraining({
   // 64 的开发实测依据见 docs/local-embedding-training.md「训练触发依据」。
   minQuestions = 64, delayMs = 0, retryMs = 600_000, canTrain = () => true,
   runWorker = (job, options) => runTrainingWorker(job, { runtimeDir, ...options }), log = () => {},
+  onActivated = () => {},
 } = {}) {
   if (!Number.isSafeInteger(minQuestions) || minQuestions < 1) throw Error('训练批量必须是正整数')
   const feedbackFile = path.join(dir, 'feedback.jsonl')
@@ -168,9 +169,15 @@ export function createEmbeddingTraining({
       await runWorker(jobFile, { onSpawn: workerPid => {
         if (!writeFileAtomic(lockFile, JSON.stringify({ pid: process.pid, workerPid }))) throw Error('训练进程锁保存失败')
       } })
+      const previousModelId = embedding.id
       await embedding.activate({ version, trainedThrough, recipeId: job.id, recipeHash: job.recipeHash })
       diagnostic({ stage: 'training-active', version, modelId: embedding.id, trainedThrough })
-      log('本地训练完成，已自动启用新模型；下次检索重建材料向量')
+      log('本地训练完成，已自动启用新模型；正在后台补建材料向量')
+      // 新模型启用后立刻在后台补向量；不等它完成，也不拿补建失败推翻已经成功的训练。
+      try {
+        void Promise.resolve(onActivated({ previousModelId, modelId: embedding.id, trainedThrough }))
+          .catch(error => log(`新模型启用后的后台任务失败：${error.message}`))
+      } catch (error) { log(`新模型启用后的后台任务失败：${error.message}`) }
       return true
     } finally { if (locked) fs.unlinkSync(lockFile) }
   }

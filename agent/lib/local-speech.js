@@ -9,7 +9,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { setTimeout as waitForRetry } from 'node:timers/promises'
-import { SPEECH_CONFIG_FILE, SPEECH_MODEL_DIR, SPEECH_RUNTIME_PACKAGE } from './paths.js'
+import { API_CONFIG_FILE, ENV_FILE, SPEECH_CONFIG_FILE, SPEECH_MODEL_DIR, SPEECH_RUNTIME_PACKAGE } from './paths.js'
 import { isConfigured, resolveApiConfig, resolveTtsConfig } from './api-config.js'
 
 const modelOrigin = 'https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07/'
@@ -63,10 +63,18 @@ async function locateModel(directory, managedDirectory = SPEECH_MODEL_DIR) {
   return null
 }
 
+const SPEECH_PROTOCOLS = new Set(['auto', 'deepseek', 'openai', 'custom'])
+
 export async function readSpeechConfig(file = SPEECH_CONFIG_FILE) {
   const config = await readFile(file, 'utf8').then(JSON.parse).catch(() => null)
   return {
-    provider: config?.provider === 'local' ? 'local' : 'deepseek',
+    // provider: deepseek = 使用对话模型（沿用它的地址与 Key）；local = 本机模型；custom = 其他 API。
+    provider: config?.provider === 'local' ? 'local' : config?.provider === 'custom' ? 'custom' : 'deepseek',
+    protocol: SPEECH_PROTOCOLS.has(config?.protocol) ? config.protocol : 'auto',
+    model: typeof config?.model === 'string' ? config.model : '',
+    template: typeof config?.template === 'string' ? config.template : '',
+    customBase: typeof config?.customBase === 'string' ? config.customBase : '',
+    customKey: typeof config?.customKey === 'string' ? config.customKey : '',
     // 旧版本允许手填目录；现在界面不再让用户填，只保留自动检测旧目录的能力。
     directory: typeof config?.directory === 'string' ? config.directory : '',
     ttsVoice: config?.ttsVoice === 'tide' ? 'tide' : 'stella',
@@ -77,7 +85,12 @@ async function writeSpeechConfig(patch, file = SPEECH_CONFIG_FILE) {
   const current = await readSpeechConfig(file)
   const next = { ...current, ...patch }
   const value = {
-    provider: next.provider === 'local' ? 'local' : 'deepseek',
+    provider: next.provider === 'local' ? 'local' : next.provider === 'custom' ? 'custom' : 'deepseek',
+    protocol: SPEECH_PROTOCOLS.has(next.protocol) ? next.protocol : 'auto',
+    model: String(next.model ?? '').trim(),
+    template: String(next.template ?? ''),
+    customBase: String(next.customBase ?? '').trim().replace(/\/+$/, ''),
+    customKey: String(next.customKey ?? '').trim(),
     ttsVoice: next.ttsVoice === 'tide' ? 'tide' : 'stella',
   }
   if (next.directory) value.directory = next.directory
@@ -91,15 +104,122 @@ async function writeSpeechConfig(patch, file = SPEECH_CONFIG_FILE) {
   }
 }
 
-/** 语音识别用哪种方式：默认 DeepSeek 的 API，用户可主动改成下载本地模型。 */
+/** 语音识别用哪种方式：默认沿用对话模型的服务（deepseek），也可用本机模型或另配 API。 */
 export async function setSpeechProvider(provider, file = SPEECH_CONFIG_FILE) {
-  if (provider !== 'deepseek' && provider !== 'local') throw Error('不支持的语音识别方式。')
+  if (provider === 'follow') provider = 'deepseek'
+  if (!['deepseek', 'local', 'custom'].includes(provider)) throw Error('不支持的语音识别方式。')
   await writeSpeechConfig({ provider }, file)
 }
 
 export async function setTtsVoice(voice, file = SPEECH_CONFIG_FILE) {
   if (!DEEPSEEK_TTS_VOICES.has(voice)) throw Error('不支持这个语音音色。')
   await writeSpeechConfig({ ttsVoice: voice }, file)
+}
+
+/** 地址是不是 DeepSeek 官方服务（只有官方服务才确定提供 /v1/tools/asr 这套语音接口）。 */
+export function isDeepSeekHost(apiBase) {
+  try { return /(^|\.)deepseek\.com$/i.test(new URL(apiBase).hostname) } catch { return false }
+}
+
+/** 选定的接口类型 → 实际要调的接口。auto 只对认得出的 DeepSeek 官方地址走它自己的接口，其余按 OpenAI 兼容试。 */
+export function resolveAsrProtocol(protocol, apiBase) {
+  if (SPEECH_PROTOCOLS.has(protocol) && protocol !== 'auto') return protocol
+  return isDeepSeekHost(apiBase) ? 'deepseek' : 'openai'
+}
+
+/** 「其他 API」的地址与 Key；使用对话模型（deepseek）时沿用对话模型的地址与 Key。 */
+export function asrEndpointConfig(speech, chat) {
+  const follow = speech.provider !== 'custom'
+  const apiBase = follow ? (chat?.apiBase || '') : (speech.customBase || '')
+  const apiKey = follow ? (chat?.apiKey || '') : (speech.customKey || '')
+  return {
+    follow,
+    apiBase: String(apiBase || '').trim().replace(/\/+$/, ''),
+    apiKey: String(apiKey || '').trim(),
+    protocol: resolveAsrProtocol(speech.protocol, apiBase),
+    model: String(speech.model || '').trim(),
+    template: String(speech.template || ''),
+  }
+}
+
+/**
+ * 当前生效的语音识别配置（不含本机模型）。缺什么由 missing 说明，界面与保存校验共用这一处。
+ * @returns {{config: object|null, configured: boolean, missing: string}}
+ */
+export function resolveAsrConfig(speech, chat) {
+  if (speech.provider === 'local') return { config: null, configured: false, missing: '' }
+  const config = asrEndpointConfig(speech, chat)
+  let missing = ''
+  if (speech.provider === 'custom' && !config.apiBase) missing = '请填写其他 API 的地址'
+  else if (speech.provider === 'custom' && !config.apiKey) missing = '请填写其他 API 的 Key'
+  else if (!config.apiBase || !config.apiKey) missing = '请先填写对话模型的 API 地址和 API Key'
+  else if (config.protocol === 'openai' && !config.model) missing = '请填写语音识别模型（OpenAI 兼容接口需要，如 whisper-1）'
+  else if (config.protocol === 'custom') {
+    try { validateAsrTemplate(config.template) } catch (error) { missing = error.message }
+  }
+  return { config, configured: !missing, missing }
+}
+
+/** 自定义语音识别请求模板：JSON 文本里的 body 用 {{audio}} 引用音频（base64 WAV）。 */
+export function validateAsrTemplate(source) {
+  let t
+  try { t = JSON.parse(source) } catch { throw Error('请检查语音识别请求模板的 JSON 格式。') }
+  if (!t || typeof t !== 'object' || Array.isArray(t)) throw Error('语音识别请求模板应为 JSON 对象。')
+  if (t.path != null && typeof t.path !== 'string') throw Error('模板的 path 应为文本。')
+  if (!t.body || typeof t.body !== 'object' || Array.isArray(t.body)) throw Error('模板的 body 应为 JSON 对象。')
+  if (!JSON.stringify(t.body).includes('{{audio}}')) throw Error('模板的 body 中需要 {{audio}}（音频内容）。')
+  if (JSON.stringify(t.body).includes('{{key}}')) throw Error('密钥只能放在请求头里，用 {{key}} 引用。')
+  if (t.headers != null && (typeof t.headers !== 'object' || Array.isArray(t.headers))) throw Error('模板的 headers 应为键值对。')
+  for (const [name, value] of Object.entries(t.headers || {})) {
+    if (typeof value !== 'string' || /^(host|content-length|transfer-encoding|connection|cookie|proxy-authorization)$/i.test(name)
+      || /key|token|authorization|secret/i.test(name) && !value.includes('{{key}}')) {
+      throw Error('密钥请填在 Key 栏，请求头用 {{key}} 引用。')
+    }
+  }
+  if (t.field != null && typeof t.field !== 'string') throw Error('模板的 field 应为文本。')
+  return t
+}
+
+/** 保存语音识别设置（三选一 + 接口类型 + 其他 API 的地址/Key/模型/模板）。 */
+export async function updateSpeechSettings(data, options = {}) {
+  const {
+    configFile = SPEECH_CONFIG_FILE, configApiFile = API_CONFIG_FILE,
+    env = process.env, envFile = ENV_FILE,
+  } = options
+  const current = await readSpeechConfig(configFile)
+  const requestedProvider = data?.provider === 'follow' ? 'deepseek' : data?.provider
+  const provider = ['deepseek', 'local', 'custom'].includes(requestedProvider) ? requestedProvider : current.provider
+  const protocol = SPEECH_PROTOCOLS.has(data?.protocol) ? data.protocol : current.protocol
+  const model = typeof data?.model === 'string' ? data.model.trim() : current.model
+  const template = typeof data?.template === 'string' ? data.template : current.template
+  const customBase = (typeof data?.customBase === 'string' ? data.customBase : current.customBase).trim().replace(/\/+$/, '')
+  let customKey = current.customKey
+  if (typeof data?.customKey === 'string' && data.customKey.trim()) customKey = data.customKey.trim()
+  if (data?.clearCustomKey === true) customKey = ''
+  if (provider === 'custom' && customBase) {
+    let url = null
+    try { url = new URL(customBase) } catch { return { ok: false, error: '其他 API 的地址不是合法的 URL' } }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return { ok: false, error: '其他 API 的地址只支持 http / https' }
+  }
+  if (provider !== 'local' && protocol === 'custom' && template) {
+    try { validateAsrTemplate(template) } catch (error) {
+      // 只有真的要用自定义模板时才拦住保存；换回别的接口类型时可以保留草稿。
+      return { ok: false, error: error.message }
+    }
+  }
+  const draft = { ...current, provider, protocol, model, template, customBase, customKey }
+  if (provider !== 'local') {
+    const resolved = resolveAsrConfig(draft, resolveApiConfig(env, configApiFile, envFile))
+    if (!resolved.configured) return { ok: false, error: resolved.missing || '语音识别方式还没配置完整' }
+  }
+  await writeSpeechConfig({ provider, protocol, model, template, customBase, customKey }, configFile)
+  return { ok: true, value: await speechStatus({ configFile }) }
+}
+
+export function maskSpeechKey(key) {
+  const s = String(key || '').trim()
+  if (!s) return ''
+  return s.length <= 8 ? '••••' : '••••' + s.slice(-4)
 }
 
 async function findModel(options = {}) {
@@ -132,7 +252,8 @@ export async function speechStatus(options = {}) {
   let runtime = true
   try { createRequire(SPEECH_RUNTIME_PACKAGE).resolve('sherpa-onnx-node') } catch { runtime = false }
   const { configFile = SPEECH_CONFIG_FILE } = options
-  const { provider, ttsVoice } = await readSpeechConfig(configFile)
+  const speech = await readSpeechConfig(configFile)
+  const { provider, ttsVoice } = speech
   const model = await findModel(options)
   const localReady = runtime && !!model
   const modelPresent = !!model
@@ -141,16 +262,28 @@ export async function speechStatus(options = {}) {
   const api = resolveApiConfig()
   const tts = resolveTtsConfig()
   const apiConfigured = isConfigured(api)
+  const asr = resolveAsrConfig(speech, api)
   return {
     provider,
     videoChunkSeconds: DEEPSEEK_ASR_CHUNK_SECONDS,
-    ready: provider === 'local' ? localReady : apiConfigured,
+    ready: provider === 'local' ? localReady : asr.configured,
     runtime,
     localReady,
     modelPresent,
     modelSource,
     apiConfigured,
     apiBase: api.apiBase,
+    speechProtocol: speech.protocol,
+    speechModel: speech.model,
+    speechTemplate: speech.template,
+    asrProtocol: asr.config?.protocol || (provider === 'local' ? '' : resolveAsrProtocol(speech.protocol, speech.provider === 'custom' ? speech.customBase : api.apiBase)),
+    asrConfigured: asr.configured,
+    asrMissing: asr.missing,
+    custom: {
+      apiBase: speech.customBase,
+      hasApiKey: !!speech.customKey,
+      apiKeyMasked: maskSpeechKey(speech.customKey),
+    },
     ttsApiBase: tts.effective.apiBase,
     ttsConfigured: tts.configured,
     ttsVoice,
@@ -368,9 +501,9 @@ function upstreamErrorDetail(data) {
 function deepSeekAsrError(status, detail = '') {
   const messages = {
     400: '音频格式不符合要求（需要 16 位 PCM WAV 或 Ogg Opus）。',
-    401: 'DeepSeek API Key 无效或未配置，请检查「模型 API 配置」。',
+    401: 'DeepSeek API Key 无效或未配置，请检查「模型配置」。',
     403: 'DeepSeek 语音识别没有权限，请检查 API Key。',
-    404: 'DeepSeek 语音识别接口不存在，请确认「模型 API 配置」里的地址是 DeepSeek 的服务，或改用本地模型。',
+    404: 'DeepSeek 语音识别接口不存在，请确认「模型配置」里的地址是 DeepSeek 的服务，或改用本地模型。',
     408: '音频上传超时，请检查网络后重试。',
     413: '音频文件超过 8 MiB。',
     429: '语音识别请求太多，请稍后再试。',
@@ -381,6 +514,189 @@ function deepSeekAsrError(status, detail = '') {
   error.status = status
   error.retryable = DEEPSEEK_ASR_RETRY_STATUS.has(status)
   return error
+}
+
+/** OpenAI 兼容的语音转写地址：POST {base}/audio/transcriptions（multipart：file + model）。 */
+export function openAiAsrEndpoint(apiBase) {
+  const url = new URL(String(apiBase || '').trim().replace(/\/+$/, ''))
+  if (!/\/audio\/transcriptions\/?$/i.test(url.pathname)) {
+    url.pathname = (url.pathname === '/' ? '/v1' : url.pathname.replace(/\/$/, '')) + '/audio/transcriptions'
+  }
+  return url.href
+}
+
+function openAiAsrError(status, detail = '') {
+  const messages = {
+    400: '语音识别服务没有接受这段音频（HTTP 400）。',
+    401: 'API Key 无效或未配置，请检查「模型配置」。',
+    403: '当前 API Key 没有语音识别的权限。',
+    404: '这个地址下没有语音转写接口（HTTP 404），请检查接口类型或地址。',
+    413: '音频文件过大。',
+    429: '语音识别请求太多或额度不足，请稍后再试。',
+    503: '语音识别服务繁忙，请稍后再试。',
+    504: '语音识别超时，请稍后再试。',
+  }
+  const error = Error((messages[status] || '语音识别失败（HTTP ' + status + '）。') + (detail ? ' ' + detail : ''))
+  error.status = status
+  error.retryable = DEEPSEEK_ASR_RETRY_STATUS.has(status)
+  return error
+}
+
+async function askOpenAiAsr(wav, { endpoint, apiKey, model, fetchImpl, timeoutMs, retryDelays, signal }) {
+  const delays = Array.isArray(retryDelays) ? retryDelays : DEEPSEEK_ASR_RETRY_DELAYS
+  let last
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    signal?.throwIfAborted()
+    let response
+    let raw
+    try {
+      const form = new FormData()
+      form.append('file', new Blob([wav], { type: 'audio/wav' }), 'speech.wav')
+      form.append('model', model)
+      response = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + apiKey },
+        body: form,
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+      })
+      raw = await response.text()
+      signal?.throwIfAborted()
+    } catch (error) {
+      signal?.throwIfAborted()
+      const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+      last = Error(timedOut ? '语音识别请求超时，请检查网络后重试。' : '连不上语音识别服务，请检查网络后重试。')
+      if (attempt < delays.length) { await waitForRetry(delays[attempt], undefined, { signal }); continue }
+      throw last
+    }
+    let data = null
+    try { data = raw ? JSON.parse(raw) : null } catch {}
+    if (!response.ok) {
+      last = openAiAsrError(response.status, upstreamErrorDetail(data))
+      if (last.retryable && attempt < delays.length) { await waitForRetry(delays[attempt], undefined, { signal }); continue }
+      throw last
+    }
+    if (!data || typeof data.text !== 'string') {
+      last = Error('语音识别服务返回了无法读取的结果。')
+      if (attempt < delays.length) { await waitForRetry(delays[attempt], undefined, { signal }); continue }
+      throw last
+    }
+    return data.text.trim()
+  }
+  throw last || Error('语音识别失败。')
+}
+
+function fieldValue(source, field) {
+  return String(field || '').split('.').filter(Boolean).reduce((value, key) => value?.[key], source)
+}
+
+export function buildCustomAsrRequest(template, { apiBase, apiKey, model, wav }) {
+  const audio = wav.toString('base64')
+  const vars = { audio, model, format: 'wav' }
+  const fill = (text) => String(text).replace(/\{\{(\w+)\}\}/g, (match, key) => {
+    if (key === 'key') return apiKey
+    if (!Object.prototype.hasOwnProperty.call(vars, key)) throw Error('语音识别模板里有不认识的变量 ' + match)
+    return vars[key]
+  })
+  const path = template.path || ''
+  const endpoint = /^https?:\/\//i.test(path) ? path : String(apiBase).replace(/\/+$/, '') + (path.startsWith('/') ? path : '/' + path)
+  const headers = { 'content-type': 'application/json', accept: 'application/json' }
+  for (const [name, value] of Object.entries(template.headers || {})) headers[name] = fill(value)
+  return { endpoint, headers, body: JSON.stringify(template.body, (key, value) => typeof value === 'string' ? fill(value) : value) }
+}
+
+async function askCustomAsr(wav, { template, apiBase, apiKey, model, fetchImpl, timeoutMs, retryDelays, signal }) {
+  const delays = Array.isArray(retryDelays) ? retryDelays : DEEPSEEK_ASR_RETRY_DELAYS
+  const prepared = buildCustomAsrRequest(template, { apiBase, apiKey, model, wav })
+  let last
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    signal?.throwIfAborted()
+    let response
+    let raw
+    try {
+      response = await fetchImpl(prepared.endpoint, {
+        method: 'POST', headers: prepared.headers, body: prepared.body,
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+      })
+      raw = await response.text()
+      signal?.throwIfAborted()
+    } catch (error) {
+      signal?.throwIfAborted()
+      const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+      last = Error(timedOut ? '语音识别请求超时，请检查网络后重试。' : '连不上语音识别服务，请检查网络后重试。')
+      if (attempt < delays.length) { await waitForRetry(delays[attempt], undefined, { signal }); continue }
+      throw last
+    }
+    let data = null
+    try { data = raw ? JSON.parse(raw) : null } catch {}
+    if (!response.ok) {
+      const detail = String(upstreamErrorDetail(data) || raw || '').replaceAll(apiKey, '***').slice(0, 200)
+      last = Error('语音识别服务返回 HTTP ' + response.status + (detail ? '：' + detail : ''))
+      last.status = response.status
+      last.retryable = DEEPSEEK_ASR_RETRY_STATUS.has(response.status)
+      if (last.retryable && attempt < delays.length) { await waitForRetry(delays[attempt], undefined, { signal }); continue }
+      throw last
+    }
+    const text = fieldValue(data, template.field || 'text')
+    if (typeof text !== 'string') {
+      last = Error('语音识别服务返回了无法读取的结果，请检查模板里的 field。')
+      if (attempt < delays.length) { await waitForRetry(delays[attempt], undefined, { signal }); continue }
+      throw last
+    }
+    return text.trim()
+  }
+  throw last || Error('语音识别失败。')
+}
+
+async function transcribeChunked(input, options, prepareChunk) {
+  options.signal?.throwIfAborted()
+  const pcm = pcmBytes(input)
+  const chunks = splitSpeechPcm(pcm, options.chunkSeconds ?? DEEPSEEK_ASR_CHUNK_SECONDS)
+  const texts = []
+  const segments = []
+  for (const [index, chunk] of chunks.entries()) {
+    options.signal?.throwIfAborted()
+    const wav = pcmToWav(pcm.subarray(chunk.start, chunk.end))
+    let text
+    try {
+      text = (await prepareChunk(wav)).trim()
+    } catch (error) {
+      options.signal?.throwIfAborted()
+      if (chunks.length === 1) throw error
+      throw Error('第 ' + (index + 1) + ' 段（' + timeLabel(chunk.startSec) + '–' + timeLabel(chunk.endSec)
+        + '）识别失败：' + error.message)
+    }
+    if (!text) continue
+    texts.push(text)
+    segments.push({ start: chunk.startSec, end: chunk.endSec, text })
+  }
+  const text = texts.join('\n')
+  if (!text && !options.allowSilence) throw Error('这段音频里没有识别到人声。')
+  return { text, segments }
+}
+
+/** OpenAI 兼容的语音转写：multipart 上传 WAV 和语音识别模型名，按 110 秒分段。 */
+export async function transcribeOpenAiSpeech(input, options = {}) {
+  const config = options.config
+  if (!config?.apiBase || !config?.apiKey) throw Error('请先填写语音识别服务的 API 地址和 Key。')
+  if (!config.model) throw Error('请填写语音识别模型（OpenAI 兼容接口需要，如 whisper-1）。')
+  const endpoint = openAiAsrEndpoint(config.apiBase)
+  return transcribeChunked(input, options, wav => askOpenAiAsr(wav, {
+    endpoint, apiKey: config.apiKey, model: config.model,
+    fetchImpl: options.fetch || fetch, timeoutMs: options.timeoutMs ?? DEEPSEEK_ASR_TIMEOUT_MS,
+    retryDelays: options.retryDelays, signal: options.signal,
+  }))
+}
+
+/** 自定义模板的语音识别：JSON 请求体里用 {{audio}} 带 base64 WAV。 */
+export async function transcribeCustomSpeech(input, options = {}) {
+  const config = options.config
+  if (!config?.apiBase || !config?.apiKey) throw Error('请先填写语音识别服务的 API 地址和 Key。')
+  const template = validateAsrTemplate(config.template || '')
+  return transcribeChunked(input, options, wav => askCustomAsr(wav, {
+    template, apiBase: config.apiBase, apiKey: config.apiKey, model: config.model || '',
+    fetchImpl: options.fetch || fetch, timeoutMs: options.timeoutMs ?? DEEPSEEK_ASR_TIMEOUT_MS,
+    retryDelays: options.retryDelays, signal: options.signal,
+  }))
 }
 
 async function askDeepSeekAsr(wav, { endpoint, apiKey, fetchImpl, timeoutMs, retryDelays, signal }) {
@@ -436,7 +752,7 @@ export async function transcribeDeepSeekSpeech(input, options = {}) {
   const pcm = pcmBytes(input)
   const config = options.config || resolveApiConfig()
   if (!isConfigured(config)) {
-    throw Error('请先在「模型 API 配置」里填写 DeepSeek 的 API 地址和 Key，或在「语音识别」里改用本地模型。')
+    throw Error('请先在「模型配置」里填写对话模型的 API 地址和 Key，或在「语音识别」里改用本机模型 / 其他 API。')
   }
   const endpoint = deepSeekAsrEndpoint(config.apiBase)
   const fetchImpl = options.fetch || fetch
@@ -481,9 +797,9 @@ function ttsBilledChars(text) {
 function deepSeekTtsError(status, detail = '') {
   const messages = {
     400: '没有可朗读的文本，或文本未通过内容审核。',
-    401: 'DeepSeek API Key 无效或未配置，请检查「模型 API 配置」。',
+    401: 'DeepSeek API Key 无效或未配置，请检查「模型配置」。',
     403: 'DeepSeek 语音合成没有权限，请检查 API Key。',
-    404: 'DeepSeek 语音合成接口不存在，请确认「模型 API 配置」里的地址是 DeepSeek 的服务。',
+    404: 'DeepSeek 语音合成接口不存在，请确认「模型配置」里的地址是 DeepSeek 的服务。',
     429: '语音合成请求太多，请稍后再试。',
     503: 'DeepSeek 语音合成服务繁忙，请稍后再试。',
     504: '语音合成超时，请稍后再试。',
@@ -503,7 +819,7 @@ function prepareDeepSeekTts(text, options = {}, format = 'wav') {
   const config = options.config || resolveTtsConfig().effective
   const body = JSON.stringify({ model: config.model, text: value, voice_id: voice, format, filter_markdown: true })
   if (Buffer.byteLength(body, 'utf8') > 64 * 1024) throw Error('语音合成请求体超过 64 KiB。')
-  if (!isConfigured(config)) throw Error('请先在「模型 API 配置」里填写 API 地址和 Key。')
+  if (!isConfigured(config)) throw Error('请先在「模型配置」里填写 API 地址和 Key。')
   return { value, voice, body, endpoint: deepSeekTtsEndpoint(config.apiBase), apiKey: config.apiKey }
 }
 
@@ -632,12 +948,17 @@ export async function streamSpeech(text, options = {}) {
 /** 接收端只认这个入口：按用户设置的识别方式走 DeepSeek API 或本地模型。 */
 export async function transcribeSpeech(buffer, videoProvider, signal) {
   signal?.throwIfAborted()
-  const { provider } = await readSpeechConfig()
+  const speech = await readSpeechConfig()
   signal?.throwIfAborted()
   // 分段之间用户可能改了设置，不能把本来只在本机识别的后半段发送到云端。
-  if (videoProvider !== undefined && videoProvider !== provider) {
+  if (videoProvider !== undefined && videoProvider !== speech.provider) {
     throw Error('语音识别方式已变更，请重新发起视频代读。')
   }
-  if (provider === 'local') return transcribeLocalSpeech(buffer, signal)
-  return transcribeDeepSeekSpeech(buffer, { allowSilence: !!videoProvider, signal })
+  if (speech.provider === 'local') return transcribeLocalSpeech(buffer, signal)
+  const asr = resolveAsrConfig(speech, resolveApiConfig())
+  if (!asr.configured) throw Error(asr.missing || '语音识别方式还没配置完整')
+  const options = { allowSilence: !!videoProvider, signal, config: asr.config }
+  if (asr.config.protocol === 'deepseek') return transcribeDeepSeekSpeech(buffer, options)
+  if (asr.config.protocol === 'openai') return transcribeOpenAiSpeech(buffer, options)
+  return transcribeCustomSpeech(buffer, options)
 }

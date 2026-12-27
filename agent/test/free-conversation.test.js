@@ -19,6 +19,7 @@ import {
   isFreeKey,
   newFreeKey,
   deriveTitle,
+  recentFreeHistory,
   freeConversationFile,
   readRegistry,
   writeRegistry,
@@ -32,6 +33,7 @@ import {
   dropConversation,
   deleteConversationMessages,
 } from '../lib/free-conversation.js'
+import { formatLocalTime, formatMessageTime } from '../lib/local-time.js'
 
 // ── 测试辅助 ────────────────────────────────────────────────────────────────
 function tmpDir() {
@@ -79,6 +81,67 @@ test('deriveTitle：压平空白、截断加省略号、空串保持空', () => 
   assert.equal(deriveTitle('一'.repeat(30)).length, 25, '24 字 + 省略号')
   assert.ok(deriveTitle('一'.repeat(30)).endsWith('…'))
   assert.equal(deriveTitle('短'), '短')
+})
+
+test('recentFreeHistory：按 token 取最近前文、不设条数上限，从 user 开始，上一轮 [R#] 不带进下一轮', () => {
+  // 30 轮短聊天：旧版 12 条上限会截掉一半，现在只要没超 token 预算就全部保留。
+  const many = Array.from({ length: 30 }, (_, i) => [
+    { role: 'user', content: `第${i + 1}问` },
+    { role: 'assistant', content: `第${i + 1}答` },
+  ]).flat()
+  assert.equal(recentFreeHistory(many).length, 60, '不按消息条数截断')
+  const hist = [
+    { role: 'user', content: '第一问' },
+    { role: 'assistant', content: '第一答 “原话”[R1]' },
+    { role: 'user', content: '第二问' },
+    { role: 'assistant', content: '第二答 [R2]' },
+    { role: 'user', content: '第三问' },
+    { role: 'assistant', content: '第三答' },
+  ]
+  assert.deepEqual(recentFreeHistory(hist).slice(0, 2), [
+    { role: 'user', content: '第一问' },
+    { role: 'assistant', content: '第一答 “原话”' },
+  ], '助手回答里的局部引用编号删掉，不能跨轮复用')
+  // 200 个字符按 0.62 token/字符估算 = 124 token；预算 300 只能容纳最近两轮（248）。
+  const big = [
+    { role: 'user', content: '旧问' + 'a'.repeat(198) },
+    { role: 'assistant', content: '旧答' + 'b'.repeat(198) },
+    { role: 'user', content: '新问' + 'c'.repeat(198) },
+    { role: 'assistant', content: '新答' + 'd'.repeat(198) },
+  ]
+  assert.deepEqual(recentFreeHistory(big, { maxTokens: 300 }).map(m => m.role), ['user', 'assistant'], '按 token 预算从最新往前取，整轮保留')
+  assert.match(recentFreeHistory(big, { maxTokens: 300 })[0].content, /^新问/)
+  assert.deepEqual(recentFreeHistory(big, { maxTokens: 130 }), [], '只剩半轮时丢掉，不留孤立的助手回答')
+  assert.deepEqual(recentFreeHistory(null), [])
+})
+
+test('本地时间格式：系统提示用完整日期星期，单条消息用紧凑时间戳；无时间不印空标记', () => {
+  assert.equal(formatMessageTime(new Date(2026, 11, 25, 23, 50).getTime()), '[2026-12-25 23:50 周五]')
+  assert.equal(formatMessageTime(new Date(2026, 11, 26, 9, 5).getTime()), '[2026-12-26 09:05 周六]')
+  assert.equal(formatMessageTime(undefined), '')
+  assert.equal(formatMessageTime(0), '')
+  assert.equal(formatMessageTime('not-a-time'), '')
+  assert.match(formatLocalTime(new Date(2026, 11, 26, 13, 55)), /^2026年12月26日 星期六 13:55（[^）]+）$/)
+})
+
+test('recentFreeHistory：历史消息保留逐条发送时间，跨天两句分别标日期；没时间的旧消息保持原样', () => {
+  const hist = [
+    { role: 'user', content: '昨晚那句', timestamp: new Date(2026, 11, 25, 23, 50).getTime() },
+    { role: 'assistant', content: '昨晚的回答 [R1]', timestamp: new Date(2026, 11, 25, 23, 51).getTime() },
+    { role: 'user', content: '今天这句', timestamp: new Date(2026, 11, 26, 9, 5).getTime() },
+    { role: 'assistant', content: '今天的回答', timestamp: new Date(2026, 11, 26, 9, 6).getTime() },
+  ]
+  assert.deepEqual(recentFreeHistory(hist), [
+    { role: 'user', content: '[2026-12-25 23:50 周五] 昨晚那句' },
+    { role: 'assistant', content: '[2026-12-25 23:51 周五] 昨晚的回答' },
+    { role: 'user', content: '[2026-12-26 09:05 周六] 今天这句' },
+    { role: 'assistant', content: '[2026-12-26 09:06 周六] 今天的回答' },
+  ])
+  assert.deepEqual(recentFreeHistory([{ role: 'user', content: '旧消息' }]), [{ role: 'user', content: '旧消息' }])
+  // 时间前缀增加长度，也要计入 token 预算：两轮完整共 4 条，预算只够最近一轮时保留「今天」两条。
+  const recent = recentFreeHistory(hist, { maxTokens: 45 })
+  assert.deepEqual(recent.map(m => m.role), ['user', 'assistant'])
+  assert.match(recent[0].content, /^\[2026-12-26 09:05 周六\] 今天这句/)
 })
 
 // ── 注册表 ──────────────────────────────────────────────────────────────────

@@ -44,7 +44,7 @@ export const SEARCH_LIMITS = {
 /**
  * 这个 API 地址有没有搜索接口。
  *
- * 为什么要判：侧栏的「模型 API 配置」允许填任意 OpenAI 兼容地址（agent/lib/api-config.js），
+ * 为什么要判：侧栏的「模型配置」允许填任意 OpenAI 兼容地址（agent/lib/api-config.js），
  * 而 /v1/tools/search 只有 DeepSeek 官方有。不判的话，换一家服务商就会每题撞一次 404，
  * 白等 0.3 秒、日志还满屏报错。
  */
@@ -371,6 +371,10 @@ function flattenItems(gs, keep) {
  * 每条前面带 `[n]`：终稿正文引用材料时写的就是这个编号（编号由 flattenItems 统一产生，
  * 与 pickSearchItems 同序，不会各数一套）。
  *
+ * **不给 URL**：终稿只写 [n]，读者点开编号就看得到原出处；URL 只随 pickSearchItems
+ * 的条目去侧栏面板。2026-12-25 实测：材料里带 URL 时，模型会在回答末尾把四条来源
+ * 连同网址原样抄一遍，而且顺序写成 [2][1][3][4]，把该藏在面板里的清单漏进了正文。
+ *
  * @param {Array<{query: string, hits: Array}>} groups
  * @returns {string} 没有可用结果时返回 ''
  */
@@ -392,7 +396,6 @@ export function formatSearchBlock(groups = [], opts = {}) {
       // 而"什么文件"正是要答的东西。标题也顺带把年份/机关名带进来，比在正文里硬截可靠。
       lines.push(`  - [${it.n}] ${it.title || '（无标题）'}（${it.site}）`)
       lines.push(`    ${it.text}`)
-      lines.push(`    ${it.url}`)
     }
   }
   return lines.join('\n')

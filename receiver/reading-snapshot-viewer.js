@@ -12,6 +12,7 @@
   const safeUrl = (value) => { try { const u = new URL(String(value)); return /^https?:$/.test(u.protocol) ? u.href : '' } catch { return '' } }
   const isVideo = String(result.reading && result.reading.scope || '') === '整个视频'
   const isNote = result.reading && result.reading.scope === '整条笔记'
+  const deepReading = result.reading && result.reading.deepReading === true
   const SRC = isVideo ? '字幕' : '原文'
   const notes = result.notes || []
   let noteSeq = 0
@@ -356,7 +357,7 @@
     head.append(make('h1', '', result.title || '代读'), metaRow); article.append(head)
     const purpose = String(reading.intent || '').trim(); const burden = reading.burden; const coverage = String(reading.coverage || '').trim(); const noticeText = String(reading.notice || '').trim(); const lines = []
     if (purpose) lines.push('本次取舍：' + (purpose.length > 160 ? purpose.slice(0, 160) + '…' : purpose))
-    if (burden) { const num = n => Number(n || 0).toLocaleString('zh-CN'); lines.push('篇幅：AI 讲解 ' + num(burden.aiChars) + ' 字，建议亲读' + SRC + ' ' + num(burden.readChars) + ' 字（' + Math.round((burden.readRatio || 0) * 100) + '%）') }
+    if (burden) { const num = n => Number(n || 0).toLocaleString('zh-CN'); lines.push(deepReading ? '篇幅：深度带读 ' + num(burden.aiChars) + ' 字，原文 ' + num(burden.originalChars) + ' 字（' + Math.round((burden.totalRatio || 0) * 100) + '%）' : '篇幅：AI 讲解 ' + num(burden.aiChars) + ' 字，建议亲读' + SRC + ' ' + num(burden.readChars) + ' 字（' + Math.round((burden.readRatio || 0) * 100) + '%）') }
     if (coverage) lines.push('覆盖：' + coverage); if (noticeText) lines.push('说明：' + noticeText)
     if (lines.length) { const box = make('div', 'doc-lines'); for (const line of lines) box.append(paragraph(line, 'doc-line')); article.append(box) }
     if (result.blocks.some(block => block.kind === 'source' && block.highlights?.length)) { const help = make('div', 'source-reference-help'); help.id = 'reading-source-help'; help.append(make('span', 'source-reference-swatch'), document.createTextNode('标黄的讲解有对应' + SRC + '，鼠标停留或点击查看。')); help.firstChild.setAttribute('aria-hidden', 'true'); article.append(help) }
@@ -364,9 +365,9 @@
     for (const explanation of result.blocks.filter(b => String(b.id).startsWith('section-'))) {
       const source = result.blocks.find(b => b.id === explanation.id.replace('section-', 'source-')); if (!source) continue
       const section = make('section', 'reading-section'); section.dataset.mode = explanation.mode || ''; section.id = explanation.id
-      const secHead = make('div', 'sec-head'); secHead.append(make('h2', '', explanation.title || '这一段'), make('span', 'mode' + (explanation.mode === 'read' ? ' read' : ''), explanation.mode === 'read' ? '建议亲读' : '概括带过')); section.append(secHead)
+      const secHead = make('div', 'sec-head'); secHead.append(make('h2', '', explanation.title || '这一段'), make('span', 'mode' + (deepReading || explanation.mode === 'read' ? ' read' : ''), deepReading ? '深度带读' : explanation.mode === 'read' ? '建议亲读' : '概括带过')); section.append(secHead)
       if (String(explanation.text || '').trim()) section.append(contentBlock(explanation))
-      const details = make('details', 'source-range'); details.id = source.id; details.append(make('summary', '', explanation.mode === 'read' ? '本处亲读' + SRC : '查看带过的' + SRC))
+      const details = make('details', 'source-range'); details.id = source.id; details.append(make('summary', '', deepReading ? '查看本段原文' : explanation.mode === 'read' ? '本处亲读' + SRC : '查看带过的' + SRC))
       const original = make('div', 'source-content'); original.append(paragraph('指定' + SRC + '范围 · 开始', 'range-boundary'), contentBlock(source), paragraph('指定' + SRC + '范围 · 结束', 'range-boundary end'))
       const href = safeUrl(reading.url)
       if (href) { const host = new URL(href).hostname; const label = isVideo || isNote ? (/xiaohongshu\.com$/i.test(host) ? '去小红书看这条笔记' : /douyin\.com$/i.test(host) ? (isNote ? '去抖音看这篇图文' : '去抖音看这个视频') : '去 B 站看这个视频') : '打开原出处，查看上下文'; const link = make('a', 'source-link', label); link.href = href; link.target = '_blank'; link.rel = 'noopener noreferrer'; original.append(link) }

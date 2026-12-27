@@ -1,6 +1,6 @@
 import { validateSpeechOptions } from './tts-provider.js'
 /**
- * 模型 API 配置（2026-10）：插件侧栏「⋯ → 模型 API 配置」写入，agent 与脚本读取。
+ * 模型配置（2026-10）：插件侧栏「⋯ → 模型配置」写入，agent 与脚本读取。
  *
  * 真源两级，插件优先：
  *   1. data\config\api-config.json —— 侧栏经 receiver 写入（本机单用户工具，字段明文）。
@@ -38,10 +38,11 @@ export const CONFIG_KEYS = ['apiBase', 'apiKey', 'model']
 export const EMBED_KEYS = ['embedBase', 'embedKey', 'embedModel']
 
 /**
- * 翻译 / 识图模型（2026-12）：框选翻译、划词翻译与图片文字识别共用这一组。
+ * 识图模型（2026-12）：只给带图片的请求用——框选翻译、框选识别、图片文字识别。
+ * 划词翻译是纯文字，走对话模型（resolveApiConfig），不读这一组。
  *
  * 语义与旧的「工具箱里三个覆盖项」一致：自己填的项优先，空着的项沿用对话模型。
- * 搬进模型 API 配置后仍然是同一份文件、同一套优先级，只是不再让用户去工具箱里找。
+ * 搬进模型配置后仍然是同一份文件、同一套优先级，只是不再让用户去工具箱里找。
  *
  * 这里**故意允许空值**：空 = 沿用对话模型，不是「没配置」。真正的「能不能用」
  * 由 resolveVisionConfig().configured 按合并后的值判断。
@@ -102,7 +103,7 @@ export function validateApiConfigInput(data) {
 }
 
 /**
- * 校验「翻译与识图」配置。三项都可以留空（留空 = 沿用对话模型），
+ * 校验「识图」配置。三项都可以留空（留空 = 沿用对话模型），
  * 只要填了 API 地址就要求是 http(s) 的合法 URL。
  * @returns {{ok: true, value: {visionBase: string, visionKey: string, visionModel: string}} | {ok: false, error: string}}
  */
@@ -113,9 +114,9 @@ export function validateVisionConfigInput(data) {
 
   if (visionBase) {
     let url = null
-    try { url = new URL(visionBase) } catch { return { ok: false, error: '翻译与识图的 API 地址不是合法的 URL' } }
+    try { url = new URL(visionBase) } catch { return { ok: false, error: '识图模型的 API 地址不是合法的 URL' } }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      return { ok: false, error: '翻译与识图的 API 地址只支持 http / https' }
+      return { ok: false, error: '识图模型的 API 地址只支持 http / https' }
     }
   }
   return { ok: true, value: { visionBase, visionKey, visionModel } }
@@ -126,7 +127,7 @@ export function validateVisionConfigInput(data) {
  * POSIX 下按 0600 写（只有本用户可读）；Windows 上 mode 基本被忽略。
  *
  * **本函数不认识的字段原样保留**（2026-10-30 修）：原来的写法只写三个字段，等于整份覆盖，
- * 于是侧栏「模型 API 配置」只要点一次保存，同文件里的 embedBase/embedKey/embedModel
+ * 于是侧栏「模型配置」只要点一次保存，同文件里的 embedBase/embedKey/embedModel
  * 就会被无声抹掉——密钥丢了不报错、下次提问才失败。那三个字段的**读**语义不变
  * （文件里有就优先，哪怕是空串），变的只是"写的时候别把别人的字段带走"。
  */
@@ -146,7 +147,7 @@ export function writeApiConfig(value, file = API_CONFIG_FILE) {
 }
 
 /**
- * 落盘「翻译与识图」配置：只覆盖 visionBase/visionKey/visionModel 三个字段，
+ * 落盘「识图」配置：只覆盖 visionBase/visionKey/visionModel 三个字段，
  * 同一份文件里的聊天、向量等字段原样保留。
  * 空值也写进去——否则用户清空覆盖项后，旧值或环境变量会「复活」。
  */
@@ -291,7 +292,7 @@ export function updateApiConfigFromForm(data, { env = process.env, configFile = 
   return { ok: true, value: { apiBase: base.value, model, keyAction: newKey ? 'set' : (clearKey ? 'clear' : 'keep') } }
 }
 
-/** 更新「翻译与识图」覆盖项（表单版）。visionKey 留空且未 clearVisionKey = 不改动已保存的覆盖 Key。 */
+/** 更新「识图」覆盖项（表单版）。visionKey 留空且未 clearVisionKey = 不改动已保存的覆盖 Key。 */
 export function updateVisionConfigFromForm(data, { configFile = API_CONFIG_FILE } = {}) {
   if (data?.followChat === true) {
     writeConfigPayload(configFile,{...readApiConfigFile(configFile),visionFollowChat:true})
@@ -299,7 +300,7 @@ export function updateVisionConfigFromForm(data, { configFile = API_CONFIG_FILE 
   }
   let visionBase = String(data?.visionBase ?? '').trim().replace(/\/+$/, '')
   if (visionBase) {
-    const base = validateFormBase(visionBase, '翻译与识图的 API 地址')
+    const base = validateFormBase(visionBase, '识图模型的 API 地址')
     if (!base.ok) return base
     visionBase = base.value
   }
@@ -402,7 +403,7 @@ export function resolveEmbedConfig(env = process.env, configFile = API_CONFIG_FI
 }
 
 /**
- * 翻译 / 识图的生效配置：自己填的字段 > 对话模型同名字段。
+ * 识图模型的生效配置：自己填的字段 > 对话模型同名字段。
  * 与 resolveApiConfig 同一条文件优先级链（配置文件 > 进程环境变量 > .env 文件），
  * 最后才是对话模型兜底。判断「能不能用」看 effective 里地址与 key 是否齐。
  *
@@ -452,7 +453,7 @@ export function resolveTtsConfig(env = process.env, configFile = API_CONFIG_FILE
     Object.assign(effective,{apiBase:chat.apiBase,apiKey:chat.apiKey,model:chat.model})
     if (file.ttsFollowVoice) effective.speech = {type:'auto',voice:file.ttsFollowVoice}
   } else if (file.ttsSpeech) effective.speech = file.ttsSpeech
-  return { ttsBase, ttsKey, ttsModel, effective, configured: !!(effective.apiBase && effective.apiKey) }
+  return { ttsBase, ttsKey, ttsModel, followVoice: file.ttsFollowVoice || '', effective, configured: !!(effective.apiBase && effective.apiKey) }
 }
 
 /**

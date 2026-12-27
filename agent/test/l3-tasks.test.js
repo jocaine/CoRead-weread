@@ -335,6 +335,7 @@ test('buildAggregateMessage：只装配材料，口吻与示例统一来自系�
   const withSearch = buildAggregateMessage({ draft: { raw: draft }, reports, search })
   assert.ok(withSearch.includes(search), '核查材料不在装配时改写或补省略')
   assert.equal((withSearch.match(/【搜索结果】/g) || []).length, 1)
+  assert.match(withSearch, /正文以外不要另列来源、标题、网址或参考文献/, '只有 [n] 留在正文；末尾不许再列来源清单')
   assert.match(REPLY_RULES, /不造编号、占位来源或借用示例\/旧记录里的编号/)
   assert.match(REPLY_RULES, /来源只支持哪句就只标哪句/)
   assert.match(REPLY_RULES, /自己的解释、类比和推断另句说/)
@@ -671,7 +672,7 @@ test('流水线：联网搜索与派题**并行**，结果并进终稿', async (
       seenPoints = points
       await gate
       return {
-        text: '· 2019年土地管理法第48条怎么算补偿\n  - [1] 按区片综合地价算（自然资源部）\n    https://www.mnr.gov.cn/x.html',
+        text: '· 2019年土地管理法第48条怎么算补偿\n  - [1] 按区片综合地价算（自然资源部）\n    按区片综合地价算',
         items: [{ n: 1, query: '2019年土地管理法第48条怎么算补偿', title: '按区片综合地价算', site: '自然资源部', text: '按区片综合地价算', url: 'https://www.mnr.gov.cn/x.html' }],
         stats: { queries: 1, requests: 1, results: 5, kept: 1, chars: 120, ms: 420, error: '' },
       }
@@ -685,7 +686,7 @@ test('流水线：联网搜索与派题**并行**，结果并进终稿', async (
   const r4 = model.calls.at(-1).text
   assert.match(r4, /【搜索结果】（/)
   assert.match(r4, /按区片综合地价算/, '查到的结果要进终稿')
-  assert.match(r4, /www\.mnr\.gov\.cn/, '出处要带进去')
+  assert.doesNotMatch(r4, /https?:\/\/|www\.mnr\.gov\.cn/, '网址不给终稿，只留编号；原链接随 items 给侧栏')
   assert.match(r4, /原话中间的「\.\.\.」是省略，不要补上/, 'snippet 是原样摘的，只需提醒它别补全省略号')
   assert.match(r4, /2019年土地管理法第48条/, '查询的年份和适用事实不能在材料装配时丢掉')
   assert.match(REPLY_RULES, /只确认材料和可靠前文支持的事/, '事实约束统一由系统规则提供')

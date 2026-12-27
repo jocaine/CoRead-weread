@@ -35,6 +35,12 @@
 
 ## 默认只更新 Windows 后台
 
+先看已上架的页面能否把请求发出来、把结果显示出来。能做到就只动后台。确实需要界面改动时，同一需求先单独提交能让旧扩展继续工作的后台，再单独提交 `extension/`，两次提交可以留在同一个主分支。准备送审时才提高扩展版本。
+
+本机提交检查只看这次选中的文件。扩展和后台一起选中会停止提交，文件和选择都保留。新下载的仓库如未配置其他提交检查，可在仓库根运行一次 `git config --local core.hooksPath .githooks`，让这个仓库在提交前自动检查。已有检查时把 `.githooks/pre-commit` 接入原有流程，避免覆盖原设置。
+
+改动两端传递的内容后，提交前运行 `node --test agent/test/desktop-extension-compat.test.js`。它按 `installer/extension-release.json` 取出当前上架版和仍接收更新的旧版本，用这些页面提交请求、打开结果和查询更新。打包时还会检查实际随包的页面和程序。旧页面失败就先修兼容问题。
+
 | 这次要交付什么 | 怎么发 | 用户会看到什么 |
 |---|---|---|
 | 代读提示词、模型调用、检索等后台改动，旧扩展仍能提交和显示结果 | 只提高 `receiver/package.json` 的版本。保持扩展版本与 `installer/extension-release.json` 一致 | 已装扩展的用户只更新 Windows 程序，商店不用重新送审 |
@@ -59,13 +65,13 @@ git push origin main v2.0.22
 
 ### 确认新版扩展后
 
-只在换扩展时做一次。核对仍需接收后台更新的旧版本，保留在 `installer/publish/index.mjs` 的 `LEGACY_COMPATIBLE_EXTENSIONS` 清单中。把实际送审的压缩包解到一个空目录，按当时发版标签记录来源，以下路径和标签仅是示例。
+只在确认新版扩展已上架时做一次。把实际送审的压缩包解到一个空目录，按当时发版标签记录来源，以下路径和标签仅是示例。
 
 ```powershell
 node installer/extension-source.cjs --record v2.0.22 test/scratch/approved-extension
 ```
 
-脚本比对文件清单和内容，自动记录 Windows 换行差异。确认后把 `installer/extension-release.json` 一起提交，后续只升后台即可。它不会改动开发中的页面或上传文件。
+脚本比对文件清单和内容，记录 Windows 换行差异，把上一版和更早仍受支持的版本保留在 `previous`（继续接收后台更新的旧扩展清单）。核对并单独提交 `installer/extension-release.json`，后续只升后台即可。只有明确停止支持某个版本时才从清单移除。登记本身不会改动页面或上传文件。
 
 **更新器同时认两种 zip 形状**：新包（带顶层 `CoRead-<版本>\` 文件夹）与 2.0.6 及更早的老包（平铺）。但老包里的**旧更新器**只认平铺的 zip——从 2.0.6 及更早版本升到带顶层文件夹的新版时，用户需要手动解压新 zip、得到 `CoRead-<版本>` 文件夹，再把旧目录的 `data\` 整个搬进去（旧程序目录可删）。
 

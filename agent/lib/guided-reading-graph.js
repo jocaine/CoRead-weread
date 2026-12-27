@@ -26,6 +26,7 @@ import {
   buildVideoReportPrompt, finishVideoReport, withBiteRetryPrompt, withSummaryRetryPrompt, createGuidedReadingCall,
   rethrowReadingFailure, deliveryError, text, json, skeletonOf, MAX_BITE_ATTEMPTS,
   VIDEO_DECISION_PROMPT, videoReportPlan, readingDiscussionQuery, videoSummaryContext, needsReadingSummary, assembleReadingSections,
+  readingDirectionOf, isDeepReadingRequest, videoReadingPlan,
 } from './guided-reading.js'
 import { collectReadingDiscussionReports, prepareVideoMaterials } from './reading-discussion-reports.js'
 import { normalizeReadingAnchors } from '../../extension/guided-reading-model.js'
@@ -41,6 +42,7 @@ const mergeObj = (a, b) => ({ ...(a || {}), ...(b || {}) })
 const GraphState = Annotation.Root({
   source: Annotation(),
   purpose: Annotation(),
+  direction: Annotation(),
   citations: Annotation(),
   plan: Annotation(),
   segmentAttempt: Annotation(),
@@ -100,6 +102,7 @@ export function readingSectionInput(state, task, video) {
     history: historyForPrompt(parts.slice(0, index)), readerOverview,
     verification: verificationForPart(state.claims, state.verifyResult, index),
     partSources: sourcesForPart(state.claims, state.verifyResult, index),
+    ...(state.direction ? { direction: state.direction } : {}),
   } }
 }
 
@@ -115,6 +118,7 @@ export function createGuidedReadingRun(deps = {}) {
     audit = null, attribution = false,
   } = deps
   const video = request?.scope === 'video'
+  const deepReading = isDeepReadingRequest(request)
 
   // 进度是纯展示，失败/超时都不许影响代读本身。
   const notify = async (payload) => { try { await progress(payload) } catch {} }
@@ -122,7 +126,7 @@ export function createGuidedReadingRun(deps = {}) {
   const diagnostic = (kind, data) => {
     try { onEvent({ type: 'reading-step', kind, raw: '', data }) } catch {}
   }
-  const call = createGuidedReadingCall({ complete, checkStop, onEvent })
+  const call = createGuidedReadingCall({ complete, checkStop, onEvent, deepReading })
   const prepareReports = deps.prepareDiscussionReports || collectReadingDiscussionReports
   const groupVideo = state => video && state.plan.parts.length > 1 && !deps.prepareDiscussionReports
   let completedSections = 0
@@ -132,7 +136,7 @@ export function createGuidedReadingRun(deps = {}) {
   const resolveSource = async () => {
     const source = await resolveReadingSource(request, message, { chapterText: deps.chapterText, loadUrl: deps.loadUrl, checkStop })
     checkStop()
-    return { source, purpose: text(request.intent) }
+    return { source, purpose: text(request.intent), direction: readingDirectionOf(request.recommendation) }
   }
 
   // ── ② 视频字幕润色（失败按原字幕读；停止/网络/致命错误必须抛出）──────────────
@@ -202,18 +206,17 @@ export function createGuidedReadingRun(deps = {}) {
     const source = state.source
     const citations = state.citations || []
     const issueMsg = state.segmentIssue?.message || ''
-    const prompt = segmentPromptOf({ source, citations, issue: issueMsg, videoDecision: video ? VIDEO_DECISION_PROMPT : '', purpose: state.purpose })
+    const prompt = segmentPromptOf({ source, citations, issue: issueMsg, videoDecision: video ? VIDEO_DECISION_PROMPT : '', purpose: state.purpose, direction: state.direction, deepReading })
     let plan = null
     let issue = null
     try {
       const response = await call('代读分段', prompt, 16384)
-      if (video && (!['guided', 'report'].includes(response.mode) || !text(response.reason))) throw Error('视频需要明确给出 mode 和具体判断依据 reason。')
-      if (video && response.mode === 'report') {
-        plan = videoReportPlan(response, source)
+      if (video) {
+        plan = videoReadingPlan(response, source, { deepReading, attempt })
+        diagnostic('视频阅读方式', { mode: plan.mode || 'guided', reason: text(response.reason), ...(deepReading ? { deepReading: true } : {}) })
       } else {
         plan = validateReadingPoints(response, source)
       }
-      if (video) diagnostic('视频阅读方式', { mode: plan.mode || 'guided', reason: text(response.reason) })
       return { plan, segmentIssue: null }
     } catch (e) {
       rethrowReadingFailure(e)
@@ -348,7 +351,7 @@ export function createGuidedReadingRun(deps = {}) {
       reportChars: JSON.stringify(prepared.reports).length })
     const report = await call('代读视频总体判断', buildVideoReportPrompt({
       source: state.source, partText: partBite.text, plan: state.plan, purpose: state.purpose, prepared,
-      partCitationPrompt: citationPrompts(partCitations), readerProfile,
+      partCitationPrompt: citationPrompts(partCitations), readerProfile, direction: state.direction,
     }))
     const { body: readerIntroduction, usedDiscussionIds: reportDiscussionIds } = finishVideoReport(report, prepared.reports, state.purpose)
     diagnostic('代读总体判断采用', { usedDiscussionIds: reportDiscussionIds })
@@ -369,12 +372,12 @@ export function createGuidedReadingRun(deps = {}) {
   const generateSection = async (state) => {
     checkStop()
     const { index, total, attempt, issue, partBite, partCitations, discussions, reports, notice,
-      overall, structure, sourceTitle, budget, history, readerOverview, verification, partSources } = state.sectionTask
+      overall, structure, sourceTitle, budget, history, readerOverview, verification, partSources, direction } = state.sectionTask
     const number = index + 1
     diagnostic('代读旧讨论写作输入', { number, reports, notice, reportChars: JSON.stringify(reports).length })
     const prompt = buildBitePrompt({
       bite: partBite, video, budget, overall, structure, sourceTitle,
-      readerProfile, intent: state.purpose,
+      readerProfile, intent: state.purpose, direction, deepReading,
       discussionReports: reports, discussionNotice: notice,
       verification, sources: partSources, citations: citationPrompts(partCitations), history, readerOverview,
     })
@@ -397,7 +400,7 @@ export function createGuidedReadingRun(deps = {}) {
         usedDiscussionIds: reported?.usedDiscussionIds, memories: reported?.memories,
         readerDecision: reported?.readerDecision || null,
         readQuestions: [...readQuestions] })
-      section = validateReadingBite(lastValue, { bite: partBite, number, sources: partSources, discussions, budget, readQuestions })
+      section = validateReadingBite(lastValue, { bite: partBite, number, sources: partSources, discussions, budget, readQuestions, deepReading })
       issueObj = null
     } catch (e) {
       rethrowReadingFailure(e)
@@ -411,7 +414,7 @@ export function createGuidedReadingRun(deps = {}) {
     }
     if (!section && lastValue != null) {
       // 格式或引用修正后仍不合格时，试着收下最后一版，只做安全清理。
-      section = salvageReadingBite(lastValue, { bite: partBite, sources: partSources, discussions, readQuestions })
+      section = salvageReadingBite(lastValue, { bite: partBite, sources: partSources, discussions, readQuestions, budget, deepReading })
       if (section) {
         log(`第${number}段重写后仍不合规，按最后一版收货：${issueObj?.message}`)
         onEvent({ type: 'reading-step', kind: `第${number}段按最后一版收货`, raw: String(issueObj?.message || '') })
@@ -419,7 +422,7 @@ export function createGuidedReadingRun(deps = {}) {
     }
     if (!section) {
       // 最后一版连正文都解析不出来：按原文交给读者亲读，不写"没有生成观点"这类提示。
-      section = { kind: 'read', from: partBite.from, to: partBite.to, title: partBite.claim, reason: '', body: '', usedDiscussionIds: [] }
+      section = { kind: deepReading ? 'deep' : 'read', from: partBite.from, to: partBite.to, title: partBite.claim, reason: '', body: '', usedDiscussionIds: [] }
       log(`第${number}段重写后仍不合格：${issueObj?.message}`)
       onEvent({ type: 'reading-step', kind: `第${number}段未通过`, raw: String(issueObj?.message || '') })
     }
@@ -442,7 +445,7 @@ export function createGuidedReadingRun(deps = {}) {
         introduction: intro, evidenceIds: [...new Set(readerOverview.reports.map(r => r.id))] })
       readerIntroduction = intro
     }
-    log(`逐段代读 ${number}/${total}：${section.kind === 'read' ? '亲读' : '带过'}｜${section.title}`)
+    log(`逐段代读 ${number}/${total}：${section.kind === 'deep' ? '深度带读' : section.kind === 'read' ? '亲读' : '带过'}｜${section.title}`)
     // 每写完一段报一次进度：闭包计数保持旧版"完成一段 +1"的展示语义。
     await notify({ done: ++completedSections, total, title: section.title })
     return {
@@ -480,7 +483,7 @@ export function createGuidedReadingRun(deps = {}) {
     const attempt = state.summaryAttempt || 0
     const ordered = state.orderedSections || []
     const { reports, discussions } = video ? videoSummaryContext(ordered, state.materials) : { discussions: [] }
-    const base = buildWholeSummaryPrompt({ source: state.source, purpose: state.purpose, ordered, reports })
+    const base = buildWholeSummaryPrompt({ source: state.source, purpose: state.purpose, ordered, reports, direction: state.direction })
     const prompt = attempt ? withSummaryRetryPrompt(base, state.summaryIssue) : base
     const allText = state.source.units.map(unit => unit.text).join('\n')
     const wholeBite = { from: 1, to: state.source.units.length, text: allText }
@@ -497,7 +500,7 @@ export function createGuidedReadingRun(deps = {}) {
 
   // ── ⑪ 归并：全文概括结果落到全文；否则按原文顺序合并相邻带过段 ──────────────
   const mergeSections = async state => ({ sections: assembleReadingSections(state.orderedSections || [], {
-    summary: state.summaryResult, issue: state.summaryIssue, video, log,
+    summary: state.summaryResult, issue: state.summaryIssue, video, log, keepSections: deepReading,
   }) })
 
   // ── ⑫ 组装：发出 sources / used / guided-reading 事件，产出最终渲染文本 ───────
@@ -529,6 +532,8 @@ export function createGuidedReadingRun(deps = {}) {
       // 覆盖范围在原文里的位置（只有 PDF 阅读器的选段才有）：随结果一起存，重开阅读器仍能标回来。
       anchors: normalizeReadingAnchors(request.scope === 'selection' ? request.anchors : []),
       intent: state.purpose,
+      ...(state.direction ? { direction: state.direction } : {}),
+      ...(deepReading ? { deepReading: true } : {}),
       burden: readingBurden(result, source.units),
       introduction: result.introduction, units: source.units.map(u => u.text), sections: result.sections } })
     const rendered = renderReadingResult(result, source, notice)
@@ -551,7 +556,7 @@ export function createGuidedReadingRun(deps = {}) {
     ? sendSectionTasks(state.pendingSections, state) : 'finalize_sections')
   const routeAfterFinalize = (state) => {
     const ordered = state.orderedSections || []
-    return needsReadingSummary(ordered) ? 'summary' : 'merge_sections'
+    return !deepReading && needsReadingSummary(ordered) ? 'summary' : 'merge_sections'
   }
   const routeAfterSummary = (state) => {
     if (state.summaryResult) return 'merge_sections'
@@ -600,7 +605,7 @@ export function createGuidedReadingRun(deps = {}) {
 
   async function* run() {
     const finalState = await app.invoke({
-      citations: [], source: null, plan: null, segmentAttempt: 0, segmentIssue: null,
+      citations: [], source: null, plan: null, direction: null, segmentAttempt: 0, segmentIssue: null,
       claims: [], materials: {}, sectionRuns: {}, sectionResults: {}, pendingSections: [],
       orderedSections: [], summaryAttempt: 0, summaryIssue: null, summaryResult: null,
       readerIntroduction: '', reportDiscussionIds: [], sections: [], rendered: '',

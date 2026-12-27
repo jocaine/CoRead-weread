@@ -155,10 +155,16 @@ export const EXPORTS_DIR = path.join(DATA_DIR, 'exports')
 // ── 具体文件 ────────────────────────────────────────────────────────────────
 // config\：设置（含密钥明文，见 data\README.txt 的警告）
 export const API_CONFIG_FILE = path.join(CONFIG_DIR, 'api-config.json')
+// 对话模型多模态能力的探测缓存（2026-12）：只记「支持 / 不支持」，欠费与网络失败不落盘。
+export const MODEL_CAPABILITIES_FILE = path.join(CONFIG_DIR, 'model-capabilities.json')
 // QQ 接入（NapCat 直连）：是否启用、NapCat 地址/令牌、专用自由对话的 key。含令牌，按配置类的敏感文件对待。
 export const QQ_CONFIG_FILE = path.join(CONFIG_DIR, 'qq.json')
 // CoRead 代管的 NapCat 协议组件的管理配置（里面的令牌只在本机由后台读取，不直接交给页面）。
 export const QQ_NAPCAT_WEBUI_FILE = process.env.COREAD_NAPCAT_WEBUI_CONFIG || path.join(DATA_DIR, 'qq', 'napcat', 'config', 'webui.json')
+// 托盘「在线模式」偏好：插电时保持系统不自动睡眠（on / off）。
+export const ONLINE_MODE_PREF_FILE = path.join(CONFIG_DIR, 'online-mode.txt')
+// 在线模式的“插电合盖继续运行”状态与原始合盖动作记录（由 tray.ps1 读写）。
+export const ONLINE_MODE_LID_FILE = path.join(CONFIG_DIR, 'online-mode-lid.json')
 export const ENV_FILE = path.join(CONFIG_DIR, 'env')
 
 // L3 装配模式（2026-10-24）：一行纯文本，取值 full / tasks / off / both。
@@ -366,7 +372,7 @@ export function legacyLocations() {
   const legacyAgent = AGENT_DIR
   const legacyInbox = path.join(RECEIVER_DIR, 'inbox')
   return [
-    { from: path.join(legacyAgent, 'api-config.json'), to: API_CONFIG_FILE, kind: 'file', note: '模型 API 配置（含密钥）' },
+    { from: path.join(legacyAgent, 'api-config.json'), to: API_CONFIG_FILE, kind: 'file', note: '模型配置（含密钥）' },
     { from: path.join(legacyAgent, '.env'), to: ENV_FILE, kind: 'file', note: '环境变量配置（含密钥）' },
     // 注意：旧的 agent\.coldstart_skipped **不再搬进来**。它只是个"别再问我"的标记，
     // 而那句提问连同 coldstart.js 已于 2026-10-06 删除，搬过来只会造出一个没人读的死文件。

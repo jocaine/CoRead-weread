@@ -65,6 +65,19 @@ export function canRetryError(e, { yielded = false } = {}) {
 }
 
 /**
+ * 模型 API 余额不足（HTTP 402 Insufficient Balance）。
+ * 推荐失败要把它和普通错误分开显示、分开记账：余额不足不是这次内容或程序出错，
+ * 充值后重试同一份已保存的字幕即可；其它错误仍应保留原始原因，不能都并成“失败”。
+ * 兼容没有 status 的旧包装错误，以及旧版留下的“HTTP 402”失败文案。
+ */
+export function isBalanceError(e) {
+  const status = Number(e?.status)
+  if (status === 402) return true
+  const msg = typeof e === 'string' ? e : String(e?.message || e || '')
+  return /Insufficient Balance|余额不足|账户余额|额度不足|欠费|(?:HTTP|LLM API)\s*402\b/i.test(msg)
+}
+
+/**
  * 侧栏展示用文案：把「⚠️ fetch failed」换成中文可诊断错误串，并附底层 cause.code。
  * 已是本模块产物（带「连不上模型 API」前缀）的错误原样返回，避免重试循环里重复包装。
  */
@@ -97,13 +110,13 @@ export function isFatalConfigError(e) {
 export function fatalErrorMessage(e) {
   const status = Number(e?.status)
   const msg = String(e?.message || '')
-  if (status === 402 || /Insufficient Balance|余额不足|账户余额|额度不足|欠费/i.test(msg)) {
+  if (isBalanceError(e)) {
     return '⚠️ 模型 API 余额不足（402 Insufficient Balance）——已暂停本轮消息队列，不再逐条重试。' +
       '去服务商控制台充值后会自动探测恢复（几秒到半分钟；也可以点失败回复上的「重试」立即重试；没回复的那条会重新回答，不会丢）。'
   }
   if (status === 401 || status === 403 || /Authentication Fails|invalid[_ -]?api[_ -]?key|Unauthorized/i.test(msg)) {
-    return '⚠️ 模型 API 鉴权失败（401/403）——已暂停本轮消息队列。请在侧栏「⋯ → 模型 API 配置」里检查 API Key / 地址 / 模型名，' +
+    return '⚠️ 模型 API 鉴权失败（401/403）——已暂停本轮消息队列。请在侧栏「⋯ → 模型配置」里检查 API Key / 地址 / 模型名，' +
       '改完会自动探测恢复（几秒到半分钟；重启 agent 也可立即恢复）。'
   }
-  return `⚠️ 模型 API 配置/额度类致命错误，已暂停本轮消息队列：${msg || '未知原因'}`
+  return `⚠️ 模型配置/额度类致命错误，已暂停本轮消息队列：${msg || '未知原因'}`
 }

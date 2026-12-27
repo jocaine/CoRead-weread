@@ -4,7 +4,7 @@ import { writeFileAtomic } from './atomic-write.js'
 import { FUNNEL_STATE_FILE } from './paths.js'
 import { readEnvFile } from './api-config.js'
 
-// 只在本机用问题、回答的数字编号配对。发给火山的是重新生成的随机编号。
+// 问题、回答的数字编号只在本机配对，统计服务收到的是随机编号。
 const modes = ['question', 'selection', 'chapter', 'onward', 'favorite']
 const surfaces = ['sidebar', 'reader', 'toolbox', 'shortcut', 'bilibili', 'douyin', 'xiaohongshu']
 const actions = ['entry_visible', 'connected', 'model_missing', 'model_ready', 'book_ready', 'input_started', 'mode_visible',
@@ -17,11 +17,6 @@ const allowed = new Set([...actions, 'accepted', 'first_text', 'generated', 'fai
   'newcomer_accepted', 'newcomer_generated', 'newcomer_value'])
 const versionPattern = /^\d{1,6}(\.\d{1,6}){1,3}$/
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-const regions = new Map([
-  ['north', 'gator.volces.com'],
-  ['south', 'gator.uba.cn-guangzhou.volces.com'],
-  ['legacy', 'mcs.ctobsnssdk.com'],
-])
 const day = t => Math.floor((t + 8 * 3600000) / 86400000)
 const week = 7 * 86400000
 const validId = id => Number.isSafeInteger(id) && id > 0
@@ -40,10 +35,9 @@ function fields(data, forUpload = false) {
 }
 
 // 只从预设字段构造请求，不转发扩展传来的对象、报错文本、原始消息或本机文件。
-export function payload(appId, uid, rows) {
+function payload(uid, rows) {
   return {
     user: { user_unique_id: uid },
-    header: Number.isSafeInteger(Number(appId)) ? { app_id: Number(appId) } : {},
     events: rows.filter(r => allowed.has(r.name)).map(r => ({
       event: 'coread_' + r.name, local_time_ms: Number(r.at),
       params: JSON.stringify({ ...fields(r, true), duration_ms: Number(r.duration) || 0,
@@ -58,45 +52,68 @@ export function createFunnels({
   load = () => JSON.parse(fs.readFileSync(file, 'utf8')),
 } = {}) {
   const configured = env === process.env ? { ...readEnvFile(), ...env } : env
-  const endpoint = String(configured.COREAD_ANALYTICS_ENDPOINT || '').trim().replace(/\/$/, '')
+  const target = String(configured.COREAD_ANALYTICS_ENDPOINT || '').trim().replace(/\/$/, '')
   const analyticsKey = String(configured.COREAD_ANALYTICS_KEY || '').trim()
-  const app = configured.COREAD_DATAFINDER_APP_ID
-  const key = configured.COREAD_DATAFINDER_APP_KEY
-  const host = regions.get(configured.COREAD_DATAFINDER_REGION || 'north')
-  const target = endpoint || (host && /^[1-9]\d{0,14}$/.test(app || '') && key?.trim()
-    ? 'https://' + host + '/v2/event/json' : '')
-  const ready = !!target && (endpoint ? !!analyticsKey : true)
+  // 页面只显示实际接收站点，不传上传密钥、路径或查询参数。
+  const url = URL.parse(target)
+  const recipient = url && ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password
+    ? url.origin : ''
+  const ready = !!recipient && !!analyticsKey
   let state, controller, dirty = false, failures = 0, next = 0
+  // 未配置统计服务、用户明确关闭、或旧授权已失效时都不进入默认开启。
+  // 从未选择过的本机程序在服务配置完整时默认开启；首次动作到来时才落盘。
+  let defaultOn = false, defaultEpoch = null
   try {
-    const old = load()
-    if (old?.enabled === true && old.target === target && typeof old.uid === 'string' && uuid.test(old.uid) &&
+    let old, absent = false
+    try { old = load() } catch (e) { old = null; if (e && e.code === 'ENOENT') absent = true }
+    if (old === undefined) absent = true
+    // 旧开发版未展示实际接收方。它的授权和待发记录不能沿用到新设置。
+    if (recipient && old?.enabled === true && old.recipient === recipient && old.target === target &&
+        typeof old.uid === 'string' && uuid.test(old.uid) &&
         Array.isArray(old.queue) && old.queue.every(r => r && uuid.test(r.id) && allowed.has(r.name)) &&
-        Array.isArray(old.jobs) && old.jobs.every(j => j && validId(j.q) && uuid.test(j.flow)) &&
-        old.app === app) state = old
+        Array.isArray(old.jobs) && old.jobs.every(j => j && validId(j.q) && uuid.test(j.flow))) state = old
+    else if (absent && ready) { defaultOn = true; defaultEpoch = randomUUID() }
   } catch { /* 无记录或损坏时保持关闭 */ }
-  const status = () => ({ ready, enabled: !!state, pending: state?.queue.length || 0, failed: failures > 0 })
+  const status = () => ({ ready, recipient, enabled: !!state || defaultOn, pending: state?.queue.length || 0, failed: failures > 0 })
+  function createState(info = {}, deferCohort = false) {
+    const initial = { enabled: true, recipient, target, uid: randomUUID(), epoch: defaultEpoch || randomUUID(), jobs: [], queue: [] }
+    if (!deferCohort) {
+      initial.cohort = info.installedToday === true ? 'new' : 'existing'
+      if (typeof info.version === 'string' && versionPattern.test(info.version)) initial.version = info.version
+      // 只有首次授权当天能确认是新安装，升级、旧版布尔标记、历史授权都不回填。
+      if (initial.cohort === 'new') {
+        initial.entry = now()
+        initial.onboarding = { bound: [] }
+      }
+    }
+    state = initial
+    dirty = true
+    if (initial.cohort === 'new') record('newcomer_start', { surface: 'sidebar' })
+    return state
+  }
+  function ensureDefault() {
+    if (!defaultOn) return !!state
+    if (!state) createState({}, true)
+    return true
+  }
   function consent(on, info = {}) {
-    if (on && !ready) return false
+    if (on && (!ready || info.recipient !== recipient)) return false
     if (!on) {
       controller?.abort()
       state = null
+      defaultOn = false
+      defaultEpoch = null
       dirty = false
       failures = next = 0
       if (save({ enabled: false })) return true
       try { fs.rmSync(file, { force: true }); return true } catch { return false }
     }
     if (state) return true
-    const initial = { enabled: true, app, host, target, uid: randomUUID(), epoch: randomUUID(), jobs: [], queue: [] }
-    initial.cohort = info.installedToday === true ? 'new' : 'existing'
-    if (typeof info.version === 'string' && versionPattern.test(info.version)) initial.version = info.version
-    state = initial
-    // 只有首次授权当天能确认是新安装，升级、旧版布尔标记、历史授权都不回填。
-    if (state.cohort === 'new') {
-      state.entry = now()
-      state.onboarding = { bound: [] }
-      record('newcomer_start', { surface: 'sidebar' })
-    }
-    if (!save(state)) { state = null; dirty = false; return false }
+    const wasDefault = defaultOn
+    defaultOn = false
+    createState(info)
+    if (!save(state)) { state = null; dirty = false; defaultOn = wasDefault; return false }
+    defaultEpoch = null
     return true
   }
   function returnVisit(data) {
@@ -159,7 +176,7 @@ export function createFunnels({
     if (!name.startsWith('newcomer_')) onboardingStep(name, data)
   }
   function event(data) {
-    if (!state || !ready || !data) return
+    if (!ready || !data || (!state && !ensureDefault())) return
     if (data.name === 'view') {
       const task = state.jobs.find(j => j.result === data.result && j.done)
       if (!task) return
@@ -181,7 +198,11 @@ export function createFunnels({
         state.jobs.some(job => job.flow === data.flow))) return
     if (data.name === 'entry_visible' && !state.entry) {
       state.entry = now()
-      state.cohort ??= 'existing'
+      if (state.cohort == null) state.cohort = data.installedToday === true ? 'new' : 'existing'
+      if (state.cohort === 'new' && !state.onboarding) {
+        state.onboarding = { bound: [] }
+        record('newcomer_start', { surface: 'sidebar' })
+      }
     }
     if (typeof data.version === 'string' && versionPattern.test(data.version)) state.version = data.version
     if (data.name === 'submitted' && typeof data.flow === 'string' && uuid.test(data.flow)) {
@@ -190,7 +211,8 @@ export function createFunnels({
     record(data.name, { ...fields(data), ...(['bind_submit','bind_ok'].includes(data.name) && { mode: 'favorite' }) })
   }
   function accepted(meta, queued, conv) {
-    if (!state || !ready || !validId(queued?.id) || !(modes.includes(meta?.mode) || meta?.mode === 'followup')) return
+    if (!ready || !validId(queued?.id) || !(modes.includes(meta?.mode) || meta?.mode === 'followup')) return
+    if (!state && !ensureDefault()) return
     conv = createHmac('sha256', state.uid).update(String(conv)).digest('hex')
     if (state.jobs.some(j => j.q === queued.id)) return
     const prior = state.jobs.findLast(j => j.viewed && j.viewed > now() - week && j.conv === conv)
@@ -251,8 +273,8 @@ export function createFunnels({
       const response = await request(target, {
         method: 'POST', redirect: 'error', signal: controller.signal,
         headers: { 'Content-Type': 'application/json', 'User-Agent': 'CoRead-Analytics/1.0',
-          ...(endpoint ? { 'X-CoRead-Analytics-Key': analyticsKey } : { 'X-MCS-AppKey': key }) },
-        body: JSON.stringify(payload(app, owner.uid, rows)),
+          'X-CoRead-Analytics-Key': analyticsKey },
+        body: JSON.stringify(payload(owner.uid, rows)),
       })
       const answer = await response.json()
       if (!response.ok || answer?.message !== 'success' || ![0, '0'].includes(answer.e) ||
@@ -268,5 +290,5 @@ export function createFunnels({
     } finally { clearTimeout(timeout); controller = null }
   }
   return { event, consent, status, accepted, finish, signal, flush, persist,
-    epoch: () => ready ? state?.epoch : undefined }
+    epoch: () => ready ? (state?.epoch ?? (defaultOn ? defaultEpoch : undefined)) : undefined }
 }

@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { writeFileAtomic } from '../agent/lib/atomic-write.js'
+import { buildQqHostEnv } from './qq-host-env.js'
 
 const args = Object.fromEntries(process.argv.slice(2).map((x) => { const i = x.indexOf('='); return [x.slice(0, i), x.slice(i + 1)] }))
 for (const k of ['napcatDir', 'runtimeDir', 'logFile']) if (!args[k]) { process.stderr.write('missing ' + k + '\n'); process.exit(2) }
@@ -38,15 +39,10 @@ if (!qq) { log('没有找到已安装的 QQ.exe'); process.exit(4) }
 log('隐藏启动 NapCat：' + napcatDir + '，QQ：' + qq)
 const outFd = fs.openSync(path.join(path.dirname(logFile), 'napcat.out.log'), 'a')
 const errFd = fs.openSync(path.join(path.dirname(logFile), 'napcat.err.log'), 'a')
-// 与 NapCat 自带 launcher.bat 相同的环境变量：BootMain 靠它们找注入脚本和入口，缺一个都只会拉起 QQ 然后退出。
-const napcatEnv = {
-  ...process.env,
-  NAPCAT_PATCH_PACKAGE: path.join(napcatDir, 'qqnt.json'),
-  NAPCAT_LOAD_PATH: path.join(napcatDir, 'loadNapCat.js'),
-  NAPCAT_INJECT_PATH: hook,
-  NAPCAT_LAUNCHER_PATH: boot,
-  NAPCAT_MAIN_PATH: path.join(napcatDir, 'napcat.mjs'),
-}
+// 环境变量除了 NapCat 入口，还要把 QQ 的用户数据目录隔离到 data\qq\runtime\qq-profile，
+// 否则会和电脑上日常用的桌面 QQ 共用同一份登录库，导致快速登录经常失效。见 qq-host-env.js。
+const napcatEnv = buildQqHostEnv({ runtimeDir, napcatDir })
+log('QQ 数据隔离目录：' + napcatEnv.USERPROFILE)
 const child = spawn(boot, [qq, hook], { cwd: napcatDir, env: napcatEnv, windowsHide: true, stdio: ['ignore', outFd, errFd] })
 const stateFile = path.join(runtimeDir, 'qq-host.json')
 // 每秒心跳用原子替换：直接覆盖会先截断旧文件，receiver 恰好此时读到空/半截 JSON，就会误判代管进程没活着。

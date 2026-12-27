@@ -31,6 +31,18 @@ npx --yes promptfoo@0.128.0 eval -c agent/test/reading-v2/video-perspective-prom
 npx --yes promptfoo@0.128.0 eval -c agent/test/reading-v2/video-flow-promptfooconfig.mjs --no-cache --no-share --no-write --repeat 2 -j 3 -o test/scratch/video-flow.json
 ```
 
+## 深度带读写作提示词
+
+- 6 个场景：推荐结论只是“不适合你”、没有明说的默认前提、错误前提、相关当因果、步步有材料、内容质量不达标的不推荐。
+- 同一批场景同时跑当前提示词（new）和删掉“先走通，再评判”那组规则的旧版（old），每个场景重复两次。
+- 断言只查关键词和必须出现的意思，机器通过不等于成稿好，一定要读输出。2026-12-27 的运行发现：当前提示词更稳定地明确判定“脑区只开发一小部分”这个前提不成立；多数场景两版接近；个别输出会略超每段的 85% 上限，线上会再重写一次，仍超才截短。
+
+```powershell
+$env:PROMPTFOO_DISABLE_TELEMETRY='1'
+$env:PROMPTFOO_CONFIG_DIR="$PWD/test/scratch/reading-v2-home"
+npx --yes promptfoo@0.128.0 eval -c agent/test/reading-v2/deep-reading-promptfooconfig.mjs --no-cache --no-share --no-write --repeat 2 -j 3 -o test/scratch/deep-reading.json
+```
+
 ## 尚未启用的通用代读试验
 
 下表只描述先前的文章和笔记试验。它与上面的正式视频流程分别评测。

@@ -3,13 +3,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import extensionSource from '../../installer/extension-source.cjs'
-import { stagedVersions } from '../../installer/publish/index.mjs'
+import { otherSupportedVersions, stagedVersions } from '../../installer/publish/index.mjs'
 
-const { extensionPlan, stageExtension, confirmedRelease } = extensionSource
+const { extensionPlan, stageExtension, confirmedRelease, supportedReleases } = extensionSource
 const root = path.resolve(import.meta.dirname, '../..')
-const release = JSON.parse(fs.readFileSync(path.join(root, 'installer/extension-release.json'), 'utf8'))
+const [release] = supportedReleases()
 function fixture(t) {
   const scratch = path.join(root, 'test/scratch')
   fs.mkdirSync(scratch, { recursive: true })
@@ -27,6 +27,36 @@ function write(dir, file, value) {
   fs.writeFileSync(target, typeof value === 'string' ? value : JSON.stringify(value))
 }
 
+test('实际提交时拦住混交，未选中的扩展、单独提交和文档不受影响', t => {
+  const dir = fixture(t)
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)))
+  const opts = { cwd: dir, env, windowsHide: true, encoding: 'utf8' }
+  const git = (...args) => execFileSync('git', args, opts)
+  git('init', '-q')
+  git('config', 'core.autocrlf', 'false')
+  git('config', 'user.name', 'CoRead Test')
+  git('config', 'user.email', 'test@example.invalid')
+  git('config', 'commit.gpgSign', 'false')
+  git('config', 'core.hooksPath', path.join(root, '.githooks'))
+  write(dir, 'agent/lib/read.js', 'read\n')
+  write(dir, 'extension/新页面.js', 'page\n')
+  write(dir, 'docs/reading.md', 'reading\n')
+  git('add', '--', 'agent', 'docs', 'extension')
+  const selected = git('diff', '--cached', '--name-only', '-z')
+  const blocked = spawnSync('git', ['commit', '-qm', 'mixed'], opts)
+  assert.equal(blocked.status, 1)
+  assert.match(blocked.stderr, /分开提交/)
+  assert.equal(git('diff', '--cached', '--name-only', '-z'), selected)
+  git('rm', '--cached', '-q', '--', 'extension/新页面.js')
+  git('commit', '-qm', 'desktop')
+  assert.equal(git('ls-tree', '--name-only', 'HEAD', 'extension'), '')
+  write(dir, 'agent/lib/read.js', 'unselected\n')
+  git('add', '--', 'extension')
+  git('commit', '-qm', 'browser')
+  assert.equal(git('diff', '--name-only', 'HEAD^', 'HEAD', '-z'), 'extension/新页面.js\0')
+  assert.equal(git('diff', '--name-only', '-z'), 'agent/lib/read.js\0')
+})
+
 test('同版只取确认过的提交，按数字比较升版，拒绝无效来源、降版和坏版本', t => {
   const dir = fixture(t)
   const previous = { version: '2.0.9', commit: 'a'.repeat(40) }
@@ -40,6 +70,14 @@ test('同版只取确认过的提交，按数字比较升版，拒绝无效来�
   assert.throws(() => check('2.0.9', { ...previous, commit: 'HEAD' }), /提交编号/)
   assert.throws(() => check('2.0.8'), /已发行版本/)
   assert.throws(() => check('2.1'), /三段数字/)
+})
+
+test('提供后台更新的版本必须全部进兼容检查，扩展送审期间仍包括上架版', () => {
+  const versions = supportedReleases().map(item => item.version)
+  assert.deepEqual(otherSupportedVersions(release.version), versions.slice(1))
+  assert.deepEqual(otherSupportedVersions('999.0.0'), versions)
+  assert.throws(() => supportedReleases({ ...release, previous: [release] }), /重复/)
+  assert.throws(() => supportedReleases({ ...release, previous: [{ version: '1.0.0', commit: 'HEAD' }] }), /提交编号/)
 })
 
 test('打包和登记相互核对，开发文件不能混进已发行扩展，同版本不会覆盖商店包', t => {

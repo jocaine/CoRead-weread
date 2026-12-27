@@ -83,7 +83,12 @@ test('交还那段要按口语写：提示给出语体标准与反例，不能�
   assert.match(summarySystem, /不要写成/, '要给一段反例，模型才分得清书面语')
   // 2026-12-10 用户定：给读者看的话只做定性白话，不报数字（判断/交代两步都要管）
   assert.match(summarySystem, /不报数字/, '交代段要明确不报数字')
-  assert.match(summarySystem, /要分辨的事|能分清什么/, '要交代为什么在这里把阅读交还')
+  // 2026-12-24 用户实报：交代读起来像内部笔记，陌生人物和关系被压成一团。
+  assert.match(summarySystem, /宁可多一两句/, '不能为了省字把人物和关系压成一团')
+  assert.match(summarySystem, /第一次提到一个人时/, '第一次出现的人物要交代身份和关系')
+  assert.match(summarySystem, /不要只端出一个名字/, '不能只丢出读者不认识的人名')
+  assert.match(summarySystem, /不要用“能分清”/, '接读提示不能再用“能分清”这种模板话')
+  assert.match(summarySystem, /接着看哪一段/, '接读提示直接说接着看什么')
   assert.match(summarySystem, /接着看什么/, '要交代后面会读到什么（启下）')
   assert.match(summarySystem, /reason 来自紧接着的原文/, '预告只能依据判断时看到的接读处')
   assert.match(judgeSystem, /reason 是给读者看的一句话/, '交还理由也要按白话定性写')

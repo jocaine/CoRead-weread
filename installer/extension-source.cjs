@@ -14,12 +14,19 @@ function filesIn(dir) {
     .filter(entry => entry.isFile()).map(entry => path.relative(dir, path.join(entry.parentPath, entry.name)).replaceAll('\\', '/')).sort()
 }
 
+function checkVersion(version) {
+  if (typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version)) throw Error('扩展版本必须是三段数字（x.y.z）')
+}
+
+function checkSource(stable) {
+  checkVersion(stable.version)
+  if (typeof stable.commit !== 'string' || !/^[a-f0-9]{40}$/.test(stable.commit)) throw Error('上次扩展版本的提交编号无效')
+}
+
 function compareRelease(version, stable) {
-  if (![version, stable.version].every(v => typeof v === 'string' && /^\d+\.\d+\.\d+$/.test(v))) {
-    throw Error('扩展版本必须是三段数字（x.y.z）')
-  }
+  checkVersion(version)
+  checkSource(stable)
   if (version === stable.version) {
-    if (!/^[a-f0-9]{40}$/.test(stable.commit)) throw Error('上次扩展版本的提交编号无效')
     return { version, stable }
   }
   const previous = stable.version.split('.').map(Number)
@@ -31,6 +38,18 @@ function compareRelease(version, stable) {
 function extensionPlan(root, stable = release) {
   const { version } = JSON.parse(fs.readFileSync(path.join(root, 'extension', 'manifest.json'), 'utf8'))
   return compareRelease(version, stable)
+}
+
+// 测试和发送后台更新共用这份名单。开发版升版时，仍要照顾正在商店使用的那一版。
+function supportedReleases({ previous = [], ...current } = release) {
+  const versions = new Set()
+  const releases = [current, ...previous]
+  for (const entry of releases) {
+    checkSource(entry)
+    if (versions.has(entry.version)) throw Error('扩展版本重复：' + entry.version)
+    versions.add(entry.version)
+  }
+  return releases
 }
 
 const isRuntime = name => /\.(?:js|css|html)$/.test(name)
@@ -107,7 +126,7 @@ function confirmedRelease(root, ref, unpacked) {
   }
 }
 
-module.exports = { extensionPlan, stageExtension, confirmedRelease }
+module.exports = { extensionPlan, stageExtension, confirmedRelease, supportedReleases }
 
 if (require.main === module) {
   const root = path.resolve(__dirname, '..')
@@ -116,6 +135,7 @@ if (require.main === module) {
     if (!ref || !unpacked) throw Error('用法：node installer/extension-source.cjs --record <发版提交或标签> <商店包解压目录>')
     const next = confirmedRelease(root, ref, path.resolve(unpacked))
     if (compareRelease(next.version, release).stable) throw Error('不能替换同一版本的已发行扩展')
+    next.previous = supportedReleases()
     fs.writeFileSync(path.join(__dirname, 'extension-release.json'), JSON.stringify(next, null, 2) + '\n')
     console.log('已核对并记录扩展 ' + next.version + '，后续后台更新会沿用这份扩展。')
     process.exit(0)

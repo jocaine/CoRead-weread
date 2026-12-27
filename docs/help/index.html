@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CoRead 使用教程</title>
+  <meta name="description" content="CoRead 使用教程：三步开始、微信读书划线共读、CoRead 阅读器、网页阅读源、会意图与自由模式。">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#15171a" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="img/logo.png">
+  <link rel="stylesheet" href="help.css">
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+
+<header class="topbar">
+  <div class="wrap topbar-inner">
+    <a class="brand" href="#top" aria-label="CoRead 使用教程">
+      <img src="img/logo.png" width="24" height="24" alt="">
+      <span class="brand-name">CoRead</span>
+      <span class="brand-sep" aria-hidden="true">/</span>
+      <span class="brand-page">使用教程</span>
+    </a>
+    <nav class="top-links" aria-label="站外链接">
+      <a href="https://github.com/jocaine/CoRead-weread" target="_blank" rel="noopener">GitHub</a>
+      <a class="top-cta" href="https://github.com/jocaine/CoRead-weread/releases" target="_blank" rel="noopener">下载最新版</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero" id="top">
+    <div class="wrap">
+      <p class="eyebrow">CoRead 使用教程</p>
+      <h1>把读过的书，<br>聊成你自己的体系。</h1>
+      <p class="lead">CoRead 是一个「边读边聊」的读书插件，也是一只本地电子书阅读器。你在微信读书里划线，侧栏接住这段话和你聊；聊透的讨论会被收口成知识点，再在「会意图」里一条条连起来。</p>
+      <div class="hero-meta" aria-label="运行环境">
+        <span class="chip">Windows 10 / 11</span>
+        <span class="chip">Chrome / Edge 116+</span>
+        <span class="chip">不需要装 Node</span>
+        <span class="chip">数据全在本机</span>
+      </div>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="https://github.com/jocaine/CoRead-weread/releases" target="_blank" rel="noopener">下载最新版</a>
+        <a class="btn" href="#start">从三步开始看起</a>
+      </div>
+    </div>
+  </section>
+
+  <div class="wrap">
+    <details class="toc-mobile">
+      <summary>本页目录</summary>
+      <nav aria-label="本页目录（移动端）">
+        <a href="#start">01 三步开始</a>
+        <a href="#sources">02 三种阅读入口</a>
+        <a href="#weread">03 微信读书共读</a>
+        <a href="#reader">04 CoRead 阅读器</a>
+        <a href="#web">05 网页与图文代读</a>
+        <a href="#graph">06 会意图</a>
+        <a href="#free">07 自由模式</a>
+        <a href="#more">08 更多设置</a>
+        <a href="#faq">09 常见问题</a>
+      </nav>
+    </details>
+
+    <div class="layout">
+      <aside class="toc" aria-label="本页目录">
+        <p class="toc-title">本页目录</p>
+        <nav>
+          <a href="#start"><span class="toc-no">01</span>三步开始</a>
+          <a href="#sources"><span class="toc-no">02</span>三种阅读入口</a>
+          <a href="#weread"><span class="toc-no">03</span>微信读书共读</a>
+          <a href="#reader"><span class="toc-no">04</span>CoRead 阅读器</a>
+          <a href="#web"><span class="toc-no">05</span>网页与图文代读</a>
+          <a href="#graph"><span class="toc-no">06</span>会意图</a>
+          <a href="#free"><span class="toc-no">07</span>自由模式</a>
+          <a href="#more"><span class="toc-no">08</span>更多设置</a>
+          <a href="#faq"><span class="toc-no">09</span>常见问题</a>
+        </nav>
+      </aside>
+
+      <article class="content">
+
+        <section class="section" id="start">
+          <p class="sec-num">01</p>
+          <h2>三步开始</h2>
+          <p>第一次用，按下面三步走完就行。之后每天读书，只要确保托盘里的 CoRead 开着。</p>
+          <div class="steps">
+            <div class="step">
+              <span class="step-no" aria-hidden="true">1</span>
+              <h3>启动 CoRead</h3>
+              <p>把压缩包解压到任意普通文件夹（<strong>别放 <code>C:\Program Files</code></strong>），双击包根的 <code>Start-CoRead.vbs</code>。右下角出现托盘图标，就是启动成功。</p>
+              <p class="small">双击托盘图标，会打开 CoRead 自带的阅读器。</p>
+            </div>
+            <div class="step">
+              <span class="step-no" aria-hidden="true">2</span>
+              <h3>装浏览器插件</h3>
+              <p>地址栏输入 <code>chrome://extensions</code>（Edge 用 <code>edge://extensions</code>）→ 打开「开发者模式」→ 点「加载已解压的扩展程序」→ 选中程序文件夹里的 <code>extension</code> 文件夹。</p>
+              <p class="small">插件没有上架商店，所以需要手动加载一次；不需要你会写代码。</p>
+            </div>
+            <div class="step">
+              <span class="step-no" aria-hidden="true">3</span>
+              <h3>填模型配置</h3>
+              <p>点侧栏右上角「⋯」→「模型配置」，填好 API 地址、Key 和模型名，保存后立即生效，不用重启。</p>
+              <p class="small">地址和模型可以直接从预设里选（DeepSeek 已预填）。任何 OpenAI 兼容接口都行，包括本地跑的 Ollama。</p>
+            </div>
+          </div>
+          <div class="callout">
+            <span class="callout-ico" aria-hidden="true">i</span>
+            <div>微信读书和 CoRead 阅读器共用同一套模型配置和记录。所有记录都保存在本机的 <code>data</code> 文件夹里：没有账号，也没有云同步。</div>
+          </div>
+        </section>
+
+        <section class="section" id="sources">
+          <p class="sec-num">02</p>
+          <h2>三种阅读入口</h2>
+          <p>CoRead 不自带书库。你读的内容可以从三个地方来，侧栏会跟着当前标签页自动切换。</p>
+          <div class="source-grid">
+            <a class="source-card" href="#weread">
+              <span class="source-tag">最常用</span>
+              <h3>微信读书</h3>
+              <p>照常在 weread.qq.com 读书、划线。每一条划线，自动变成 CoRead 的引用。</p>
+              <span class="source-go">看微信读书共读 →</span>
+            </a>
+            <a class="source-card" href="#reader">
+              <span class="source-tag">本地电子书</span>
+              <h3>CoRead 阅读器</h3>
+              <p>PDF、EPUB、MOBI。微信读书认不出的 PDF、扫描件和外文书，在这里读。</p>
+              <span class="source-go">看阅读器用法 →</span>
+            </a>
+            <a class="source-card" href="#web">
+              <span class="source-tag">网页 / 图文</span>
+              <h3>网页与代读</h3>
+              <p>任意网页可以「加入一本书」；B 站专栏、动态图文可以整篇「代读」。</p>
+              <span class="source-go">看网页用法 →</span>
+            </a>
+          </div>
+        </section>
+
+        <section class="section" id="weread">
+          <p class="sec-num">03</p>
+          <h2>在微信读书里划线、共读</h2>
+          <p>装好插件后，照常在浏览器里打开微信读书读书就行。侧栏会自己认出这一本：顶部显示书名，消息区和引用区按这本书隔离。同时开着几本书的标签页也没关系——你在看哪个标签页，会话就跟着切到哪一本。</p>
+
+          <h3>书库没有？用「本地传书」</h3>
+          <p>想读的书书库里没有，或者要会员，可以用微信读书的本地传书：</p>
+          <ol class="list">
+            <li>回到微信读书首页；</li>
+            <li>点右上角「传书到手机」（在「我的书架」旁边）；</li>
+            <li>选好文件上传，之后这本书就能当正常书籍读。</li>
+          </ol>
+          <figure>
+            <img src="img/upload-book.png" width="1920" height="879" loading="lazy" alt="微信读书首页，右上角箭头指向「传书到手机」入口">
+            <figcaption>微信读书首页右上角：「传书到手机」。</figcaption>
+          </figure>
+
+          <h3>划线 = 引用</h3>
+          <p>打开书，选中要引用的内容，在浮出来的工具条里选一种划线方式：马克笔、波浪线或直线。</p>
+          <figure>
+            <img src="img/underline-menu.png" width="686" height="424" loading="lazy" alt="微信读书选中文字后出现的工具条，框出马克笔、波浪线、直线三种划线方式">
+            <figcaption>划线样式：马克笔 / 波浪线 / 直线。</figcaption>
+          </figure>
+          <p>划完这条线，它自动成为<strong>当前引用</strong>。带着当前引用去提问，AI 会把它当作相关材料。</p>
+          <figure>
+            <img src="img/quote-sync.png" width="1655" height="281" loading="lazy" alt="微信读书中的划线对应到侧栏的「当前引用」卡片">
+            <figcaption>在书里划线，侧栏同步出现「当前引用」。</figcaption>
+          </figure>
+          <div class="callout">
+            <span class="callout-ico" aria-hidden="true">i</span>
+            <div>划线和引用是绑在一起的：在侧栏删掉引用，书页上的标记一起消失；在微信读书里删掉那条划线，侧栏的引用也同样消失。</div>
+          </div>
+          <p>「当前引用」卡片上可以：点 <strong>📍</strong> 回到原文位置（再点 <strong>↩</strong> 回到跳转前的位置）；点「切换引用 ▸」换一段引用；点 <strong>✕</strong> 删掉它。引用列表支持搜索，能一下翻到以前划过的句子。</p>
+          <figure>
+            <img src="img/current-quote.png" width="1730" height="231" loading="lazy" alt="侧栏「当前引用」卡片，带定位、切换引用和删除按钮">
+            <figcaption>当前引用卡片：定位原文、切换引用、删除。</figcaption>
+          </figure>
+
+          <h3>然后开始聊</h3>
+          <p>在底部输入框里写问题，当前引用会一起送过去；什么都不写直接回车，也可以让 AI 就着当前引用开口。它只读到你当前读到的位置——后面的剧情不会被提前说出来。</p>
+          <p>聊透一场，CoRead 会把这场讨论收口成一个知识点，进到「会意图」里（见 <a href="#graph">会意图</a>）。</p>
+        </section>
+
+        <section class="section" id="reader">
+          <p class="sec-num">04</p>
+          <h2>CoRead 阅读器</h2>
+          <p>自带的本地阅读器支持 <strong>PDF、EPUB、MOBI</strong>。日常读书仍推荐微信读书；这两种情况你会需要它：微信读书认不出这份 PDF 是电子书、或者正文识别有误；要边读边译的外文书。</p>
+
+          <h3>怎么打开</h3>
+          <ul class="list">
+            <li>双击右下角的<strong>托盘图标</strong>，直接打开阅读器；</li>
+            <li>侧栏显示「未检测到正在阅读的书籍」时，点底部「本地电子书，在这里读」那一格的<strong>「打开电子书 →」</strong>；</li>
+            <li>在阅读器顶栏点「打开电子书」，可以随时换一本。</li>
+          </ul>
+
+          <h3>划词翻译，顺手设为引用</h3>
+          <p>在阅读器里选中文字，浮条上会出现「翻译」「设为引用」「复制」。译文会落在右侧对照栏，并标回原文位置；译文下面也能直接「设为引用」。</p>
+          <figure>
+            <img src="img/reader-translate.png" width="1744" height="356" loading="lazy" alt="CoRead 阅读器中选中英文段落，浮条上有翻译、设为引用、复制；右侧译文卡片上也有设为引用按钮">
+            <figcaption>选中原文 →「翻译」或「设为引用」；译文也能设为引用。</figcaption>
+          </figure>
+          <p>译文气泡可以拖动、改大小、📌 固定在页面上，或者折叠成一个小标记。翻过的原文会留下淡绿高亮，滚走再滚回来还在，点一下就能展开译文。同一页可以同时放好几个气泡。</p>
+
+          <h3>框选翻译：扫描件也能用</h3>
+          <p>没有文字层的扫描版 PDF 只能框选。点顶栏的「框选中」，在页面上拖出选区，再选一个动作：</p>
+          <ul class="list">
+            <li><strong>翻译</strong>：让模型直接读图并翻译；</li>
+            <li><strong>识别原文</strong>：先把文字识别进右侧对照栏，之后可以在卡片上再翻译或设为引用。</li>
+          </ul>
+          <figure>
+            <img src="img/reader-box.png" width="1116" height="454" loading="lazy" alt="CoRead 阅读器顶栏的「框选中」按钮，页面上框出一段文字后出现扫描识别原文与翻译按钮">
+            <figcaption>点「框选中」拖出选区，再选「翻译」或「识别原文」。</figcaption>
+          </figure>
+          <p class="shortcut-row">快捷键：<kbd>Alt</kbd> + <kbd>S</kbd> 框选翻译，<kbd>Alt</kbd> + <kbd>T</kbd> 划词翻译。可以在「⋯ → 拓展功能与快捷键」里改键。</p>
+          <p class="small">PDF 里的目录和正文超链接可以点：页内引用直接跳到目标页，外部链接开新标签页，不会把你从正在读的这本书上带走。</p>
+        </section>
+
+        <section class="section" id="web">
+          <p class="sec-num">05</p>
+          <h2>网页阅读源与图文代读</h2>
+
+          <h3>把网页「加入一本书」</h3>
+          <p>有些内容还不是「书」，它就是一篇网页。打开网页后，侧栏的「网页阅读源」卡片会显示当前地址：</p>
+          <ol class="list">
+            <li>点<strong>「加入一本书」</strong>；</li>
+            <li>选「加入已有的书」或「创建一本新书」；</li>
+            <li>选绑定范围：<strong>仅本页</strong>，或<strong>整个目录</strong>（本目录下所有页面都算这本书）；</li>
+            <li>点「绑定这本书」。之后在这一页选中文字，划线和引用都会归到这本书名下。</li>
+          </ol>
+          <figure class="narrow">
+            <img src="img/web-add-book.png" width="601" height="584" loading="lazy" alt="「加入一本书」对话框：选择已有书或创建新书，并选择仅本页或整个目录的绑定范围">
+            <figcaption>「加入一本书」：选已有书 / 新建书，再选绑定范围。</figcaption>
+          </figure>
+          <p>中文马克思主义文库（marxists.org/chinese）也是同样的用法：打开文库页面，选中任意内容，页面上会出现「📚 加入一本书」，点它之后按上面的步骤绑定。</p>
+
+          <h3>B 站专栏 / 动态图文：整篇代读</h3>
+          <p>B 站图文不再加入书籍。打开专栏或动态图文页后，用页面右下角的「代读这篇图文」，或者从侧栏「代读」标签里发起；CoRead 会读取整篇正文交给 AI 代读，结果留在「代读」标签里。只想读页面上的某一段时，选中文字点「AI 代读」就好。</p>
+
+          <h3>视频和小红书笔记</h3>
+          <p>支持的视频页、小红书笔记、抖音图文，侧栏会按当前页面给出对应的代读入口（代读整个视频 / 代读这条笔记 / 代读这篇图文）。每次代读独立成一场对话，结果按条目留在「代读」列表里，之后可以随时点回来继续问。</p>
+        </section>
+
+        <section class="section" id="graph">
+          <p class="sec-num">06</p>
+          <h2>会意图：把聊过的东西接成一条线</h2>
+          <p>一场讨论聊透后，CoRead 会把它收口成一个<strong>知识点节点</strong>。节点里存的是当时追的问题、讨论出的要点，还有那场专题讨论的完整对话——不是摘要。</p>
+          <figure class="narrow">
+            <img src="img/graph-overview.png" width="658" height="872" loading="lazy" alt="CoRead 会意图全景：大量彩色节点由线条连接成知识网络">
+            <figcaption>会意图全景：一个点 = 一次聊透、收口下来的讨论；一条线 = 话题之间的来路。</figcaption>
+          </figure>
+          <ul class="list">
+            <li><strong>一个点</strong>：一次聊透、收口下来的讨论。</li>
+            <li><strong>一条线</strong>：话题之间的来路。后来的讨论引用了前面的讨论，就会连上。</li>
+            <li><strong>颜色</strong>区分不同的脉络；散在外围的孤点是刚收口、还没接上大网的新话题。</li>
+          </ul>
+
+          <h3>怎么打开、怎么看</h3>
+          <p>点侧栏右上角的 <strong>◎</strong> 打开会意图。滚轮缩放、拖动空白处平移、悬停看名字、单击看详情，顶部可以直接搜知识点。点开任意一个点，右边就是它的全部内容：当初追的问题、讨论要点，以及可以点开的完整对话。</p>
+          <figure class="narrow">
+            <img src="img/graph-node-detail.png" width="903" height="858" loading="lazy" alt="会意图里选中一个节点后，右侧展开节点详情与专题化讨论列表">
+            <figcaption>点开一个节点：左边是它在网里的位置，右边是它的全部内容。</figcaption>
+          </figure>
+
+          <h3>提问时，旧知识点怎么被「命中」</h3>
+          <p>每次提问，CoRead 会先在会意图里检索旧节点。命中之后，它会把那条来路上当时的讨论<strong>原文</strong>并入这一轮，再接着往下聊——接回来的是全文，不是压缩过的总结。你不需要背节点标题，也不用和原文一字不差，只要说得明确：</p>
+          <blockquote>
+            <p><strong>显式</strong>：之前聊过的「授权是自下而上的」，跟这个是一回事吗？</p>
+            <p><strong>隐式</strong>：那套授权自下而上的体系，为什么一直没有走通？</p>
+          </blockquote>
+          <p>只含糊地说「上次那事儿」，没有能对上的线索，是不会命中的。自由模式下的对话默认不写入会意图。</p>
+          <div class="callout">
+            <span class="callout-ico" aria-hidden="true">i</span>
+            <div>会意图记的是「你是怎么一路聊过来的」：旧的讨论是来路，新聊透的讨论会再收口成新的点，线就这样一点点长出来。</div>
+          </div>
+        </section>
+
+        <section class="section" id="free">
+          <p class="sec-num">07</p>
+          <h2>自由模式</h2>
+          <p>读书时讨论会跟着书、进入知识网；有时只是想随手聊两句跟书无关的东西。把侧栏头部的开关切到<strong>「自由」</strong>：</p>
+          <ul class="list">
+            <li>每场对话完全独立，互不串味，可以像网页端那样「＋ 新对话」；</li>
+            <li>自由对话<strong>不会自动写进会意图</strong>；</li>
+            <li>聊完点「归档」，会问你这场的产物要不要存进记忆、要不要收进知识网；默认两个都勾上，也可以都不要；</li>
+            <li>归档后，列表里只留一行记录，告诉你产物去了哪里。</li>
+          </ul>
+        </section>
+
+        <section class="section" id="more">
+          <p class="sec-num">08</p>
+          <h2>「⋯」菜单里能改什么</h2>
+          <p>侧栏右上角的「⋯」是设置和工具的入口，里面从上到下是：</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th scope="col">入口</th><th scope="col">用来做什么</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">消息字号</th><td>用「Ａ− / Ａ+」调整对话文字大小（默认 13px，可调 11~18px）。</td></tr>
+                <tr><th scope="row">模型配置</th><td>分「对话 / 识图 / 向量 / 语音识别 / 语音合成」页签。识图和语音默认跟随对话模型，也可以单独填地址、Key、模型；语音合成可选女声 / 男声、0.75×~1.5× 语速并试听。模型没配置时，打开插件会自动弹出这一页。</td></tr>
+                <tr><th scope="row">拓展功能与快捷键</th><td>随身共读、自动代读、快捷键三个页签。默认 <kbd>Alt</kbd>+<kbd>S</kbd> 框选翻译、<kbd>Alt</kbd>+<kbd>T</kbd> 划词翻译、<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>8</kbd> 语音输入；在「快捷键」页签改键。</td></tr>
+                <tr><th scope="row">归档对话知识点</th><td>把读书讨论整理进知识库。超过 7 天没继续会提醒，满 14 天自动整理。</td></tr>
+                <tr><th scope="row">使用教程</th><td>打开你现在看的这一页。</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="section" id="faq">
+          <p class="sec-num">09</p>
+          <h2>常见问题</h2>
+
+          <details class="faq">
+            <summary>侧栏一直显示「尚未连接 CoRead」</summary>
+            <p>说明电脑上的 CoRead 还没起来。双击程序文件夹里的 <code>Start-CoRead.vbs</code>，等右下角出现托盘图标，侧栏会自动连上。第一次必须手动双击一次（托盘借此登记 <code>coread://</code> 协议）；之后也可以从侧栏的「连接帮助」页点「启动 CoRead」。</p>
+          </details>
+
+          <details class="faq">
+            <summary>双击 Start-CoRead.vbs 没反应，或者杀软报警</summary>
+            <p>CoRead 没有购买数字签名证书，杀软偶尔会误报，选「允许」就行。还是打不开的话，右键托盘图标「查看日志」，或者读程序文件夹里的 <code>internal\instructions-zh.txt</code> 排查手册。</p>
+          </details>
+
+          <details class="faq">
+            <summary>数据存在哪？怎么备份？会上传吗？</summary>
+            <p>所有数据都在程序文件夹的 <code>data</code> 里：划线、章节缓存、聊天记录、画像、知识网。没有账号，没有云同步。调用模型时只发送这次讨论要用的原文段落、你的提问和长期画像，不会发整个书库，也不会发到你配置之外的地址。<strong>备份 = 复制 <code>data</code> 这一个文件夹</strong>；换电脑就把它拷到新程序包的同一位置。</p>
+          </details>
+
+          <details class="faq">
+            <summary>怎么升级？</summary>
+            <p>打开侧栏 →「连接与更新」→「检查 Windows 更新」→「一键更新」最省事；也可以把新下载的 zip 放到包根的更新器上。手动升级时：先从托盘退出 CoRead → 把新包解压到原来的文件夹上、选替换（<code>data</code> 不会被覆盖）→ 重新启动。手动加载的扩展如果提示有变动，到浏览器扩展页点「重新加载」。</p>
+          </details>
+
+          <details class="faq">
+            <summary>还想看更多文档</summary>
+            <ul class="list">
+              <li><code>README-FIRST.txt</code>：一分钟上手（放哪、三步怎么走、数据在哪）。</li>
+              <li><code>data\README.txt</code>：哪一格能删、怎么搬家、怎么备份。</li>
+              <li><code>internal\instructions-zh.txt</code>：排查手册（双击没反应、杀软误报、托盘不出来）。</li>
+              <li><a href="https://github.com/jocaine/CoRead-weread" target="_blank" rel="noopener">GitHub 仓库</a>：源码与更新记录（MIT 协议）。</li>
+            </ul>
+          </details>
+        </section>
+
+      </article>
+    </div>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-inner">
+    <div>
+      <div class="footer-brand"><img src="img/logo.png" width="22" height="22" alt=""><span>CoRead</span></div>
+      <p class="small">读到的、聊过的、想通的，都留在你电脑里。</p>
+    </div>
+    <div class="footer-links">
+      <a href="https://github.com/jocaine/CoRead-weread" target="_blank" rel="noopener">GitHub 仓库</a>
+      <a href="https://github.com/jocaine/CoRead-weread/releases" target="_blank" rel="noopener">下载最新版</a>
+      <span class="small">最后更新 2026-12-27</span>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var links = Array.prototype.slice.call(document.querySelectorAll(".toc a[href^=\"#\"]"));
+  if (!links.length) return;
+  var ids = [];
+  var map = {};
+  links.forEach(function (a) {
+    var id = a.getAttribute("href").slice(1);
+    if (document.getElementById(id) && !map[id]) { map[id] = []; ids.push(id); }
+    if (map[id]) map[id].push(a);
+  });
+  var ticking = false;
+  function update() {
+    ticking = false;
+    var y = window.scrollY + 120;
+    var current = ids[0];
+    for (var i = 0; i < ids.length; i++) {
+      var el = document.getElementById(ids[i]);
+      if (el && el.getBoundingClientRect().top + window.scrollY <= y) current = ids[i];
+    }
+    links.forEach(function (a) {
+      var on = a.getAttribute("href") === "#" + current;
+      a.classList.toggle("active", on);
+      if (on) a.setAttribute("aria-current", "location"); else a.removeAttribute("aria-current");
+    });
+  }
+  function onScroll() { if (!ticking) { ticking = true; window.requestAnimationFrame(update); } }
+  window.addEventListener("scroll", onScroll, { passive: true });
+  window.addEventListener("resize", onScroll);
+  update();
+})();
+</script>
+</body>
+</html>

@@ -274,7 +274,7 @@
     <div class="heading">
       <div>
         <h1>共读使用概览</h1>
-        <p class="muted">仅包含同意统计的用户。同一份共读程序按 1 人计算，日期按北京时间划分。</p>
+        <p class="muted">仅包含已计入统计的用户（本机配置统计服务后默认开启）。同一份共读程序按 1 人计算，日期按北京时间划分。</p>
       </div>
       <div class="bar">
         <span class="status" id="status" role="status">正在读取数据</span>
@@ -289,14 +289,14 @@
           <div class="section-head">
             <div>
               <h3>还没有收到使用记录</h3>
-              <p>看板已连接。用户开启统计后，使用记录才会出现在这里。</p>
+              <p>看板已连接。用户首次连接统计后，使用记录才会出现在这里。</p>
             </div>
             <button type="button" class="link" id="setup-toggle" aria-expanded="false" aria-controls="setup">如何开启统计？</button>
           </div>
           <div id="setup" hidden>
             <ol>
               <li>确认这台电脑上的共读已配置统计服务，并且程序正在运行。</li>
-              <li>在共读侧栏点「⋯」→「使用统计」，阅读说明后自行选择是否开启。</li>
+              <li>在共读侧栏点「⋯」→「使用统计」，确认使用统计处于开启状态。</li>
               <li>开启后，在书里提一个问题或发起代读。等待约 10 秒，再点本页的「刷新数据」。</li>
             </ol>
             <p>仍然看不到记录时，请回到「使用统计」，检查是否提示发送失败或有记录待发送。</p>
@@ -356,11 +356,11 @@
     const paths = {
       newcomer: {
         title: '新人首次使用', question: '首周有多少新人看到了结果？',
-        caption: '从新人同意统计起算 7 天。期间可以换功能，也可以重试。',
+        caption: '从新人首次计入统计起算 7 天。期间可以换功能，也可以重试。',
         guide: '如果很多人开启了统计却没试过共读，可以先检查提问和代读入口是否好找。',
         from: '开启统计', noun: '结果',
         descriptions: [
-          '用户在安装扩展的当天，第一次同意使用统计。',
+          '用户在安装扩展的当天，第一次连接并计入使用统计。',
           '在书里提问、发起代读，或尝试绑定收藏夹，任意一种都算。',
           '共读写好了回答或解读。绑定收藏夹本身不算生成。',
           '页面实际显示了回答、解读正文或代读摘要。',
@@ -431,7 +431,7 @@
         <dt>什么算主动使用？</dt>
         <dd>书内提问、发起书内代读或提交收藏夹绑定。发送、保存、生成、显示是同一次操作留下的多条记录，只算一次发起。自动处理收藏不算主动发起。</dd>
         <dt>怎样算新人？</dt>
-        <dd>只包括在扩展安装当天首次同意统计的用户。更新版本、隔天才开启、无法确认安装日期的用户，均不计入新人。</dd>
+        <dd>只包括在扩展安装当天首次连接并计入统计的用户。更新版本、隔天才连接、无法确认安装日期、关闭后重开的用户，均不计入新人。</dd>
         <dt>显示过结果就代表读完了吗？</dt>
         <dd>只能确认内容出现在可见页面上。共读在生成后 7 天内记录首次显示，不能据此判断读完、满意或离开。未同步、关闭统计也可能使记录缺失。</dd>
         <dt>每一步的人数怎么对上？</dt>
@@ -654,7 +654,7 @@
           </svg>
         </div>
         <div class="day" id="day-detail"></div>
-        <p class="fine">每天每项按人数统计。主动使用包括书内提问、代读和绑定收藏夹。新增用户只算安装当天开启统计的人。</p>`;
+        <p class="fine">每天每项按人数统计。主动使用包括书内提问、代读和绑定收藏夹。新增用户只算安装当天首次计入统计的人。</p>`;
       const show = i => {
         $('#day-detail').textContent = dayText(rows[i]);
         $('#day-cursor').setAttribute('x1', x(i));
@@ -710,7 +710,7 @@
       generated: '共读已写好回答或解读', failed: '生成时报错', stopped: '停止生成', retry: '重新尝试生成',
       result_visible: '结果首次显示', followup: '同一对话继续提问', first_value: '开启统计首周第一次显示结果',
       next_day_active: '第二天主动使用', week_return: '随后 7 天内主动使用', day_seven_active: '第 7 天主动使用',
-      newcomer_start: '安装当天首次同意统计', newcomer_action: '新人首次尝试共读',
+      newcomer_start: '安装当天首次计入统计', newcomer_action: '新人首次尝试共读',
       newcomer_accepted: '新人首次成功提交或绑定', newcomer_generated: '新人首次生成结果', newcomer_value: '新人首次显示结果',
     };
     function renderDetails(data) {

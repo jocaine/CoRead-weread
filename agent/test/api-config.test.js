@@ -1,5 +1,5 @@
 /**
- * 模型 API 配置（lib/api-config.js）单测：
+ * 模型配置（lib/api-config.js）单测：
  *   1. 校验：地址/Key/模型 空值与非法 URL 的报错；规范化去掉尾斜杠
  *   2. 落盘 → 读回（临时文件，绝不碰真实的 agent/api-config.json）
  *   3. 生效优先级：插件文件 > 进程环境变量 > agent/.env 文件
@@ -156,7 +156,7 @@ test('resolveEmbedConfig：三个字段齐了才算已配置；文件优先于�
   assert.deepEqual(empty, { embedBase: '', embedKey: '', embedModel: '', configured: false })
 })
 
-// ── 翻译 / 识图配置（2026-12）：从工具箱搬进模型 API 配置 ──────────────────────
+// ── 翻译 / 识图配置（2026-12）：从工具箱搬进模型配置 ──────────────────────
 
 test('validateVisionConfigInput 允许三项全空（沿用对话模型），非法地址仍拒绝', () => {
   assert.deepEqual(validateVisionConfigInput({}), {

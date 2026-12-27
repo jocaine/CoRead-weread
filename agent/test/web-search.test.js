@@ -229,7 +229,7 @@ test('formatSearchBlock：一条都没查到就印「没搜到能用的」，不
   assert.equal(formatSearchBlock([{ query: '  ', hits: [] }]), '')
 })
 
-test('formatSearchBlock：每条先印标题（文件身份），再正文，再 URL；正文不套引号', () => {
+test('formatSearchBlock：每条先印标题（文件身份），再正文；正文不套引号，URL 不给终稿', () => {
   const s = formatSearchBlock([{
     query: '招拍挂哪一年',
     hits: normalizeHits([R(2.1, {
@@ -241,7 +241,7 @@ test('formatSearchBlock：每条先印标题（文件身份），再正文，再
   assert.match(s, /· 招拍挂哪一年/)
   assert.match(s, /- \[1\] 《招标拍卖挂牌出让国有建设用地使用权规定》（部39号令）详解（自然资源部）/, '标题要和站点一起印、前面带编号，且剥掉尾巴上的 URL')
   assert.match(s, /2002年5月9日，国土资源部发布了/, '正文单独一行')
-  assert.match(s, /https:\/\/example\.com\/a$/m, 'URL 单独一行、已剥 #1')
+  assert.doesNotMatch(s, /https?:\/\/|example\.com/, 'URL 不印给终稿：终稿只写 [n]，链接留在点开的来源条目里')
   assert.doesNotMatch(s, /- https:\/\/www/, '标题尾巴上的站点 URL 不许留着')
   assert.doesNotMatch(s, /「2002/, '正文不是原文摘录，不许套引号')
 })
@@ -269,16 +269,16 @@ test('formatSearchBlock：预算紧时每组先保一条，不会被高分结果
   const groups = [mk('甲', 0), mk('乙', 3), mk('丙', 6)]
   const full = formatSearchBlock(groups)
   // 每组最多 3 条
-  assert.equal((full.match(/https:\/\/example\.com/g) || []).length, 9)
+  assert.equal((full.match(/- \[\d+\] /g) || []).length, 9)
   // 预算压到只够三条
   const tiny = formatSearchBlock(groups, { maxChars: 120 })
   assert.match(tiny, /· 甲/)
   assert.match(tiny, /· 乙/, '低分组的保底不能被高分组的额外结果挤掉')
   assert.match(tiny, /· 丙/)
-  assert.ok((tiny.match(/https:\/\/example\.com/g) || []).length >= 3, '每条 query 至少一条')
+  assert.ok((tiny.match(/- \[\d+\] /g) || []).length >= 3, '每条 query 至少一条')
   // 统计口径：报出去的条数必须就是印出来的条数（先前报 12 条、实际印 8 条）
   for (const lim of [undefined, { maxChars: 120 }]) {
-    const printed = (formatSearchBlock(groups, lim).match(/https:\/\/example\.com/g) || []).length
+    const printed = (formatSearchBlock(groups, lim).match(/- \[\d+\] /g) || []).length
     assert.equal(selectHits(groups, lim).reduce((n, k) => n + k.length, 0), printed, '日志里的"可用 N 条"要对得上正文')
   }
 })
@@ -300,7 +300,8 @@ test('材料编号：跨组连续，与 pickSearchItems 同源同序', () => {
   assert.match(s, /- \[3\] /, '第二组的第一条接着数成 3，不重新从 1 开始')
   for (const it of items) {
     assert.ok(s.includes(`[${it.n}] `), `编号 ${it.n} 要印在标题前`)
-    assert.ok(s.includes(it.url), `第 ${it.n} 条的 URL 要印出来（折叠块里要能点）`)
+    assert.ok(!s.includes(it.url), `第 ${it.n} 条的 URL 不给终稿；它只随 items 去侧栏折叠块`)
+    assert.equal(it.url.startsWith('https://example.com'), true, `第 ${it.n} 条自己的来源条目仍带 URL，点开能看`)
     assert.ok(s.includes(it.text), `第 ${it.n} 条的原话要印出来`)
   }
 

@@ -58,6 +58,9 @@ test('侧栏失败行：有 failedReplyId 才有「重试」按钮；点它调 /
   assert.match(source, /retryBtn\.className = 'nv-retry'/, '失败行有重试按钮')
   assert.match(source, /if \(canRetry\) \{[\s\S]{0,700}meta\.append\(retryBtn\)/, '没带重试编号的行不放按钮')
   assert.match(source, /row\.dataset\.replyId \? '点这一行上的「重试」可以重新代读。' : videoRetryHint\(row\.dataset\.key\)/, '有按钮时点行也指向按钮')
+  assert.match(source, /v\.recommendationErrorKind === 'balance' \? '● 余额不足' : '● 推荐失败'/, '行上的失败标签要区分余额不足与其它推荐错误')
+  assert.match(source, /row\.dataset\.failedKind === 'balance'[\s\S]{0,260}模型 API 余额不足（402 Insufficient Balance）/, '点余额不足的行要说明余额不足和充值后重试')
+  assert.match(source, /row\.dataset\.failedKind === 'recommendation'[\s\S]{0,260}重新获取推荐度/, '普通推荐错误不冒充余额不足')
   const css = read('extension/sidebar.html')
   assert.match(css, /\.nv-retry \{/, '按钮有样式')
 

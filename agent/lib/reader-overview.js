@@ -51,8 +51,8 @@ function samplePeriods(best, count) {
 
 // 先在该方面所有材料中按语义相关度排序，再按节点去重，避免同一讨论占满概览。
 // 不用跨时期摘录填空。交给模型时再由 formatHits 按收口时间排列。
-async function relevantNodes(query, aspect, count, search) {
-  const matches = await search(query, { aspects: [aspect] })
+async function relevantNodes(query, aspect, count, search, filters = {}) {
+  const matches = await search(query, { aspects: [aspect], ...filters })
   const selected = new Map()
   for (const match of matches) {
     if (selected.has(match.nodeId) || !eligible(match, aspect)) continue
@@ -62,15 +62,17 @@ async function relevantNodes(query, aspect, count, search) {
   return [...selected.values()]
 }
 
-export async function readerOverview(index, group, { question, indexTexts, search } = {}) {
-  const records = readerIndexRecords(index, { aspects: group.aspects })
+export async function readerOverview(index, group, { question, indexTexts, search, after, before } = {}) {
+  // keywords 只作为专项检索的补漏提示，不能拿来做概览的硬筛选；概览始终看时间范围内的全部材料。
+  const filters = { ...(after !== undefined && { after }), ...(before !== undefined && { before }) }
+  const records = readerIndexRecords(index, { aspects: group.aspects, ...filters })
   const perAspect = Math.min(6, Math.floor(12 / group.aspects.length))
   const sections = []
   for (const aspect of group.aspects) {
     const best = eligibleNodes(records, aspect)
     const query = indexTexts ? indexTexts[aspect].trim() : question
     const sample = query
-      ? await relevantNodes(query, aspect, perAspect, search)
+      ? await relevantNodes(query, aspect, perAspect, search, filters)
       : samplePeriods(best, perAspect)
     sections.push({
       aspect: readerAspectLabel(aspect), nodes: best.size,

@@ -518,6 +518,7 @@ export function buildAggregateMessage({ reports = [], search = '' }) {
   ]
   if (searchText) {
     lines.push('【搜索结果】（有编号的可核查材料；原话中间的「...」是省略，不要补上）', searchText, '')
+    lines.push('引用只在对应事实句的句号前写 [n]；正文以外不要另列来源、标题、网址或参考文献。', '')
   }
   lines.push('【史料记录】（旧讨论的归纳，不是逐字原话；区分谁问、谁答、用户是否接受）')
   if (!reports.length) lines.push('（这一轮没登记到史料；别假装记得旧讨论）')

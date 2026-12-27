@@ -62,8 +62,9 @@ function readCache(file, namespace) {
   return out
 }
 
-export function createGraphVectorSearch({ cacheFile, readOnly = false, fetchImpl = fetch, localEmbedding, log = () => {} } = {}) {
+export function createGraphVectorSearch({ cacheFile, readOnly = false, fetchImpl = fetch, localEmbedding, log = () => {}, maxCandidates = MAX_CANDIDATES } = {}) {
   let active
+  const candidateCap = Number.isInteger(maxCandidates) && maxCandidates > 0 ? maxCandidates : MAX_CANDIDATES
   const embed = (state, input) => state.embedding
     ? state.embedding.embed(input)
     : requestEmbeddings(state.config, input, fetchImpl)
@@ -97,7 +98,11 @@ export function createGraphVectorSearch({ cacheFile, readOnly = false, fetchImpl
       }
     }
     const missing = [...inputs].filter(([hash]) => !state.vectors.has(hash))
-    if (readOnly && missing.length) throw Error(`读者库缺少 ${missing.length} 条检索向量，请先补全读者索引。`)
+    if (readOnly && missing.length) {
+      const error = Error(`读者库缺少 ${missing.length} 条检索向量，请先补全读者索引。`)
+      error.code = 'READER_VECTORS_MISSING'
+      throw error
+    }
     if (!missing.length && !state.pending) return { state, entries }
     if (!state.pending && Date.now() >= state.retryAt) {
       state.error = null
@@ -162,8 +167,8 @@ export function createGraphVectorSearch({ cacheFile, readOnly = false, fetchImpl
       }
       // 同节点取描述的最高分。超额才用分数决定入选名单，交付时仍沿用图里的顺序。
       let selected = [...matches.values()]
-      if (selected.length > MAX_CANDIDATES) {
-        const strongest = [...selected].sort((a, b) => b.score - a.score).slice(0, MAX_CANDIDATES)
+      if (selected.length > candidateCap) {
+        const strongest = [...selected].sort((a, b) => b.score - a.score).slice(0, candidateCap)
         const ids = new Set(strongest.map(({ node }) => node.id))
         selected = selected.filter(({ node }) => ids.has(node.id))
       }

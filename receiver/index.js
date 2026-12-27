@@ -8,7 +8,7 @@ import { validOnwardHandoff } from '../extension/onward-handoff-model.js'
  */
 
 import http from 'http'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import fs from 'fs'
 import path from 'path'
@@ -20,9 +20,15 @@ import {
   resolveApiConfig, isConfigured,
   resolveVisionConfig, resolveTtsConfig,
   apiConfigForClient, updateApiConfigFromForm, updateVisionConfigFromForm, updateTtsConfigFromForm,
-} from '../agent/lib/api-config.js'  // 模型 API 配置（侧栏「⋯」入口的读写端；给扩展的响应已脱敏）
+} from '../agent/lib/api-config.js'  // 模型配置（侧栏「⋯」入口的读写端；给扩展的响应已脱敏）
 import { runTranslateChat, translateStatus } from '../agent/lib/translate-chat.js'  // 翻译/识图的模型调用入口（扩展不再直连模型、不再持有 Key）
 import { completionOnce } from '../agent/lib/llm-api.js'
+import { askReader } from '../agent/lib/ask-reader.js'  // 自由模式（含无痕）对话：13 个读者入口 + 联网搜索的调查 Agent
+import {
+  searchAllSources, listSourcesForUi, saveCustomSourcesRaw, loadCustomSources,
+  resolveCustomDownload, isAllowedGutenbergDownload, fetchImportBytes, findPresetSource,
+} from '../agent/lib/book-sources.js'  // 找书：书源注册表（内置书格/古腾堡 + data\\config\\book-sources.json 自定义书源）
+import { isZlibDownloadUrl, fetchZlibDownloadBytes } from '../agent/lib/zlib.js'  // 找书：Z-Library 镜像搜索/下载（下载需自动过浏览器检查）
 import { readRules, writeRules, MAX_RULES, handleCommand as handleAgreement, isLegacyProse, AGREEMENT_PREVIEW_QUESTION, agreementFingerprint } from '../agent/lib/agreement.js'
 import { localEmbeddingStatus } from '../agent/lib/local-embedding.js'
 import { MAX_CANDIDATES } from '../agent/lib/graph-vector-search.js'
@@ -30,7 +36,7 @@ import { MAX_CANDIDATES } from '../agent/lib/graph-vector-search.js'
 import {
   isFreeKey, LEGACY_FREE_KEY, readRegistry, createConversation,
   renameConversation, touchConversation, dropConversation,
-  activeConversations, archivedConversations, findConversation, freeConversationFile,
+  activeConversations, archivedConversations, findConversation, freeConversationFile, recentFreeHistory,
 } from '../agent/lib/free-conversation.js'
 // 存档整文件重写一律原子替换（2026-09-30）：agent 每 300ms 轮询读 chat_input/annotations，
 // 原地 writeFileSync 的"先截断再写"空窗会让它读到 0 行 → 游标归零 → 全量重放（2026-09-28 实例）
@@ -40,10 +46,12 @@ import { writeFileAtomic } from '../agent/lib/atomic-write.js'
 import { createFunnels } from '../agent/lib/usage-funnels.js'
 import { MAX_READING_CHARS } from '../agent/lib/reading-source.js'
 import { openChatStore, visibleHistoryRows } from '../agent/lib/chat-store.js'
+import { isBalanceError } from '../agent/lib/error-classify.js'
 import {
   MAX_SPEECH_BYTES, MAX_VIDEO_CHUNK_BYTES, speechStatus, startSpeechDownload, transcribeSpeech, removeLocalSpeechModel,
-  setSpeechProvider, setTtsVoice, streamSpeech, synthesizeSpeech,
+  setSpeechProvider, setTtsVoice, streamSpeech, synthesizeSpeech, updateSpeechSettings,
 } from '../agent/lib/local-speech.js'
+import { checkCapability } from '../agent/lib/model-capabilities.js'
 import { readVideoTranscript, saveVideoTranscript } from '../agent/lib/video-transcripts.js'
 import { normalizeReplyAnnotations } from '../agent/lib/reply-annotations.js'
 import { getReadingDocument, changeReadingNote, listReadingSummaries, manageReading, readingConversationAnnotation } from '../agent/lib/guided-reading-document.js'
@@ -81,6 +89,7 @@ import {
   BOOKS_DIR, ANNOTATIONS_FILE, SESSIONS_DIR, DEBUG_LOG, LOGS_DIR, layoutSummary, ensureDirs,
   sessionStopFile, EXTENSION_ID_FILE, isExtensionId, BUILTIN_DIR, READING_DIR, AGREEMENT_FILE, AGREEMENT_PREVIEW_DIR, AGREEMENT_PREVIEW_CACHE_FILE,
   QQ_CONFIG_FILE, QQ_NAPCAT_WEBUI_FILE,
+  ONLINE_MODE_PREF_FILE, ONLINE_MODE_LID_FILE,
 } from '../agent/lib/paths.js'
 // 内置教程书：随包放在 builtin\，第一次启动时拷进书库（2026-10-21，规矩见该文件头部）
 import { seedGuideBook, seedGuideConversation } from './guide-book.js'
@@ -91,6 +100,9 @@ import { NapCatClient } from './qq-napcat.js'
 import { exportReadingPdf, exportReadingHtml } from './reading-export.js'
 import { QqAutoShare } from './qq-autoshare.js'
 import { isQqConversation } from './qq-conversation-guard.js'
+import { isVideoConversationKey } from '../agent/lib/conversation-ownership.js'
+import { buildOtherQqCheckScript, hostStateAlive } from './qq-host-state.js'
+import { readOnlineModeStatus } from './online-mode-status.js'
 import { EXPORTS_DIR, LAYOUT_KIND, PACKAGE_ROOT } from '../agent/lib/paths.js'
 
 const PORT = parseInt(process.env.COREAD_PORT || '7239')
@@ -143,12 +155,11 @@ function markDeletedVideo(key) {
 }
 
 /**
- * 删掉一场视频代读对话，返回被删掉的代读结果编号。
+ * 删掉一场视频代读对话（整项删除，以及整项归档入队失败时的兜底），返回被删掉的结果编号。
  *
- * 视频列表里的一项 = 一场对话 = 这一项的代读结果（2026-12 用户定：一一对应）。
- * 所以在外面删列表项（/video-conversations）和在结果页里删结果（/guided-reading）
- * 都走这里：删结果 = 删这一项，不会留下点不开的空壳；已打开的结果页靠
- * deletedIds / deletedConversation 事件退出。
+ * 列表里的一项 = 推荐结论 + 可选的深度代读（2026-12-26）。列表垃圾桶删整项走这里；
+ * 结果页的「删除代读」只在旧版没有推荐结论的纯代读项上才退回这里。删整项会一起带走
+ * 推荐、深度代读、普通追问和这场对话；已打开的结果页靠 deletedIds / deletedConversation 事件退出。
  */
 function forgetVideoConversation(key) {
   const k = String(key || '')
@@ -167,6 +178,44 @@ function forgetVideoConversation(key) {
   markDeletedVideo(k)
   readingProgress.delete(k)
   return { removed, deletedIds }
+}
+
+/** 这一项是否已经有推荐结论（用户请求或 AI 结果任意一条都算；旧版纯代读项没有）。 */
+function videoConversationHasRecommendation(key) {
+  const k = String(key || '')
+  if (!k) return false
+  try {
+    return !!chatStore().db.prepare(
+      "SELECT 1 FROM messages WHERE conv = ? AND json_type(payload, '$.videoRecommendation') IS NOT NULL LIMIT 1",
+    ).get(k)
+  } catch { return false }
+}
+
+/**
+ * 结果页删除深度代读 = 只删 guidedReading 的请求 / 回答，保留推荐结论与普通追问（2026-12-26）。
+ * 正在深度代读时顺手写本轮的停止信号，免得 agent 空跑；请求行已被删，迟到回答也写不回来
+ * （agent 写回复时 requireQuestion 查不到原提问），不会再把已删结果复活。
+ */
+function forgetVideoReadingResults(key) {
+  const k = String(key || '')
+  let pendingTs = []
+  try {
+    pendingTs = chatStore().db.prepare(
+      "SELECT ts FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND json_type(payload, '$.guidedReading') IS NOT NULL",
+    ).all(k).map(row => Number(row.ts) || 0).filter(Boolean)
+  } catch {}
+  let result = { removed: 0, deletedIds: [] }
+  try { result = chatStore().deleteVideoReadings(k) }
+  catch (e) { console.log(`[video-conversation] 删除深度代读失败 ${k}: ${e.message}`); throw e }
+  for (const ts of pendingTs) {
+    try {
+      const file = sessionStopFile(k, ts)
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, JSON.stringify({ conv: k, targetTs: ts, ts: Date.now() }))
+    } catch (e) { console.log(`[video-conversation] 写停止信号失败 ${k}: ${e.message}`) }
+  }
+  readingProgress.delete(k)
+  return result
 }
 
 /**
@@ -1027,7 +1076,7 @@ const AGREEMENT_JUDGE_SYSTEM = '你只负责按用户的指令输出要求格式
 async function agreementLLM(prompt, maxTokens) {
   const cfg = resolveApiConfig()
   if (!isConfigured(cfg)) {
-    throw new Error('模型 API 未配置：请在侧栏右上角「⋯ → 模型 API 配置」里填写 API 地址与 Key')
+    throw new Error('模型 API 未配置：请在侧栏右上角「⋯ → 模型配置」里填写 API 地址与 Key')
   }
   const out = await completionOnce({
     apiBase: cfg.apiBase,
@@ -1255,8 +1304,8 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
-  const videoChunk = /^\/speech\/video-chunk\/(local|deepseek)$/.exec(req.url)
-  if (videoChunk || ['/speech/status', '/speech/download', '/speech/provider', '/speech/tts-voice', '/speech/transcribe', '/speech/remove'].includes(req.url)) {
+  const videoChunk = /^\/speech\/video-chunk\/(local|deepseek|custom)$/.exec(req.url)
+  if (videoChunk || ['/speech/status', '/speech/download', '/speech/provider', '/speech/settings', '/speech/tts-voice', '/speech/transcribe', '/speech/remove'].includes(req.url)) {
     const method = req.url === '/speech/status' ? 'GET' : 'POST'
     if (!isExtensionOnly(origin, req) || req.method !== method) {
       res.writeHead(403); res.end('{}'); return
@@ -1283,6 +1332,17 @@ const server = http.createServer(async (req, res) => {
         if (req.url === '/speech/provider') {
           const { provider } = JSON.parse(await readRawBody(req, 8192))
           await setSpeechProvider(provider)
+        }
+        if (req.url === '/speech/settings') {
+          const input = JSON.parse(await readRawBody(req, 128 * 1024))
+          const saved = await updateSpeechSettings(input)
+          if (!saved.ok) {
+            res.statusCode = 400
+            res.end(JSON.stringify({ error: saved.error }))
+            return
+          }
+          res.end(JSON.stringify(saved.value))
+          return
         }
         if (req.url === '/speech/tts-voice') {
           const { voice } = JSON.parse(await readRawBody(req, 8192))
@@ -1408,15 +1468,24 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'GET') { res.end(JSON.stringify(getReadingDocument(chatStore(), id))); return }
       if (req.method === 'POST') {
         const request = await readBody(req)
-        // 视频代读：列表项与结果是同一个东西。在结果页里删结果 = 删掉这一项（整场对话），
-        // 只给结果打 deletedAt 会留下一条点不开的列表项（2026-12 用户实报）。
+        // 视频 / 笔记 / 图文结果页的删除：推荐结论已独立留下时只删深度代读；
+        // 旧版没有推荐的纯代读项才删整场对话并归档（2026-12-26 按“先推荐”重定）。
         if (request.action === 'delete-result') {
           const row = chatStore().getMessage(id)
           let reading = null
           try { reading = row?.payload ? JSON.parse(row.payload).guidedReading : null } catch {}
           const conv = String(row?.conv || '')
           if (row?.role === 'assistant' && reading && /^video_/.test(conv)) {
-            // 删除即收口归档：先入队归档指令让 agent 收口节点再删（见 requestVideoArchive）；
+            // 有推荐结论时只删深度代读：推荐和原文是独立留下的那一项，删结果后它回到
+            // “只有推荐”的状态，继续可看、可再次深度代读（2026-12-26）。旧版直接代读、
+            // 没有推荐结论的项仍按原逻辑删整项并归档，避免留下打不开的空壳。
+            if (videoConversationHasRecommendation(conv)) {
+              const { deletedIds } = forgetVideoReadingResults(conv)
+              pushSSE('readings-changed', { bookKey: conv, deletedIds, resultDeleted: true })
+              res.end(JSON.stringify({ ok: true, bookId: conv, deletedIds, resultDeleted: true }))
+              return
+            }
+            // 旧版纯代读项：删除即收口归档，先入队归档指令让 agent 收口节点再删；
             // 入队失败退回直接删，结果页照样退得出去。
             let deletedIds = []
             try { ({ deletedIds } = requestVideoArchive(conv)) }
@@ -1517,7 +1586,7 @@ const server = http.createServer(async (req, res) => {
   // 而插件侧栏必须在任何情况下都能拿到明确答案。
   if (req.method === 'GET' && req.url.split('?')[0] === '/ping') {
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ ok: true, t: Date.now(), desktopVersion: desktopPackage.version, replyAnnotationsVersion: 2, guidedReadingVersion: 1, videoRecommendationVersion: 1, onwardReadingVersion: 1, noteReadingVersion: 1 }))
+    res.end(JSON.stringify({ ok: true, t: Date.now(), desktopVersion: desktopPackage.version, replyAnnotationsVersion: 2, guidedReadingVersion: 1, videoRecommendationVersion: 1, onwardReadingVersion: 1, noteReadingVersion: 1, bookFinderVersion: 4 }))
     return
   }
 
@@ -1690,7 +1759,7 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
-  // 模型 API 配置（GET /api-config）——侧栏「⋯ → 模型 API 配置」弹窗的数据源。
+  // 模型配置（GET /api-config）——侧栏「⋯ → 模型配置」弹窗的数据源。
   // 返回生效配置的形状，但 Key 只有尾号掩码与“是否已保存”（apiConfigForClient）；
   // 侧栏输入框留空表示不改，要清空得显式勾选清除。来源只要求是扩展或本机（见 isExtensionOnly）。
   // 翻译工具箱的状态（GET /translate/status）：只回答“配没配、用哪个模型”，不含地址与 Key。
@@ -1737,6 +1806,56 @@ const server = http.createServer(async (req, res) => {
     if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
     res.end(JSON.stringify({ ...localEmbeddingStatus(), maxCandidates: MAX_CANDIDATES }))
+    return
+  }
+
+  // ── 找书（2026-12）：侧栏找书面板用的接口 ────────────────────────────────────
+  // POST /book-finder/search { query, limit?, cursor? } → { ok, query, source:'multi', sources, total, books, nextCursor, totalPages }
+  // 书源 = 内置书格 + 古腾堡中文公版书 + data\config\book-sources.json 里启用的自定义书源。
+  // 自定义书源是声明式配置（URL 模板 + 正则），不执行脚本；可以指向任意公开站点，
+  // 包括非官方/民间书源。这里只返回书目信息和书源自己给出的下载链接；
+  // 「直接导入阅读器」走 /book-finder/import（只收 PDF / EPUB / MOBI）。
+  // GET  /book-finder/sources → 内置清单 + 自定义书源清单 + 原始 JSON（给编辑器）
+  // POST /book-finder/sources { raw } → 校验并保存自定义书源
+  // 旧版 /book-finder/download 已停用（2026-12 用户要求中文优先）。
+  if (req.method === 'GET' && req.url.split('?')[0] === '/book-finder/sources') {
+    if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+    res.end(JSON.stringify({ ok: true, ...listSourcesForUi() }))
+    return
+  }
+
+  if (req.url.split('?')[0] === '/book-finder/search' || req.url.split('?')[0] === '/book-finder/download') {
+    const route = req.url.split('?')[0]
+    const reply = (status, value) => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+      res.end(JSON.stringify(value))
+    }
+    if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+    if (route.endsWith('/download')) { reply(410, { ok: false, error: '新版找书只打开书源自己的页面或下载链接，旧版下载接口已停用。' }); return }
+    if (req.method !== 'POST') { res.writeHead(405); res.end('{}'); return }
+    let data
+    try { data = JSON.parse((await readRawBody(req, 4096)).toString('utf8') || '{}') }
+    catch { reply(400, { ok: false, error: '请求内容不是有效的 JSON。' }); return }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) { reply(400, { ok: false, error: '请求内容格式不正确。' }); return }
+    try {
+      const q = typeof data.query === 'string' ? data.query.trim() : ''
+      if (!q) { reply(400, { ok: false, error: '请先输入中文书名、作者或关键词。' }); return }
+      if (q.length > 120) { reply(400, { ok: false, error: '搜索内容太长了，请缩短到 120 个字以内。' }); return }
+      const cursor = typeof data.cursor === 'string' ? data.cursor.trim() : ''
+      if (cursor.length > 4096) { reply(400, { ok: false, error: '分页游标不合法，请重新搜索。' }); return }
+      const { sources, books, nextCursor, totalPages } = await searchAllSources(q, { limit: data.limit, cursor })
+      if (!sources.some(item => item.ok)) {
+        reply(502, { ok: false, error: (sources.find(item => item.error) || {}).error || '所有书源都没有响应，请稍后再试。' })
+        return
+      }
+      reply(200, { ok: true, query: q, source: 'multi', sources, total: books.length, books, nextCursor: nextCursor || '', totalPages: Math.max(1, Number(totalPages) || 1) })
+    } catch (error) {
+      const raw = String(error?.message || error || '未知错误')
+      const message = /timeout|aborted|fetch failed|socket|ECONN|ENOTFOUND/i.test(raw) ? '书源这次没有响应，请稍后再试。' : raw
+      console.log('  [找书] ' + message)
+      reply(502, { ok: false, error: message })
+    }
     return
   }
 
@@ -1839,7 +1958,7 @@ const server = http.createServer(async (req, res) => {
       // 侧栏靠它显示「正在代读…」，并在面板重开、切标签页之后仍然看得到进度——
       // 这是服务端事实，不依赖侧栏内存（2026-12 用户实报"过一会儿就不知道有没有在工作"）。
       const pendingStmt = store.db.prepare(
-        "SELECT COUNT(*) AS n, MIN(ts) AS since, MAX(json_extract(payload, '$.videoRecommendation.scope') = 'video') AS scoring FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND (json_extract(payload, '$.guidedReading.scope') IN ('video', 'note', 'article') OR json_extract(payload, '$.videoRecommendation.scope') = 'video')",
+        "SELECT COUNT(*) AS n, MIN(ts) AS since, MAX(json_extract(payload, '$.videoRecommendation.scope') IN ('video', 'note')) AS scoring FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND (json_extract(payload, '$.guidedReading.scope') IN ('video', 'note', 'article') OR json_extract(payload, '$.videoRecommendation.scope') IN ('video', 'note'))",
       )
       for (const r of rows) {
         // 归档指令还在队列里：这一项已经在"删除即收口归档"的路上，列表里不再出现
@@ -1855,6 +1974,7 @@ const server = http.createServer(async (req, res) => {
           const value = recommendationHit ? JSON.parse(recommendationHit.payload || '{}').videoRecommendation : null
           if (value && Number.isFinite(Number(value.score))) recommendation = {
             score: Math.max(0, Math.min(100, Number(value.score))),
+            scope: value.scope === 'note' ? 'note' : 'video',
             qualityScore: Number.isInteger(Number(value.qualityScore)) ? Math.max(0, Math.min(100, Number(value.qualityScore))) : null,
             personalScore: Number.isInteger(Number(value.personalScore)) ? Math.max(0, Math.min(100, Number(value.personalScore))) : null,
             recommended: value.recommended === true,
@@ -1898,6 +2018,8 @@ const server = http.createServer(async (req, res) => {
             lastError: String(fail.error || fail.content || '').replace(/^⚠️\s*/, '').slice(0, 200),
             failedAt: Number(fail.ts) || 0,
             recommendationFailed: !!questionStatus.get(Number(fail.reply_to))?.scoring,
+            ...(questionStatus.get(Number(fail.reply_to))?.scoring
+              ? { recommendationErrorKind: isBalanceError(fail.content || fail.error || '') ? 'balance' : 'error' } : {}),
             ...(retryable ? { failedReplyId: Number(fail.id) || 0 } : {}),
           } : {}),
         })
@@ -1978,10 +2100,28 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
-  // 很久没继续的对话 → 收口提醒数据源（GET /idle-conversations）。
-  // 只算"到期候选"：自由对话（有消息的活动对话，lastAt 取聊天库最后一条消息时间）
-  // 与读书模式的讨论栈（topic_stack 里非空、非自由 key 的栈，lastAt 取该 key 最后消息时间）。
-  // "7 天到期 / 再 7 天自动 / 弹窗限频" 的判定全在侧栏（它有 storage、也负责 UI 与定时）。
+  /** 读书讨论显示用的书名：先读 meta.json / reader-meta.json，再回落到聊天库的 book_title。只读，不建目录。 */
+  function idleBookTitle(bookId) {
+    const dir = path.join(BOOKS_DIR, sanitizePathPart(baseBookId(bookId)) || '_invalid')
+    for (const [file, key] of [['meta.json', 'bookTitle'], ['reader-meta.json', 'name']]) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'))
+        const title = String((meta && meta[key]) || '').trim()
+        if (title) return title
+      } catch {}
+    }
+    try {
+      const row = chatStore().db.prepare(
+        "SELECT book_title FROM messages WHERE conv = ? AND book_title IS NOT NULL AND TRIM(book_title) <> '' ORDER BY ts DESC LIMIT 1",
+      ).get(bookId)
+      return row ? String(row.book_title || '').trim() : ''
+    } catch { return '' }
+  }
+
+  // 闲置整理清单的数据源（GET /idle-conversations）——自动提醒和手动弹窗共用这一份。
+  // 候选：自由对话（有消息、且在上次整理之后又说过话）+ 读书模式的讨论栈（非空、非自由/视频/公共栈）。
+  // 每条必须带 title：弹窗要能指名到具体哪一场会话；只有 key 或条数，用户无从判断要整理什么。
+  // 7 天提醒 / 14 天自动 / 弹窗限频的判定仍在侧栏（它有 storage、也负责 UI 与定时）。
   if (req.method === 'GET' && req.url.split('?')[0] === '/idle-conversations') {
     if (!originAllowed(origin, req)) { res.writeHead(403); res.end('{}'); return }
     const { registry, counts } = conversationsSnapshot()
@@ -2002,11 +2142,12 @@ const server = http.createServer(async (req, res) => {
     try {
       const stacks = JSON.parse(fs.readFileSync(TOPIC_STACK_FILE, 'utf8'))
       for (const [key, stack] of Object.entries(stacks || {})) {
-        if (isFreeKey(key) || !Array.isArray(stack) || !stack.length) continue
+        if (!Array.isArray(stack) || !stack.length) continue
+        if (isFreeKey(key) || key === '_common' || key === '_meta' || isVideoConversationKey(key)) continue
         const n = counts.get(key) || {}
         const lastAt = Number(n.lastAt) || 0
         if (!lastAt) continue
-        items.push({ kind: 'reading', key, title: '', lastAt, rounds: stack.length })
+        items.push({ kind: 'reading', key, title: idleBookTitle(key), lastAt, rounds: stack.length })
       }
     } catch {}
     res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -2228,11 +2369,11 @@ const server = http.createServer(async (req, res) => {
         try { qqRuntime.nudgeReconnect() } catch {}
       }
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
-      res.end(JSON.stringify({ ok: true, available: true, otherQqOpen: conflict.otherOpen, ...st }))
+      res.end(JSON.stringify({ ok: true, available: true, otherQqOpen: conflict.otherOpen, onlineMode: readOnlineModeStatus(ONLINE_MODE_PREF_FILE, ONLINE_MODE_LID_FILE), ...st }))
     } catch (e) {
       const conflict = reconcileQqConflict(false)
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
-      res.end(JSON.stringify({ ok: true, available: false, isLogin: false, phase: '', qrcode: '', otherQqOpen: conflict.otherOpen, error: String((e && e.message) || e).slice(0, 160) }))
+      res.end(JSON.stringify({ ok: true, available: false, isLogin: false, phase: '', qrcode: '', otherQqOpen: conflict.otherOpen, onlineMode: readOnlineModeStatus(ONLINE_MODE_PREF_FILE, ONLINE_MODE_LID_FILE), error: String((e && e.message) || e).slice(0, 160) }))
     }
     return
   }
@@ -2384,6 +2525,93 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ ok: true, id, version: String((data && data.version) || '') }))
       return
 
+      return
+
+    } else if (url === '/book-finder/sources') {
+      // 保存自定义书源（POST /book-finder/sources { raw }）。先整体校验，通过才原子写
+      // data\config\book-sources.json；写错就 400 把原因回给界面，旧文件保持不动。
+      if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+      const reply = (status, value) => {
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(value))
+      }
+      const raw = data && typeof data.raw === 'string'
+        ? data.raw
+        : (data && Array.isArray(data.sources) ? JSON.stringify({ sources: data.sources }) : null)
+      if (raw == null) { reply(400, { ok: false, error: '请求里缺少 raw（书源定义的 JSON 文本）。' }); return }
+      try {
+        const saved = saveCustomSourcesRaw(raw)
+        console.log('[找书] 已保存自定义书源：' + (saved.sources.map(item => item.label).join('、') || '（清空）'))
+        reply(200, {
+          ok: true, count: saved.sources.length, raw: saved.raw,
+          custom: saved.sources.map(item => ({ id: item.id, label: item.label, enabled: item.enabled })),
+        })
+      } catch (e) {
+        reply(400, { ok: false, error: String((e && e.message) || e) })
+      }
+      return
+
+    } else if (url === '/book-finder/import') {
+      // 直接导入阅读器（2026-12）：服务端按书源声明下载电子书文件 → 存进书库（data\reading\books\rd_<hash>\）
+      // → 返回 hash；侧栏拿到后发 openReaderBook 在阅读器里打开。
+      // 只接受扩展页请求；下载地址必须属于该书源声明的站点且是公开地址（逐跳校验，防内网 SSRF）。
+      // 只收 PDF / EPUB / MOBI（readerFormat 判定），TXT/网页章节/压缩包一律明确报错，不存半个文件。
+      if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
+      const reply = (status, value) => {
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(value))
+      }
+      try {
+        const sourceId = String((data && data.source) || '').trim()
+        const bookId = String((data && data.id) || '').trim()
+        const title = String((data && data.title) || '').trim().slice(0, 120)
+        const downloadUrl = String((data && data.downloadUrl) || '').trim()
+        let target
+        let preloaded = null
+        let nameBase = title || '未命名'
+        if (sourceId === 'zlib') {
+          if (!isZlibDownloadUrl(downloadUrl)) {
+            reply(400, { ok: false, error: 'Z-Library 下载地址不合法。' }); return
+          }
+          preloaded = await fetchZlibDownloadBytes(downloadUrl)
+          nameBase = title || '未命名'
+        } else if (sourceId === 'gutenberg-zh') {
+          if (!isAllowedGutenbergDownload(downloadUrl)) {
+            reply(400, { ok: false, error: '古腾堡只直接导入 gutenberg.org 上的 EPUB 文件。' }); return
+          }
+          target = { url: downloadUrl, headers: {} }
+        } else {
+          const loaded = loadCustomSources()
+          // 自定义书源与内置预设同 id 时自定义优先（与 searchAllSources 同一条规则）。
+          const customHit = loaded.sources.find(item => item.id === sourceId)
+          const source = customHit ? (customHit.enabled !== false ? customHit : null) : findPresetSource(sourceId)
+          if (!source) {
+            reply(404, { ok: false, error: customHit ? '这个书源在自定义书源里被停用了。' : (loaded.error ? '自定义书源配置有误：' + loaded.error : '找不到这个书源；它可能已被停用或删除。') }); return
+          }
+          const rawId = bookId.startsWith(sourceId + ':') ? bookId.slice(sourceId.length + 1) : String((data && data.rawId) || '')
+          target = resolveCustomDownload(source, { rawId, title, downloadUrl })
+          nameBase = title || rawId || '未命名'
+        }
+        const bytes = preloaded ? preloaded.bytes : (await fetchImportBytes(target.url, { headers: target.headers })).bytes
+        let format
+        try { format = readerFormat(bytes) } catch {
+          reply(415, { ok: false, error: '这个书源给的不是 PDF、EPUB 或 MOBI 电子书文件（TXT、网页章节、压缩包暂不能直接导入）。' }); return
+        }
+        const hash = createHash('sha256').update(bytes).digest('hex')
+        const safeName = nameBase.replace(/[\\/:*?"<>|\r\n]+/g, ' ').trim().slice(0, 120) || '未命名'
+        const name = /\.(pdf|epub|mobi)$/i.test(safeName) ? safeName : safeName + '.' + format
+        fs.mkdirSync(readerDir(hash), { recursive: true })
+        fs.writeFileSync(readerFilePath(hash, format), bytes)
+        writeReaderMeta(hash, { name, format, size: bytes.length, lastOpenedAt: Date.now() })
+        registerReaderBook({ bookId: READER_BOOK_PREFIX + hash, name })
+        console.log(`[找书] 已导入书库《${name}》${(bytes.length / 1048576).toFixed(1)}MB (${format})`)
+        reply(200, { ok: true, hash, bookId: READER_BOOK_PREFIX + hash, name, format, size: bytes.length })
+      } catch (e) {
+        console.log('  [找书] 导入失败：' + String((e && e.message) || e))
+        reply(400, { ok: false, error: String((e && e.message) || e) })
+      }
+      return
+
     } else if (url === '/api-config') {
       // 保存对话模型配置（2026-12 表单语义）：apiKey 留空且没有 clearApiKey = 保留已保存的 Key；
       // 填了新 Key 才替换；clearApiKey:true 才写空。掩码字符串永远不会被当成新 Key（它只在响应里，不在输入框里）。
@@ -2408,13 +2636,13 @@ const server = http.createServer(async (req, res) => {
       return
 
     } else if (url === '/api-config/vision') {
-      // 保存「翻译与识图」覆盖项。visionKey 留空且未 clearVisionKey = 保留原覆盖 Key；清除 = 写空（回退到对话模型 Key）。
+      // 保存「识图」覆盖项。visionKey 留空且未 clearVisionKey = 保留原覆盖 Key；清除 = 写空（回退到对话模型 Key）。
       if (!isExtensionOnly(origin, req)) {
         res.writeHead(403); res.end(JSON.stringify({ ok: false, error: 'forbidden' })); return
       }
       let v
       try { v = updateVisionConfigFromForm(data) } catch (e) {
-        console.error('[api-config] 翻译与识图配置写入失败：', e.message)
+        console.error('[api-config] 识图配置写入失败：', e.message)
         res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: '写入配置失败：' + e.message })); return
       }
       if (!v.ok) {
@@ -2422,7 +2650,7 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ ok: false, error: v.error }))
         return
       }
-      console.log(`[api-config] 已更新翻译与识图 base=${v.value.visionBase || '沿用对话模型'} model=${v.value.visionModel || '沿用对话模型'} key=${v.value.keyAction}`)
+      console.log(`[api-config] 已更新识图 base=${v.value.visionBase || '沿用对话模型'} model=${v.value.visionModel || '沿用对话模型'} key=${v.value.keyAction}`)
       const view = apiConfigForClient()
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ ok: true, vision: { custom: view.vision.custom } }))
@@ -2442,6 +2670,19 @@ const server = http.createServer(async (req, res) => {
       const view = apiConfigForClient()
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ ok: true, tts: { custom: view.tts.custom } }))
+      return
+
+    } else if (url === '/api-config/capability') {
+      // 对话模型多模态能力探测（2026-12）：只在配置页要显示「能否沿用」时调用；结果缓存见 model-capabilities.js。
+      if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end(JSON.stringify({ ok: false, error: 'forbidden' })); return }
+      try {
+        const result = await checkCapability(data?.modality, { refresh: data?.refresh === true })
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify({ ok: true, ...result }))
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ ok: false, error: e.message || '能力检测失败' }))
+      }
       return
 
     } else if (url === '/translate/chat') {
@@ -2469,7 +2710,7 @@ const server = http.createServer(async (req, res) => {
       }
       try {
         const cfg = resolveApiConfig()
-        if (!isConfigured(cfg)) throw new Error('模型 API 未配置：请先在「⋯ → 模型 API 配置」里填写地址与 Key，再回来预览')
+        if (!isConfigured(cfg)) throw new Error('模型 API 未配置：请先在「⋯ → 模型配置」里填写地址与 Key，再回来预览')
         const { raw } = readRules(AGREEMENT_FILE)
         const rulesHash = agreementFingerprint(raw)
         let out
@@ -2922,7 +3163,7 @@ const server = http.createServer(async (req, res) => {
       if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
       const messages = data?.messages
       const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
-      if (!Array.isArray(messages) || !messages.length || messages.length > 41 || messages.length % 2 !== 1 ||
+      if (!Array.isArray(messages) || !messages.length || messages.length % 2 !== 1 ||
           messages.some((m, i) => m?.role !== (i % 2 ? 'assistant' : 'user') || typeof m.content !== 'string' || !m.content.trim())) {
         res.writeHead(400, headers); res.end(JSON.stringify({ error: '无痕对话内容无效。' })); return
       }
@@ -2934,14 +3175,13 @@ const server = http.createServer(async (req, res) => {
       const abort = () => controller.abort()
       res.once('close', abort)
       try {
-        const result = await completionOnce({
-          ...cfg, system: '你是 CoRead 的对话助手。请根据这场对话的上下文直接回答用户。',
-          messages: messages.map(({ role, content }) => ({ role, content })),
-          maxTokens: 8192, temperature: 0.4, signal: controller.signal, allowReasoningFallback: false,
-        })
-        if (!result.ok) throw new Error('回答未完成')
+        // 无痕对话也属于自由模式（2026-12 用户定调）：和普通自由对话共用 13 个读者入口 + 联网搜索的
+        // 读者调查 Agent。前文只用来理解指代；对话本身仍不落库。
+        const question = messages.at(-1).content
+        const history = recentFreeHistory(messages.slice(0, -1))
+        const result = await askReader(question, { history, signal: controller.signal, allowDirect: true, conversational: true, webSearch: true })
         res.writeHead(200, headers)
-        res.end(JSON.stringify({ reply: result.text }))
+        res.end(JSON.stringify({ reply: result.answer }))
       } catch {
         if (!res.destroyed) {
           res.writeHead(502, headers)
@@ -2974,20 +3214,21 @@ const server = http.createServer(async (req, res) => {
       if (data.videoRecommendation != null) {
         if (!isExtensionOnly(origin, req)) { res.writeHead(403); res.end('{}'); return }
         const rec = data.videoRecommendation
+        const recScope = rec.version === 1 && ['video', 'note'].includes(rec.scope) ? rec.scope : ''
         if (data.guidedReading || !/^video_[A-Za-z0-9_]+$/.test(conversationKey) ||
-            rec.version !== 1 || rec.scope !== 'video' || typeof rec.text !== 'string' || !rec.text.trim() ||
+            !recScope || typeof rec.text !== 'string' || !rec.text.trim() ||
             rec.text.length > MAX_READING_CHARS) {
           res.writeHead(400, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: '视频推荐需要完整字幕，最多 ' + MAX_READING_CHARS + ' 个字符。' }))
+          res.end(JSON.stringify({ error: '视频或笔记推荐需要完整原文，最多 ' + MAX_READING_CHARS + ' 个字符。' }))
           return
         }
       }
       const readingAnchors = ['selection', 'onward'].includes(data.guidedReading?.scope) ? normalizeReadingAnchors(data.guidedReading?.anchors) : []
       // 读者这次的目的（可选）：决定带过/亲读的取舍，不进正文；最多 500 字，首尾空白丢掉。
       const readingIntent = typeof data.guidedReading?.intent === 'string' ? data.guidedReading.intent.trim().slice(0, 500) : ''
-      const videoRecommendation = data.videoRecommendation?.version === 1 && data.videoRecommendation.scope === 'video'
+      const videoRecommendation = data.videoRecommendation?.version === 1 && ['video', 'note'].includes(data.videoRecommendation.scope)
         ? {
-          version: 1, scope: 'video',
+          version: 1, scope: data.videoRecommendation.scope,
           text: data.videoRecommendation.text,
           title: String(data.videoRecommendation.title || bookTitle || '视频').slice(0, 300),
           ...(typeof data.videoRecommendation.intent === 'string' && data.videoRecommendation.intent.trim()
@@ -3173,6 +3414,12 @@ const server = http.createServer(async (req, res) => {
           res.end(JSON.stringify({ error: '视频状态已变化，请刷新后查看推荐或代读进度。' }))
           return
         }
+        // 当前推荐已经有一份完成的代读：不重复排队，也不广播删除旧稿；把旧结果编号交回侧栏直接打开。
+        if (queued.existingId) {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, existingId: queued.existingId }))
+          return
+        }
         lastChatTimestamp = ts
         pushSSE('readings-changed', { bookKey: key, refresh: true, deletedIds: queued.deletedIds })
         res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -3249,8 +3496,10 @@ const server = http.createServer(async (req, res) => {
       return
 
     } else if (url === '/free-consolidate') {
-      // 保留原文的自动整理。校验闲置时间，并避免同场对话重复排队。
+      // 保留原文的自动整理。自动入口校验闲置时间；用户在清单里明确勾选的 manual 不受 14 天限制。
+      // 两边都避免同场对话重复排队。
       const key = String((data && data.key) || '')
+      const manual = data && data.manual === true
       // QQ 专用对话永不整理归档（归档 = 删除原文与这场对话），原文必须一直留着。
       if (isQqConversation(QQ_CONFIG_FILE, key)) {
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' })
@@ -3261,7 +3510,7 @@ const server = http.createServer(async (req, res) => {
       const activity = conversationCounts().get(key)
       const lastAt = activity?.lastAt || 0
       if (!conversation || conversation.status === 'archived' || data.through !== lastAt ||
-          lastAt <= (activity?.consolidatedThrough || 0) || Date.now() - lastAt < 14 * 86_400_000 ||
+          lastAt <= (activity?.consolidatedThrough || 0) || (!manual && Date.now() - lastAt < 14 * 86_400_000) ||
           chatStore().db.prepare("SELECT 1 FROM messages WHERE conv = ? AND status = 'pending' LIMIT 1").get(key)) {
         res.writeHead(409); res.end('{}'); return
       }
@@ -3503,6 +3752,8 @@ function startQqService() {
         return new QqBridge({
           config,
           log: (line) => console.log(line),
+          // 绑定账号在 QQ 里回复「深读」时，先由自动发送模块排队深度代读，不写进自由对话。
+          interceptText: (userId, text, meta) => (qqAutoShare ? qqAutoShare.handleCommand(userId, text, meta) : null),
           // 提交走本机 /chat：与侧栏提问走同一条入库路（时间戳、pending 队列、自由对话登记都不另写一套）。
           submitQuestion: async (text) => {
             const resp = await fetch(`http://127.0.0.1:${PORT}/chat`, {
@@ -3519,6 +3770,10 @@ function startQqService() {
             const reply = chatStore().getReply(questionId)
             return reply ? { content: reply.content, status: reply.status } : null
           },
+          // QQ 语音先由 bridge 取回并解成 16 kHz 单声道 PCM；这里沿用现有语音识别设置（本机模型或所选 API）。
+          transcribeVoice: (pcm) => transcribeSpeech(pcm),
+          // 收到语音时用同一套语音合成设置把回答读成 WAV，再由 bridge 交给 NapCat 发回 QQ 语音。
+          synthesizeVoice: (text) => synthesizeSpeech(text),
         })
       },
     })
@@ -3528,6 +3783,10 @@ function startQqService() {
       store: chatStore(), getStatus: () => qqRuntime.getStatus(),
       sendFile: (uid, filePath, name) => qqRuntime.sendPrivateFile(uid, filePath, name),
       sendText: (uid, text) => qqRuntime.sendPrivateText(uid, text), log: (line) => console.log(line),
+      // 与 /video-conversations 的 deep-read 动作同一队列、同一套时间戳，成功后通知侧栏刷新。
+      queueDeepRead: (conv, recommendationId, ts) => chatStore().queueDeepVideoReading(conv, recommendationId, ts),
+      nextTimestamp: () => { lastChatTimestamp = Math.max(Date.now(), lastChatTimestamp + 1); return lastChatTimestamp },
+      onDeepReadQueued: (queued) => pushSSE('readings-changed', { bookKey: queued.key, refresh: true, deletedIds: queued.deletedIds }),
     })
     qqAutoShare.configure(st)
     qqAutoShare.start()
@@ -3540,6 +3799,8 @@ function startQqService() {
 
 let qqHostLaunchAt = 0
 let qqHostWatchdog = null
+let qqLoginKeepaliveBusy = false
+let qqLoginKeepaliveAt = 0
 let swapInFlight = false
 let qqBlockedByOtherQq = false
 let qqConflictCache = { at: 0, bootPid: -1, other: false }
@@ -3555,7 +3816,7 @@ function otherQqRunning(fresh = false) {
   try { bootPid = Number(JSON.parse(fs.readFileSync(qqHostPaths().stateFile, 'utf8')).childPid) || 0 } catch {}
   const now = Date.now()
   if (!fresh && qqConflictCache.bootPid === bootPid && now - qqConflictCache.at < 4000) return qqConflictCache.other
-  const script = "$boot=" + bootPid + "; $n=@(Get-CimInstance Win32_Process -Filter \"Name='QQ.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=' -and $_.ParentProcessId -ne $boot }).Count; [Console]::Out.Write([string]$n)"
+  const script = buildOtherQqCheckScript(qqHostPaths().napcatDir, bootPid)
   let other = false
   try {
     const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 3500 })
@@ -3598,10 +3859,7 @@ function qqHostPaths() {
   return { napcatDir, runtimeDir, stateFile: path.join(runtimeDir, 'qq-host.json'), stopFile: path.join(runtimeDir, 'qq-stop-request') }
 }
 function qqHostAlive() {
-  try {
-    const st = JSON.parse(fs.readFileSync(qqHostPaths().stateFile, 'utf8'))
-    return Date.now() - Number(st.updatedAt || 0) < 8000 && ['starting', 'running'].includes(st.phase)
-  } catch { return false }
+  return hostStateAlive(qqHostPaths().stateFile)
 }
 /**
  * 后台拉起隐藏的 NapCat 代管进程。
@@ -3639,6 +3897,13 @@ function startQqHostWatchdog() {
       if (!qqRuntime.getStatus().enabled) return
       if (qqBlockedByOtherQq) { reconcileQqConflict(false); return }
       if (!qqHostAlive()) ensureQqHost()
+      // 不依赖用户是否打开 QQ 设置页来保存快速登录账号。登录成功后定期读取一次状态，
+      // loginStatus() 会把当前 QQ 写入 NapCat 的快速登录账号，避免下次重启又要求扫码。
+      if (!qqLoginKeepaliveBusy && Date.now() - qqLoginKeepaliveAt >= 60000 && qqNapcat && qqHostAlive()) {
+        qqLoginKeepaliveAt = Date.now()
+        qqLoginKeepaliveBusy = true
+        void qqNapcat.loginStatus().catch(() => {}).finally(() => { qqLoginKeepaliveBusy = false })
+      }
     } catch {}
   }, 5000)
   qqHostWatchdog.unref?.()

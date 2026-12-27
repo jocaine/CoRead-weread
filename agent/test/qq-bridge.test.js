@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   defaultQqConfig, normalizeQqConfig, loadOrCreateQqConfig, qqWebSocketUrl, publicWsLabel,
-  ensureQqConversation, extractIncomingText, splitTextForQq, QqBridge, QqRuntime,
+  ensureQqConversation, extractIncomingMessage, extractIncomingText, extractQuotedText, formatQuotedQuestion, splitTextForQq, splitReplyTextSegments, QqBridge, QqRuntime,
 } from '../../receiver/qq-bridge.js'
 import { isFreeKey, readRegistry } from '../lib/free-conversation.js'
 
@@ -26,6 +26,7 @@ class FakeSocket {
     this.sent = []
     this._listeners = new Map()
     this.autoAck = true
+    this.ackData = {}
   }
   addEventListener(type, fn) {
     if (!this._listeners.has(type)) this._listeners.set(type, [])
@@ -40,7 +41,7 @@ class FakeSocket {
     const action = JSON.parse(raw)
     this.sent.push(action)
     if (this.autoAck && action.echo) {
-      queueMicrotask(() => this.message({ status: 'ok', retcode: 0, echo: action.echo, data: {} }))
+        queueMicrotask(() => this.message({ status: 'ok', retcode: 0, echo: action.echo, data: this.ackData }))
     }
   }
   close() {
@@ -138,6 +139,45 @@ test('入站消息识别：纯文本私聊才收；非文字段、群聊、自�
   assert.equal(extractIncomingText({ ...privateEvent(), message: '直接纯文本' }).text, '直接纯文本')
 })
 
+test('QQ 小黄脸 emoji：face 段按 id 翻成中文名进文字，混在文字里也能读', () => {
+  const face = (id) => ({ type: 'face', data: { id } })
+  assert.deepEqual(extractIncomingMessage({ ...privateEvent(), message: [{ type: 'text', data: { text: '手机怎么写代码' } }, face('14')] }), { kind: 'text', text: '手机怎么写代码[微笑]', userId: 111 })
+  assert.deepEqual(extractIncomingMessage({ ...privateEvent(), message: [face(13), { type: 'text', data: { text: ' 笑死' } }, face('14'), face('9999'), { type: 'face', data: {} }] }), { kind: 'text', text: '[呲牙] 笑死[微笑][表情#9999][表情]', userId: 111 })
+  assert.equal(extractIncomingMessage({ ...privateEvent(), message: [{ type: 'mface', data: { summary: '[狗头]' } }] }).text, '[狗头]')
+  assert.equal(extractIncomingMessage({ ...privateEvent(), message: [{ type: 'face', data: { id: 14 } }, { type: 'text', data: { text: ' 在吗' } }] }).text, '[微笑] 在吗')
+  assert.deepEqual(extractIncomingMessage({ ...privateEvent(), message: [{ type: 'text', data: { text: '看' } }, { type: 'image', data: {} }] }), { kind: 'unsupported', reason: 'image' })
+})
+
+test('引用回复：reply 段只作为被引用消息编号，正文照常识别；引用里夹图片仍不支持', () => {
+  const quoted = { ...privateEvent(), message: [{ type: 'reply', data: { id: '9001' } }, { type: 'text', data: { text: ' 深度带读 ' } }] }
+  assert.deepEqual(extractIncomingMessage(quoted), { kind: 'text', text: '深度带读', userId: 111, replyId: '9001' })
+  const quotedVoice = { ...privateEvent(), message: [{ type: 'reply', data: { id: 9002 } }, { type: 'record', data: { file: 'x.amr' } }] }
+  assert.deepEqual(extractIncomingMessage(quotedVoice), { kind: 'voice', userId: 111, file: 'x.amr', replyId: '9002' })
+  const replyOnly = { ...privateEvent(), message: [{ type: 'reply', data: { id: '9003' } }, { type: 'text', data: { text: '  ' } }] }
+  assert.deepEqual(extractIncomingMessage(replyOnly), { kind: 'ignore' })
+  const quotedImage = { ...privateEvent(), message: [{ type: 'reply', data: { id: '9004' } }, { type: 'image', data: {} }] }
+  assert.deepEqual(extractIncomingMessage(quotedImage), { kind: 'unsupported', reason: 'image' })
+})
+
+test('引用内容转文字：保留文字和表情占位，分清 AI 回复与用户原话，过长会截断', () => {
+  assert.equal(extractQuotedText({ message: [
+    { type: 'reply', data: { id: '1' } },
+    { type: 'text', data: { text: '我认为 ' } },
+    { type: 'face', data: { id: 14 } },
+    { type: 'image', data: {} },
+    { type: 'record', data: {} },
+  ] }), '我认为 [微笑][图片][语音]')
+  assert.equal(extractQuotedText({ raw_message: '[CQ:reply,id=1]前一句[CQ:face,id=14]&#91;重点&#93;' }), '前一句[表情][重点]')
+  const ai = formatQuotedQuestion('这句什么意思？', { text: '这是 AI 之前的回答第一行\n第二行', fromSelf: true })
+  assert.equal(ai, '【引用你之前的回复】\n> 这是 AI 之前的回答第一行\n> 第二行\n\n【用户现在说】\n这句什么意思？')
+  const mine = formatQuotedQuestion('再解释下', { text: '我自己之前问的话', fromSelf: false })
+  assert.match(mine, /^【引用用户之前发的话】\n> 我自己之前问的话/)
+  assert.match(formatQuotedQuestion('然后呢', { text: '', fromSelf: null }), /> （没有可读的文字）/)
+  const cut = formatQuotedQuestion('继续', { text: '甲'.repeat(260), fromSelf: true }, 200)
+  assert.match(cut, /被引用内容较长，后面已省略/)
+  assert.ok(cut.length < 500)
+})
+
 test('长回答切段：优先在换行处切，每段不超过上限，不丢文字', () => {
   assert.deepEqual(splitTextForQq('', 10), [])
   assert.deepEqual(splitTextForQq('短', 10), ['短'])
@@ -146,6 +186,15 @@ test('长回答切段：优先在换行处切，每段不超过上限，不丢�
   assert.ok(chunks.length > 1)
   for (const c of chunks) assert.ok(c.length <= 12)
   assert.equal(chunks.join('').replace(/\n/g, ''), text.replace(/\n/g, ''))
+})
+
+test('回答文字分段：按空行切成多条 QQ 消息；单换行保留在段内', () => {
+  assert.deepEqual(splitReplyTextSegments(''), [])
+  assert.deepEqual(splitReplyTextSegments('  \n \t\n '), [])
+  assert.deepEqual(splitReplyTextSegments('只有一段'), ['只有一段'])
+  assert.deepEqual(splitReplyTextSegments('第一段\n\n第二段'), ['第一段', '第二段'])
+  assert.deepEqual(splitReplyTextSegments('第一段\r\n \t\r\n第二段\r\n\r\n\r\n第三段'), ['第一段', '第二段', '第三段'])
+  assert.deepEqual(splitReplyTextSegments(' 第一行\n第二行 \n\n 下一段 '), ['第一行\n第二行', '下一段'], '单换行不拆，代码/列表留在同一条里')
 })
 
 function makeBridge(overrides = {}) {
@@ -163,6 +212,7 @@ function makeBridge(overrides = {}) {
     log: (line) => logs.push(line),
     submitQuestion: overrides.submitQuestion || (async (text) => { env.submitted.push(text); return 7 }),
     getReply: overrides.getReply || (() => ({ status: 'ok', content: '收到' })),
+    ...(overrides.interceptText ? { interceptText: overrides.interceptText } : {}),
   })
   env.bridge = bridge
   env.submitted = []
@@ -182,6 +232,41 @@ test('私聊纯文本：提交原文；按提问编号拿到回答后，只用�
   assert.equal(action.action, 'send_private_msg')
   assert.equal(action.params.user_id, 111)
   assert.deepEqual(action.params.message, [{ type: 'text', data: { text: '收到' } }])
+  env.bridge.stop()
+})
+
+test('普通聊天引用 AI 回复或用户自己的话：取回被引用原文，和新问题一起交给 CoRead', async () => {
+  const env = makeBridge({ getReply: () => ({ status: 'ok', content: '这是解释' }) })
+  env.bridge.start()
+  const sock = env.sockets[0]
+  sock.open()
+  sock.ackData = { message_id: 700, sender: { user_id: 222 }, message: [{ type: 'text', data: { text: 'AI 之前说的原话' } }] }
+  sock.message({ ...privateEvent({ id: 701, text: '这句话什么意思？' }), message: [{ type: 'reply', data: { id: '888' } }, { type: 'text', data: { text: '这句话什么意思？' } }] })
+  await waitFor(() => env.submitted.length >= 1)
+  assert.equal(sock.sent[0].action, 'get_msg')
+  assert.deepEqual(sock.sent[0].params, { message_id: 888 })
+  assert.equal(env.submitted[0], '【引用你之前的回复】\n> AI 之前说的原话\n\n【用户现在说】\n这句话什么意思？')
+  await waitFor(() => sock.sent.some((a) => a.action === 'send_private_msg' && a.params.message[0].data.text === '这是解释'))
+
+  sock.ackData = { sender: { user_id: 111 }, message: [{ type: 'text', data: { text: '我自己之前发的话' } }, { type: 'image', data: {} }] }
+  sock.message({ ...privateEvent({ id: 702, text: '继续说说' }), message: [{ type: 'reply', data: { id: '889' } }, { type: 'text', data: { text: '继续说说' } }] })
+  await waitFor(() => env.submitted.length >= 2)
+  assert.equal(env.submitted[1], '【引用用户之前发的话】\n> 我自己之前发的话[图片]\n\n【用户现在说】\n继续说说')
+  env.bridge.stop()
+})
+
+test('多段文字回答：每个空行分段发成一条 QQ 文字消息，顺序和用户不变', async () => {
+  const env = makeBridge({ getReply: () => ({ status: 'ok', content: '第一段。\n\n第二段。\n\n\n第三段。' }) })
+  env.bridge.start()
+  const sock = env.sockets[0]
+  sock.open()
+  sock.message(privateEvent({ id: 91, text: '在吗？' }))
+  await waitFor(() => sock.sent.filter(a => a.action === 'send_private_msg').length >= 3)
+  await delay(20)
+  const texts = sock.sent.filter(a => a.action === 'send_private_msg')
+  assert.equal(texts.length, 3, '三段文字就是三条 QQ 消息，不再挤在一条里换行')
+  assert.deepEqual(texts.map(a => a.params.message[0].data.text), ['第一段。', '第二段。', '第三段。'])
+  assert.ok(texts.every(a => a.params.user_id === 111))
   env.bridge.stop()
 })
 
@@ -222,6 +307,7 @@ test('图片等非纯文本私聊：不进 CoRead，直接回一句暂不支持'
   sock.message({ ...privateEvent({ id: 77 }), message: [{ type: 'image', data: { file: 'x.png' } }] })
   await waitFor(() => sock.sent.length >= 1)
   assert.deepEqual(env.submitted, [])
+  assert.equal(sock.sent[0].params.user_id, 111, '不支持提示也要发给来消息的人，不能丢 user_id')
   assert.match(sock.sent[0].params.message[0].data.text, /只支持纯文本/)
   env.bridge.stop()
 })
@@ -342,4 +428,79 @@ test('登录后立即催重连：跳过剩余退避间隔；已有连接尝试�
     assert.equal(b.nudgeReconnect(), false, '已经连上不重连')
     assert.equal(sockets.length, 2)
   } finally { b.stop() }
+})
+
+test('主动发文字返回 QQ 消息编号：推荐卡编号可用于引用回复定位', async () => {
+  const sockets = []
+  const b = new QqBridge({
+    config: normalizeQqConfig({ enabled: true }), log: () => {},
+    createSocket: (url) => { const s = new FakeSocket(url); sockets.push(s); return s },
+  })
+  try {
+    b.start()
+    const sock = sockets[0]
+    sock.open()
+    sock.ackData = { message_id: 987654321 }
+    const ids = await b.sendPrivateText(111, '【视频推荐】《示例》')
+    assert.deepEqual(ids, ['987654321'])
+  } finally { b.stop() }
+})
+
+test('绑定账号的「深读」指令：在提交自由对话前拦截并回执；不匹配或不归本人时仍走原聊天', async () => {
+  const seen = []
+  const env = makeBridge({
+    submitQuestion: async (text) => { env.submitted.push(text); return 7 },
+    interceptText: async (userId, text, meta) => {
+      const replyId = (meta && meta.replyId) || ''
+      seen.push({ userId, text, replyId })
+      if (String(userId) !== '111') return null
+      if (text === '深读') return { handled: true, reply: '已开始深度带读《示例视频》。' }
+      if (text === '深读 88') return { handled: true, reply: '没有找到编号为 88 的待深读视频。' }
+      if (text === '深度带读' && replyId === '9001') return { handled: true, reply: '已开始深度带读《被引用的视频》。' }
+      return null
+    },
+  })
+  env.bridge.start()
+  const sock = env.sockets[0]
+  sock.open()
+  sock.message(privateEvent({ id: 601, text: '深读' }))
+  await waitFor(() => sock.sent.length >= 1)
+  await delay(20)
+  assert.deepEqual(seen, [{ userId: 111, text: '深读', replyId: '' }])
+  assert.deepEqual(env.submitted, [], '被指令接走后不能再写进自由对话')
+  assert.equal(sock.sent[0].params.message[0].data.text, '已开始深度带读《示例视频》。')
+  sock.message({ ...privateEvent({ id: 602, text: '深度带读' }), message: [{ type: 'reply', data: { id: '9001' } }, { type: 'text', data: { text: '深度带读' } }] })
+  await waitFor(() => sock.sent.length >= 2)
+  assert.equal(sock.sent[1].params.message[0].data.text, '已开始深度带读《被引用的视频》。')
+  sock.message(privateEvent({ id: 603, text: '帮我读一下这篇' }))
+  await waitFor(() => env.submitted.includes('帮我读一下这篇'))
+  sock.message(privateEvent({ id: 604, userId: 333, text: '深读' }))
+  await waitFor(() => env.submitted.includes('深读'))
+  await delay(20)
+  assert.deepEqual(env.submitted, ['帮我读一下这篇', '深读'])
+  assert.deepEqual(seen, [
+    { userId: 111, text: '深读', replyId: '' },
+    { userId: 111, text: '深度带读', replyId: '9001' },
+    { userId: 111, text: '帮我读一下这篇', replyId: '' },
+    { userId: 333, text: '深读', replyId: '' },
+  ])
+  env.bridge.stop()
+})
+
+test('普通聊天引用但取不到被引用原文：告诉用户只按新话回答，不丢掉这次提问', async () => {
+  const env = makeBridge()
+  env.bridge.start()
+  const sock = env.sockets[0]
+  sock.open()
+  sock.autoAck = false
+  sock.message({ ...privateEvent({ id: 711, text: '普通问题' }), message: [{ type: 'reply', data: { id: '998' } }, { type: 'text', data: { text: '普通问题' } }] })
+  await waitFor(() => sock.sent.some((a) => a.action === 'get_msg'))
+  const getAction = sock.sent.find((a) => a.action === 'get_msg')
+  sock.autoAck = true
+  sock.message({ status: 'failed', retcode: 1200, echo: getAction.echo, message: '消息已过期' })
+  await waitFor(() => env.submitted.includes('普通问题'))
+  const notice = sock.sent.find((a) => a.action === 'send_private_msg' && a.params.message[0].data.text.includes('被引用的那条消息暂时读取不到'))
+  assert.ok(notice, '要明确告诉用户这次没有带上引用内容')
+  assert.deepEqual(env.submitted, ['普通问题'], '取不到引用仍按用户新打的话继续提问')
+  env.bridge.stop()
 })

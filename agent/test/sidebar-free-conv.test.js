@@ -118,7 +118,7 @@ function buildDom() {
 }
 
 // 一次装载：跑完 sidebar.js 的顶层代码 + 把要断言的对象暴露出来
-function loadSidebar({ convList = [], rememberedKey = convList[0]?.key || '', createOk = true, pingOk = true } = {}) {
+function loadSidebar({ convList = [], rememberedKey = convList[0]?.key || '', createOk = true, pingOk = true, idleItems = [] } = {}) {
   const { doc, ids, getById } = buildDom()
   const calls = []   // 记录 fetch 调用 [{url, method, body}]
   const storage = { freeConvKey: rememberedKey }
@@ -152,6 +152,7 @@ function loadSidebar({ convList = [], rememberedKey = convList[0]?.key || '', cr
       return json({ ok: true })
     }
     if (u.endsWith('/free-conversations')) return json({ ok: true })
+    if (u.endsWith('/idle-conversations')) return json({ ok: true, now: Date.now(), items: idleItems })
     if (u.endsWith('/free-consolidate')) return json({ ok: true })
     if (u.endsWith('/free-incognito')) return json({ reply: '无痕回答' })
     if (u.includes('/stack-hits')) return json({ hits: [] })
@@ -207,7 +208,7 @@ function loadSidebar({ convList = [], rememberedKey = convList[0]?.key || '', cr
   ctx.self = ctx
 
   const src = fs.readFileSync(JS, 'utf8')
-  const expose = '\n;globalThis.__X = { toggleFreeMode, renderFreeConvBar, renderFreeConvList, openFreeConvList, closeFreeConvList, switchFreeConversation, submit, createFreeConversation, loadFreeConversations, freeConvTitle, syncIntro, renderNoBookView, effectiveBookBase, effectiveBook, isFreeConvKey, consolidateIdleItem, removeConversationBubbles, renderCurrentBook, applyBookFilter, setBackendRaw: (v) => { _backendAlive = v }, getState: () => ({ privateCount: incognitoConversations.size, freeMode: _freeMode, freeKey: _freeKey, freeConvs: _freeConvs, archived: _freeArchived }) };'
+  const expose = '\n;globalThis.__X = { toggleFreeMode, renderFreeConvBar, renderFreeConvList, openFreeConvList, closeFreeConvList, switchFreeConversation, submit, createFreeConversation, loadFreeConversations, freeConvTitle, syncIntro, renderNoBookView, effectiveBookBase, effectiveBook, isFreeConvKey, consolidateIdleItem, refreshIdleReminders, openIdleOverlay, idleItemTitle, idleRowMeta, idleRemainingDays, removeConversationBubbles, renderCurrentBook, applyBookFilter, setBackendRaw: (v) => { _backendAlive = v }, getState: () => ({ privateCount: incognitoConversations.size, freeMode: _freeMode, freeKey: _freeKey, freeConvs: _freeConvs, archived: _freeArchived, idleItems: _idleItems, idleShown: _idleShown, idleOverlayMode: _idleOverlayMode }) };'
   vm.createContext(ctx)
   vm.runInContext(src + expose + '\n_freeKey = ' + JSON.stringify(rememberedKey), ctx, { filename: 'sidebar.js' })
   // 首轮 /ping 在浏览器里很快就会返回；同步装载的测试替身等不到它，先按 pingOk 落定状态。
@@ -648,4 +649,59 @@ test('首轮连接检查还没返回：先显示连接提示，不留空白；�
   assert.match(rule[1], /min-height:\s*0/, '可收缩到可视区高度，不能按内容撑出画面')
   assert.match(rule[1], /overflow-y:\s*auto/, '放不下时能滚动看完整')
   assert.match(rule[1], /justify-content:\s*safe center/, '放得下才垂直居中，放不下退成顶部对齐')
+})
+
+// ── 闲置整理：提醒要指名到会话，清单要写清还剩几天 ─────────────────────────
+test('闲置提醒：标题指名到具体会话，行里写明还剩几天自动整理', async () => {
+  const now = Date.now()
+  const day = 24 * 60 * 60 * 1000
+  const reading = { kind: 'reading', key: 'book123456789012', title: '置身事内', lastAt: now - 9 * day, rounds: 4 }
+  const fresh = { kind: 'free', key: CONV_B.key, title: '刚聊过', lastAt: now - 2 * day, messages: 3 }
+  const { X, getById } = loadSidebar({ idleItems: [reading, fresh] })
+  await X.refreshIdleReminders()
+  assert.match(getById('idle-title').textContent, /《置身事内》的讨论/, '标题直接点名是哪一场')
+  const html = getById('idle-list').innerHTML
+  assert.match(html, /《置身事内》的讨论/, '行里也有会话标题')
+  assert.match(html, /还剩 5 天自动整理/, '写清还剩几天到 14 天自动整理')
+  assert.doesNotMatch(html, /刚聊过/, '还没满 7 天的不跟到期提醒一起弹')
+  assert.equal(X.getState().idleOverlayMode, 'due')
+})
+
+test('手动清单：自由对话和读书讨论都列出，各自标明还剩几天', async () => {
+  const now = Date.now()
+  const day = 24 * 60 * 60 * 1000
+  const freeOld = { kind: 'free', key: '__coread_free_cccccccc__', title: '聊找工作', lastAt: now - 10 * day, messages: 4 }
+  const reading = { kind: 'reading', key: 'book123456789012', title: '置身事内', lastAt: now - 3 * day, rounds: 4 }
+  const { X, getById } = loadSidebar({ idleItems: [freeOld, reading] })
+  await X.refreshIdleReminders()
+  X.openIdleOverlay('manual')
+  const html = getById('idle-list').innerHTML
+  assert.match(html, /聊找工作/)
+  assert.match(html, /自由对话 · 已 10 天没继续 · 已提醒，还剩 4 天自动整理/)
+  assert.match(html, /《置身事内》的讨论/)
+  assert.match(html, /读书讨论 · 已 3 天没继续 · 4 天后提醒，还剩 11 天自动整理/)
+  assert.equal(getById('idle-title').textContent, '还没收口的对话（2 场）')
+  assert.equal(X.getState().idleShown.length, 2)
+})
+
+test('正在聊的当前自由对话：即使满 14 天也不自动整理，手动清单里标出不会自动整理', async () => {
+  const now = Date.now()
+  const day = 24 * 60 * 60 * 1000
+  const current = { kind: 'free', key: CONV_A.key, title: '当前对话', lastAt: now - 15 * day, messages: 2 }
+  const { X, getById, calls } = loadSidebar({ convList: [CONV_A], rememberedKey: CONV_A.key, idleItems: [current] })
+  await X.toggleFreeMode()
+  await X.refreshIdleReminders()
+  assert.equal(calls.some((c) => c.url.endsWith('/free-consolidate')), false, '不自动整理' + '当前对话')
+  X.openIdleOverlay('manual')
+  assert.match(getById('idle-list').innerHTML, /正在聊，不自动整理/)
+})
+
+test('手动整理自由对话：请求带 manual；自动整理不带', async () => {
+  const { X, calls } = loadSidebar()
+  await X.consolidateIdleItem({ kind: 'free', key: CONV_A.key, lastAt: 200 }, { manual: true })
+  let req = calls.filter((c) => c.url.endsWith('/free-consolidate')).at(-1)
+  assert.deepEqual(req.body, { key: CONV_A.key, through: 200, manual: true })
+  await X.consolidateIdleItem({ kind: 'free', key: CONV_A.key, lastAt: 200 })
+  req = calls.filter((c) => c.url.endsWith('/free-consolidate')).at(-1)
+  assert.deepEqual(req.body, { key: CONV_A.key, through: 200 })
 })

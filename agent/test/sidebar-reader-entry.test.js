@@ -12,6 +12,11 @@
  * 2026-12 用户要求把「⋯」菜单里的 3 个入口去掉（PDF 阅读器 / 从已读书籍中选择 / 自检），
  * 所以 ① 反过来锁：菜单里不再有 `#mm-reader`，入口只剩无书界面底部那条与托盘双击。
  *
+ * 2026-12 定位再变（用户明确）：阅读器已经是**主要的阅读入口**，而且不只支持 PDF，
+ * 还支持 EPUB、MOBI。所以 ②b 锁的文案从"外文 PDF，用这里读 / 打开 PDF →"改成
+ * "本地电子书，在这里读 / 打开电子书 →"，并明确禁止"PDF-only"的说法回来。
+ * （"读书，从这里开始"试过一版，用户说不好——口号腔，已换掉。）
+ *
  * 这个文件锁住的正是这两条 —— 用真 sidebar.js 跑在 DOM 替身上，点给用户看的那两个
  * 控件，断言真的开了阅读器标签页、且 URL 带 `?pick=1`（不带的话用户落地还得自己再点一次）。
  *
@@ -178,17 +183,20 @@ test('「⋯」菜单不再有 PDF 阅读器入口，装载时也不自己开标
 })
 
 // ── ② 无书界面那个按钮：同一条路 ──────────────────────────────────────────────
-test('无书界面底部的「打开 PDF →」→ 同一条路（给手上只有 PDF 的人）', () => {
+test('无书界面底部的「打开电子书 →」→ 同一条路（主要的阅读入口）', async () => {
   const { getById, tabsCreated } = loadSidebar()
   const btn = getById('nb-reader-btn')
   assert.ok(btn, '无书界面必须有 #nb-reader-btn')
   btn.click()
+  // openReaderFrom → openReader 是排队的异步流程（先查有没有开着的阅读器标签页），
+  // 等它跑完再断言，否则 click 刚返回时 chrome.tabs.create 还没被调用。
+  await new Promise((resolve) => setImmediate(resolve))
   assert.equal(tabsCreated.length, 1)
   assert.equal(tabsCreated[0].url, 'chrome-extension://test/reader.html?pick=1')
 })
 
 // ── ②b 版式：它是"底部一条"，文案给的是**判断**（2026-11 用户打回三次后定的）──
-test('PDF 入口是底部常驻一条，文案"外文 PDF，用这里读"', () => {
+test('阅读入口是底部常驻一条，文案"本地电子书，在这里读"，按钮"打开电子书 →"', () => {
   const html = fs.readFileSync(HTML, 'utf8')
   assert.ok(/<div id="nb-reader-bar" hidden>/.test(html), '必须有 #nb-reader-bar（底部那条）')
 
@@ -203,22 +211,27 @@ test('PDF 入口是底部常驻一条，文案"外文 PDF，用这里读"', () =
   assert.ok(block, '能取到 #nb-reader-bar 那一段')
   const bar = block[0].replace(/<!--[\s\S]*?-->/g, '')   // 去掉注释，只看真正显示的字
 
-  assert.ok(bar.includes('外文 PDF，用这里读'),
-    '左侧那句是"外文 PDF，用这里读"——说清**什么场景该用**，不是描述功能')
-  assert.ok(bar.includes('打开 PDF →'), '按钮叫「打开 PDF →」（点了弹的是选文件，喊"阅读器"名不副实）')
+  assert.ok(bar.includes('本地电子书，在这里读'),
+    '左侧那句是"本地电子书，在这里读"——平实说明这一格是干什么的，不喊口号，也不再写成外文 PDF 的备选')
+  assert.ok(!bar.includes('读书，从这里开始'), '口号腔那句"读书，从这里开始"已换掉，别再回来')
+  assert.ok(bar.includes('打开电子书 →'),
+    '按钮叫「打开电子书 →」：阅读器支持 PDF / EPUB / MOBI，再喊"打开 PDF"已经不准确')
+  assert.ok(!/打开 PDF|外文 PDF/.test(bar),
+    '这一条里不该再出现"打开 PDF / 外文 PDF"（PDF 只是支持的格式之一）')
 
   /**
-   * 这一格被打回过三次，三种毛病都记在这儿，别让它们回来：
+   * 旧文案被打回过三次，三种毛病都记在这儿，别让它们回来：
    *   ① 只陈述功能、用户不知道干什么 → "也可以直接读本地 PDF"
    *   ② 读起来在劝用户绕过微读（与"默认传进微读"的定位相反） → "不必先传进微信读书"
    *   ③ 没有主语、也没说什么时候该用 → "PDF 也能直接打开" / "本地 PDF 也能读"
+   * 定位更新（2026-12）后这些旧句子更不该回来；前两条里的"微读默认"前提也已过时。
    */
   for (const bad of ['也可以直接读本地', '不必先传进微信读书', '也能直接打开', '本地 PDF 也能读']) {
     assert.ok(!bar.includes(bad), `这条上不该出现「${bad}」（见这里的注释：它被打回过）`)
   }
 
   /**
-   * 定位要成体系：**外文**用阅读器这条判断，要在用户会看到的每一屏都说到。
+   * 阅读器空态的说明也要跟定位一致（2026-12 起：主阅读入口，不只 PDF）。
    * 现在是两处：侧栏那条 / 阅读器里。（原先还有"课上"那一处——教程第 6 课，
    * 2026-12 教程整套删掉后它随之消失，见 a757fe8。）
    *
@@ -227,7 +240,8 @@ test('PDF 入口是底部常驻一条，文案"外文 PDF，用这里读"', () =
    */
   const readerJs = fs.readFileSync(path.join(ROOT, 'extension', 'reader.js'), 'utf8')
   assert.ok(readerJs.includes('function renderEmptyNote'), 'reader.js 里要有 renderEmptyNote')
-  assert.ok(readerJs.includes('外文 PDF 用这里读最顺'), '那句场景说明要在 reader.js 里')
+  assert.ok(readerJs.includes('打开一本书就能读'), '空书库那句说明要在 reader.js 里，且不再自我限定成外文 PDF')
+  assert.ok(!readerJs.includes('外文 PDF 用这里读最顺'), '旧定位那句"外文 PDF 用这里读最顺"不该还在')
   assert.ok(/function renderEmptyNote[\s\S]{0,1400}hidden = true/.test(readerJs),
     'renderEmptyNote 要有"不该说话时闭嘴"的分支（书库还在读的时候）')
 
@@ -242,22 +256,22 @@ test('PDF 入口是底部常驻一条，文案"外文 PDF，用这里读"', () =
 })
 
 // ── ②c 底部那一格与「输入框」互斥；服务挂了整块让位给连接提示 ───────────────
-test('无书时：藏输入框、露 PDF 条', () => {
+test('无书时：藏输入框、露阅读入口条', () => {
   const { X, getById } = loadSidebar()
   X.setBackendAlive(true)
   X.renderNoBookView()
   assert.equal(getById('footer').hidden, true, '无书时输入框整条让位')
-  assert.equal(getById('nb-reader-bar').hidden, false, 'PDF 条顶上来')
+  assert.equal(getById('nb-reader-bar').hidden, false, '阅读入口条顶上来')
 })
 
-test('本机服务没起来时：输入区与 PDF 条都让位给连接提示', async () => {
+test('本机服务没起来时：输入区与阅读入口条都让位给连接提示', async () => {
   const { X, getById } = loadSidebar({ booksFail: true })
   X.setBackendAlive(false)
   X.renderNoBookView()
   await X.loadBooks(true)           // 等价于"书单拉了一次、失败了"
   X.renderNoBookView()              // 重画这一格（切上下文 / 重试都会走到）
   assert.equal(getById('nb-reader-bar').hidden, true,
-    '本机服务没起来时那枚 PDF 按钮点了只会报错，不该占着底部')
+    '本机服务没起来时那枚阅读入口按钮点了只会报错，不该占着底部')
   assert.equal(getById('footer').hidden, true, '离线时不露输入区')
   assert.equal(getById('nb-connection').hidden, false, '该看见的是"尚未连接 CoRead"')
   assert.equal(getById('no-book-view').hidden, true, '书单让位给连接提示')

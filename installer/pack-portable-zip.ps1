@@ -370,7 +370,7 @@ Write-Step ("builtin\coread-tutorial.pdf (" + [math]::Round($guideBytes / 1KB) +
 #   chat.db.diag-wal.mjs     诊断"主库与暂存本谁新"，备份可疑时先跑它
 # ⚠️ 只能逐个点名，**绝不能整目录拷**：同目录下的 data\ 与 _l3_sample.txt 里是
 #    作者自己的真实语料（2026-10 的教训：本地打包会把它带出去，CI 反而躲过了）。
-$userScripts = @('migrate-data-layout.mjs', 'backup-chat.mjs', 'chat.db.diag-wal.mjs')
+$userScripts = @('migrate-data-layout.mjs', 'backup-chat.mjs', 'chat.db.diag-wal.mjs', 'build-reader-vectors.mjs')
 $scriptsOut = Join-Path $agentOut 'scripts'
 New-Item -ItemType Directory -Path $scriptsOut -Force | Out-Null
 foreach ($f in $userScripts) {
@@ -383,7 +383,7 @@ foreach ($f in $userScripts) {
 # receiver 的程序文件放 internal\receiver（与 agent 同级：lib/paths.js 靠这个同级关系定位包根）
 $recvOut = Join-Path $internal 'receiver'
 New-Item -ItemType Directory -Path $recvOut -Force | Out-Null
-foreach ($f in @('index.js', 'package.json', 'graph-data.js', 'guide-book.js', 'qq-bridge.js', 'qq-napcat.js', 'qq-host.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js', 'qq-conversation-guard.js')) {
+foreach ($f in @('index.js', 'package.json', 'graph-data.js', 'guide-book.js', 'qq-bridge.js', 'qq-voice.js', 'qq-napcat.js', 'qq-host.js', 'qq-host-env.js', 'qq-host-state.js', 'online-mode-status.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js', 'qq-conversation-guard.js')) {
   $p = Join-Path $repo "receiver\$f"
   if (Test-Path $p) { Copy-Item $p $recvOut }
 }
@@ -391,7 +391,7 @@ foreach ($f in @('index.js', 'package.json', 'graph-data.js', 'guide-book.js', '
 # receiver\index.js 开头 import './guide-book.js'，那个文件没进包时，Node 直接
 # ERR_MODULE_NOT_FOUND —— 用户看到的是"双击没反应"，而打包脚本一路绿灯（$need 里没它）。
 # 所以这里不靠人记：receiver\ 下**每个** .js 都必须在上面这份名单里。
-$recvList = @('index.js', 'graph-data.js', 'guide-book.js', 'qq-bridge.js', 'qq-napcat.js', 'qq-host.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js', 'qq-conversation-guard.js')
+$recvList = @('index.js', 'graph-data.js', 'guide-book.js', 'qq-bridge.js', 'qq-voice.js', 'qq-napcat.js', 'qq-host.js', 'qq-host-env.js', 'qq-host-state.js', 'online-mode-status.js', 'reading-export.js', 'reading-snapshot-viewer.js', 'qq-autoshare.js', 'qq-conversation-guard.js')
 # 第三方纯 JS 运行库（Markdown 解析）随 receiver 一起进包；不靠系统有 node_modules。
 if (Test-Path (Join-Path $repo 'receiver\vendor')) { Copy-Item (Join-Path $repo 'receiver\vendor') $recvOut -Recurse -Force }
 $recvStray = @(Get-ChildItem (Join-Path $repo 'receiver') -Filter *.js -File -EA SilentlyContinue |
@@ -804,14 +804,21 @@ $need = @(
   'internal\agent\scripts\migrate-data-layout.mjs',
   'internal\agent\scripts\backup-chat.mjs',
   'internal\agent\scripts\chat.db.diag-wal.mjs',
+  # 读者向量补建：agent\lib\reader-vector-sync.js 在启动时 import 它，缺了 agent 与 receiver 都起不来。
+  'internal\agent\scripts\build-reader-vectors.mjs',
   'internal\receiver\index.js',
   # 内置教程的投放模块：receiver\index.js 在启动时就 import 它，缺了 = 本机服务起不来
   #（2026-10-21 真漏过一次：包能打出来，一启动就 ERR_MODULE_NOT_FOUND）。
   'internal\receiver\guide-book.js',
   # QQ 接入（NapCat 直连）：receiver\index.js 启动时 import 它；缺了 receiver 起不来。
   'internal\receiver\qq-bridge.js',
+  # QQ 语音收发：bridge 启动时 import 它；缺了 receiver 起不来。
+  'internal\receiver\qq-voice.js',
   'internal\receiver\qq-napcat.js',
   'internal\receiver\qq-host.js',
+  'internal\receiver\qq-host-env.js',
+  'internal\receiver\qq-host-state.js',
+  'internal\receiver\online-mode-status.js',
   'internal\receiver\reading-export.js',
   'internal\receiver\reading-snapshot-viewer.js',
   'internal\receiver\qq-autoshare.js',

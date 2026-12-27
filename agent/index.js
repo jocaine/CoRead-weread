@@ -9,7 +9,7 @@
  * 启动：
  *   Start-CoRead.vbs     # 推荐：托盘 + receiver + agent，全程后台（用户双击的也是它）
  *   node --env-file-if-exists=data/config/env agent/index.js   # 开发期要看前台 REPL 时
- * 模型 API 在插件侧栏「⋯ → 模型 API 配置」里填（推荐）；也可写 data\config\env。
+ * 模型 API 在插件侧栏「⋯ → 模型配置」里填（推荐）；也可写 data\config\env。
  */
 
 import fs from 'fs'
@@ -33,6 +33,7 @@ import { createGraphVectorSearch } from './lib/graph-vector-search.js'
 import { cpus, freemem } from 'node:os'
 import { localGraphEmbedding } from './lib/local-embedding.js'
 import { createEmbeddingTraining } from './lib/embedding-training.js'
+import { ensureReaderVectors } from './lib/reader-vector-sync.js'
 import { judgeEmbeddingCandidates } from './lib/embedding-feedback.js'
 import { recordReadingEmbeddingFeedback } from './lib/reading-embedding-feedback.js'
 import { retrievalTurn, retrieveDiscussion } from './lib/retrieval-query.js'
@@ -42,7 +43,10 @@ import { openChatStore, rowToMessage } from './lib/chat-store.js'
 import { withReplyAnnotations as formatReplyAnnotations, replyAnnotationsOf } from './lib/reply-annotations.js'
 // 自由模式多对话（2026-11 用户定调）：每个自由对话 = 一个独立 bookKey（隔离链路复用
 // "按书隔离"），注册表管标题/活跃时间/归档状态；归档时可选择保存记忆、收编进正式拓扑图。
-import { isFreeKey, LEGACY_FREE_KEY } from './lib/free-conversation.js'
+import { isFreeKey, LEGACY_FREE_KEY, recentFreeHistory } from './lib/free-conversation.js'
+// 自由模式对话（2026-12 用户定调）：改由 13 个读者入口（外加联网搜索）的调查 Agent 回答，不用阅读模式那套。
+import { askReader } from './lib/ask-reader.js'
+import { indexReaderNode, readReaderIndexForUpdate } from './lib/reader-index.js'
 // 会话归属（2026-12-19）：视频代读会话不算书——收口出的节点恒不带书名，与自由对话的节点同池。
 import { isBooklessConversation, isVideoConversationKey } from './lib/conversation-ownership.js'
 import { stashFreeClosedStack, closedStacksOf, stacksForArchive, dropFreeClosedStacks } from './lib/free-closed-stacks.js'  // 自由对话中途弹栈的旧讨论暂存（2026-11 修）
@@ -93,7 +97,7 @@ import { createOnwardReadingRun } from './lib/onward-reading-graph.js'
 import { publishOnwardProgress } from './lib/onward-source.js'
 import { appendPolishAudit } from './lib/polish-audit.js'
 import { readingRequest, runGuidedReading } from './lib/guided-reading.js'
-import { recommendVideo } from './lib/video-recommendation.js'
+import { describeRecommendationFailure, recommendVideo } from './lib/video-recommendation.js'
 import { createGuidedReadingRun } from './lib/guided-reading-graph.js'
 // 代读现场日志（2026-12-11）：同步写 logs\reading.jsonl，不走标准输出（那层是缓冲区，
 // 出事时经常还没有内容）。见文件头注释——它的存在就是"别再靠猜查代读失败"。
@@ -226,13 +230,13 @@ function resetStreamFile() {
 // 收编进正式拓扑图（完整固化）、或都不留（见 archiveFreeConversation）。
 const FREE_KEY = LEGACY_FREE_KEY
 
-// 模型 API 配置（2026-10）：真源 = agent/api-config.json（插件侧栏「⋯ → 模型 API 配置」
+// 模型配置（2026-10）：真源 = agent/api-config.json（插件侧栏「⋯ → 模型配置」
 // 经 receiver 写入），.env 的 COREAD_* 作为回退（见 lib/api-config.js）。
 // 每次 LLM 调用前重读 → 插件里改完立即生效，不需要重启 agent。
 // 未配置时**不再启动即退出**：旧行为会让 agent 直接死掉，用户在插件里填好配置也没人应答；
 // 现在改为启动告警 + 调用时报错（requireApiConfig），配置补齐后下一次提问即可用。
 if (!isConfigured(resolveApiConfig())) {
-  console.warn('⚠️  模型 API 未配置：请在插件侧栏右上角「⋯ → 模型 API 配置」里填写；')
+  console.warn('⚠️  模型 API 未配置：请在插件侧栏右上角「⋯ → 模型配置」里填写；')
   console.warn('    或在 agent/.env 里设置 COREAD_API_BASE / COREAD_API_KEY（可选 COREAD_MODEL）。')
 }
 
@@ -851,8 +855,8 @@ function restoreHistories() {
         // reading 标记：这一对是代读轮（请求侧是书摘+程序标签、成稿侧是独立生成物），
         // 留在历史里给模型看，但"把对话蒸馏成画像"的地方要跳过（见 archiveFreeConversation）。
         const readingTurn = Boolean(t.user.payload?.guidedReading || t.user.payload?.videoRecommendation)
-        hist.push({ role: 'user', content: storeTextOf(t.user), id: Number(t.user.id) || undefined, ...(readingTurn ? { reading: true } : {}) })
-        hist.push({ role: 'assistant', content: stripCodeBlocks(stripMemorize(t.assistant.content)), id: Number(t.assistant.id) || undefined,
+        hist.push({ role: 'user', content: storeTextOf(t.user), id: Number(t.user.id) || undefined, timestamp: Number(t.user.timestamp) || undefined, ...(readingTurn ? { reading: true } : {}) })
+        hist.push({ role: 'assistant', content: stripCodeBlocks(stripMemorize(t.assistant.content)), id: Number(t.assistant.id) || undefined, timestamp: Number(t.assistant.timestamp) || undefined,
           // 代读成稿在库里带 guidedReading：恢复时照样打标，归档记忆才不会把它当讨论（同上）
           ...(t.assistant.payload?.guidedReading || t.assistant.payload?.videoRecommendation ? { reading: true } : {}) })
       }
@@ -874,12 +878,12 @@ function htmlTitle(text) {
   return match ? match[1].replace(/<[^>]+>/g, '').trim() : ''
 }
 
-// 取当前生效的模型 API 配置；未配置时给出可操作的报错（侧栏按普通回复失败展示）。
+// 取当前生效的模型配置；未配置时给出可操作的报错（侧栏按普通回复失败展示）。
 // 每次调用现取：插件里改完配置，下一次提问就生效。
 function requireApiConfig() {
   const cfg = resolveApiConfig()
   if (!isConfigured(cfg)) {
-    throw new Error('模型 API 未配置：请在侧栏右上角「⋯ → 模型 API 配置」里填写 API 地址与 Key')
+    throw new Error('模型 API 未配置：请在侧栏右上角「⋯ → 模型配置」里填写 API 地址与 Key')
   }
   return cfg
 }
@@ -1698,6 +1702,9 @@ const embeddingTraining = createEmbeddingTraining({
   embedding: localGraphEmbedding,
   canTrain: () => !embeddingUserBusy && !fs.existsSync(STOP_FILE) && chatStore().listPending({ limit: 1 }).length === 0,
   log: m => console.log(`  [本地训练] ${m}`),
+  // 新模型启用后立刻在后台补读者向量；只查不写的读者检索在补完前会等这一份，不再直接报错。
+  onActivated: () => ensureReaderVectors({ embedding: localGraphEmbedding, log: m => console.log(`  [读者向量] ${m}`) })
+    .catch(error => console.log(`  [读者向量] 自动补建失败：${error.message}`)),
 })
 //（2026-11 自由模式多对话：自由对话不再有独立沙盒图——收编进正式图与否由归档弹窗
 //  决定，见 archiveFreeConversation；沙盒只服务引用解析的只读基线，已无写入方）
@@ -1785,6 +1792,7 @@ function saveGraph() {
     console.log(`  ⚠️ 会意图写入失败: ${e.message}`)
   }
   graphVectorSearch.prepare(graph.nodes)
+  void syncReaderLibrary(graph.nodes, '[图谱更新]')
 }
 
 // 说明（2026-11 自由模式多对话）：自由对话**不再**产出沙盒图产物——收编与否由归档
@@ -1960,6 +1968,86 @@ let lastReplyByBook = {}  // 每本书最近一轮 AI 回复 { bookKey: { conten
 //     跑的是**同一套正常程序**（判专题化 → 判同一性分段 → 逐段归纳/派生/建边）——
 //     产出是"分段那么多个"知识点节点，不是压成一个占位节点。
 //   · 自由对话不勾选收口：零产物（连线都不建），对话内容随归档一并删除。
+// ── 图谱节点 → 读者库：全量自动补齐（2026-12 用户定调）──────────────────────
+// 与图谱向量同一口径：启动时、图谱保存后都对全部图谱节点做差集检查，缺哪个节点就把
+// 哪个节点的讨论原文交给模型提炼读者材料，写进 reader-index.json，再补 reader-vectors.json。
+// 收口新节点时额外等自己的节点写完再返回归档回执。失败只记日志、不回滚图谱；10 分钟后重试。
+// 队列串行写同一个索引文件，避免并发覆盖。
+const readerLibrarySync = {
+  chain: Promise.resolve(),
+  queued: new Set(),
+  completions: new Map(),
+  retryAfter: new Map(),
+}
+const READER_LIBRARY_RETRY_MS = 10 * 60_000
+
+function queueReaderLibraryNodes(nodes, logTag = '') {
+  const now = Date.now()
+  const list = []
+  for (const node of Array.isArray(nodes) ? nodes : []) {
+    if (!node || !node.id) continue
+    if ((readerLibrarySync.retryAfter.get(node.id) || 0) > now) continue
+    if (readerLibrarySync.queued.has(node.id)) continue
+    readerLibrarySync.queued.add(node.id)
+    let resolve
+    const promise = new Promise(r => { resolve = r })
+    readerLibrarySync.completions.set(node.id, { promise, resolve })
+    list.push(node)
+  }
+  if (list.length) {
+    const run = async () => {
+      for (const node of list) {
+        try {
+          const { index, changed } = await indexReaderNode(node, {
+            callLLM: (prompt, maxTokens) => judgeLLM(prompt, maxTokens, { thinking: false, kind: '读者库' }),
+          })
+          if (changed) {
+            console.log(`  [读者库]${logTag} 节点 ${node.id} 已按节点提炼入库`)
+            try { await ensureReaderVectors({ index, log: m => console.log(`  [读者向量] ${m}`) }) }
+            catch (e) { console.log(`  [读者向量] 节点 ${node.id} 补向量失败（检索时会再补）：${e.message}`) }
+          }
+          readerLibrarySync.retryAfter.delete(node.id)
+        } catch (e) {
+          readerLibrarySync.retryAfter.set(node.id, Date.now() + READER_LIBRARY_RETRY_MS)
+          console.log(`  [读者库]${logTag} 节点 ${node.id} 自动补库失败（10 分钟后重试）：${e.message}`)
+          const retry = setTimeout(() => {
+            readerLibrarySync.retryAfter.delete(node.id)
+            queueReaderLibraryNodes([node], logTag)
+          }, READER_LIBRARY_RETRY_MS)
+          retry.unref?.()
+        } finally {
+          readerLibrarySync.queued.delete(node.id)
+          const done = readerLibrarySync.completions.get(node.id)
+          readerLibrarySync.completions.delete(node.id)
+          done?.resolve()
+        }
+      }
+    }
+    readerLibrarySync.chain = readerLibrarySync.chain.then(run, run)
+  }
+  const waits = []
+  for (const node of Array.isArray(nodes) ? nodes : []) {
+    if (!node || !node.id) continue
+    const done = readerLibrarySync.completions.get(node.id)
+    if (done) waits.push(done.promise)
+  }
+  return Promise.all(waits).then(() => {})
+}
+
+function syncReaderLibrary(nodes, logTag = '') {
+  let index
+  try {
+    index = readReaderIndexForUpdate()
+  } catch (e) {
+    console.log(`  [读者库]${logTag} 自动补库检查失败（不覆盖原文件）：${e.message}`)
+    return Promise.resolve()
+  }
+  const have = new Set(index.nodes.map(node => node.nodeId))
+  const missing = (Array.isArray(nodes) ? nodes : []).filter(node => node && node.id && !have.has(node.id))
+  if (missing.length) console.log(`  [读者库]${logTag} 发现 ${missing.length} 个图谱节点未入库，开始自动补库`)
+  return queueReaderLibraryNodes(missing, logTag)
+}
+
 // 收口固化（实时收口 closed_and_pushed 与 /收口 手动收口共用，2026-09）：
 async function consolidateClosed(closed, opts = {}) {
   const { isFree = false, targetGraph = graph, logTag = '', bookKey = '' } = opts
@@ -2062,6 +2150,9 @@ async function consolidateClosed(closed, opts = {}) {
       }
       // 正式图收口固化 → 写正式图文件（自由对话归档勾选"收编"时同样落正式图）
       saveGraph()
+      if (segResults.length) {
+        await queueReaderLibraryNodes(segResults.map(r => targetGraph.nodes.find(n => n.id === r.nodeId)), logTag)
+      }
       }
   return { keptClosed, sameFailed }
 }
@@ -2795,6 +2886,7 @@ async function main() {
   // 关闭/启动恢复**不做收口固化**——只恢复进行中的讨论（讨论没被新专题化弹栈就不收口）
   loadGraph()
   graphVectorSearch.prepare(graph.nodes)
+  void syncReaderLibrary(graph.nodes, '[启动]')
   topicStacks = readTopicStacks()
   lastReplyByBook = lastAssistantByBookFromJournal()
 
@@ -2881,6 +2973,108 @@ async function main() {
     }
   } catch {}   // 文件不存在 = 正常情况（绝大多数启动都是这样）
 
+  // ── 自由模式对话：13 个读者入口 + 联网搜索的调查 Agent（2026-12 用户定调）────
+  // 阅读模式走的是 AGENT.md 共读人格 + 判栈 + L3 命题递归；自由模式不再用那一套回答。
+  // 这里交给 lib/ask-reader.js 的调查 Agent：它从四个概览、九个专项里自己选入口，
+  // 按需核对原始提问；不需要读者资料时可直接回答（allowDirect）。
+  // 判栈/入栈仍按阅读模式同一套规则为「归档 → 存记忆 / 收进拓扑图」记账，不参与本轮
+  // 答案生成；这样自由模式的内容也会和阅读模式一样，按知识点节点收口进知识图谱。
+  async function processFreeMessage(msg, key, onFirstText) {
+    if (consumeSessionStop(key, msg.timestamp)) {
+      discardStoppedTurn({ conv: msg.conv, questionId: msg.id, turnTs: msg.timestamp })
+      return
+    }
+    const controller = new AbortController()
+    let stopped = false
+    const stopNow = () => {
+      if (!stopped) { stopped = true; controller.abort() }
+      return true
+    }
+    const shouldStop = () => {
+      if (stopped) return true
+      if (consumeSessionStop(key, msg.timestamp) || !chatStore().hasMessage(msg.id)) return stopNow()
+      return false
+    }
+    const poll = setInterval(() => { shouldStop() }, 300)
+    try {
+      const hist = histFor(key)
+      const question = withReplyAnnotations(msg.content, replyAnnotationsOf(msg))
+      const storeText = msg.selectedText
+        ? `【划线】《${msg.bookTitle || ''}》${msg.chapter || ''}\n划线原文：${msg.selectedText}\n我的提问：${question}`
+        : question
+      // 只带同一场自由对话的前文（最近几轮）；不带阅读模式的书摘历史，也不带 L3 来路。
+      const historyMessages = recentFreeHistory(hist)
+      // 自由模式引用窗体里的节点（用户手选 / 此前自动并入）：归档建引用边时仍用得上。
+      const citesFinal = Array.isArray(msg.refs) ? msg.refs.filter((id) => graph.nodes.some((n) => n.id === id)) : []
+      appendAgentState('resolve', key, { questionId: msg.id, turnTs: msg.timestamp })
+      const lastR = lastReplyByBook[key]
+      const stackUnit = buildTopicUnit(msg, lastR ? lastR.content : null, lastR ? lastR.selected : undefined)
+      // 归档账本：与阅读模式同一口径判栈（同话题累积、换题弹旧栈），归档时再按节点固化；
+      // 判栈只影响归档，不参与本轮答案生成。
+      const stackDecision = await judgeStackTurn(key, stackUnit, citesFinal)
+      if (shouldStop()) {
+        discardStoppedTurn({ conv: msg.conv, questionId: msg.id, turnTs: msg.timestamp })
+        return
+      }
+      const result = await askReader(question, {
+        signal: controller.signal,
+        history: historyMessages,
+        allowDirect: true,
+        conversational: true,
+        webSearch: true, // 自由聊天需要知道今天几号、现在发生了什么：由调查 Agent 按需调联网搜索。
+        // 本轮和后面的历史都带本地发送时间：QQ 可能昨晚发一句、今天才发下一句，模型要能看出隔了一天。
+        userTimestamp: msg.timestamp,
+        onUsage: ({ usage, model, ms }) => recordUsage({ kind: '自由模式调查', model, conv: key, stream: false, usage, ms }),
+        onIndexUpdate: () => appendAgentState('reader-index', key, { questionId: msg.id, turnTs: msg.timestamp }),
+        onChoices: (batch) => {
+          const choices = batch?.choices || []
+          if (choices.length) console.log(`  [自由模式·调查] 第${batch.round}轮选入口：${choices.map((c) => c.label).join('、')}`)
+        },
+      })
+      if (shouldStop()) {
+        discardStoppedTurn({ conv: msg.conv, questionId: msg.id, turnTs: msg.timestamp })
+        return
+      }
+      const reply = String(result?.answer || '').trim()
+      if (!reply) throw Error('读者调查没有返回有效回答')
+      onFirstText?.()
+      const replyRowId = appendChatOutput('assistant', reply, key, { replyTo: msg.id })
+      if (!replyRowId) throw Error('回答写入聊天库失败')
+      const replyTs = Number(chatStore().getMessage(replyRowId)?.timestamp) || Date.now()
+      markMessage(msg.id, { status: 'ok' })
+      quota.recover()
+      hist.push({ role: 'user', content: storeText, id: Number(msg.id) || undefined, timestamp: Number(msg.timestamp) || undefined })
+      hist.push({ role: 'assistant', content: stripCodeBlocks(reply), id: Number(replyRowId) || undefined, timestamp: replyTs })
+      trimHistoryByBudget(key, hist)
+      await applyStackTurn(key, stackUnit, reply, stackDecision, undefined)
+      lastReplyByBook[key] = { content: stripCodeBlocks(reply), selected: selectionFromMsg(msg) }
+      console.log(`  [自由模式·调查] 完成：${result.rounds} 轮，工具 ${result.trace?.length || 0} 次`)
+      console.log('\n[侧栏] ' + stripCodeBlocks(reply) + '\n')
+    } catch (e) {
+      if (stopped || shouldStop()) {
+        discardStoppedTurn({ conv: msg.conv, questionId: msg.id, turnTs: msg.timestamp })
+        return
+      }
+      quota.recover()
+      // 余额/鉴权类致命错误：与阅读模式同一口径，暂停队列、只留一条 system 提示；
+      // 原消息保持 pending，充值/改配置后自动重答，不逐条写 ⚠️ 气泡。
+      if (isFatalConfigError(e)) {
+        const note = fatalErrorMessage(e)
+        if (quota.enter()) appendChatOutput('system', note, key)
+        console.log('\n[侧栏] ' + note + '\n')
+        return
+      }
+      const error = String(e?.message || e).slice(0, 200)
+      console.warn(`  [自由模式·调查] 请求 ${msg.id} 失败：${e?.name || 'Error'}`)
+      appendChatOutput('assistant', '⚠️ 读者调查未能完成：' + error, key, {
+        replyTo: msg.id, status: 'failed', error,
+      })
+      markMessage(msg.id, { status: 'failed', error })
+    } finally {
+      clearInterval(poll)
+    }
+  }
+
   async function processMessage(msg, key, fixedReading, onFirstText) {
     // 停止信号·正确性闸②（2026-02 用户定调）：本条开始处理前先看一眼。
     // 它兜住的是"信号到达时这条已经被捡进队列"的情形——命中就整轮弃掉，不解析、不生成、不入栈。
@@ -2966,10 +3160,32 @@ async function main() {
       const poll = setInterval(() => { if (stopped()) controller.abort() }, 500)
       try {
         const { title, sourceUrl, text, intent } = fixedReading
-        const result = await recommendVideo({ title, text, intent, conversation: key, signal: controller.signal })
+        // 推荐和代读共用同一套字幕 / OCR 润色：先补标点、保守修正识别错字并重排自然段，
+        // 再把整理后的文字交给评分。润色失败会按原稿继续；用户停止时随 signal 中止。
+        const completePolish = (o) => callLLM(o.maxTokens, o.messages, {
+          signal: controller.signal,
+          ...(o.system !== undefined ? { system: o.system } : {}),
+          ...(o.temperature !== undefined ? { temperature: o.temperature } : {}),
+          ...(o.contentOnly ? { contentOnly: true } : {}),
+          ...(o.thinking !== undefined ? { thinking: o.thinking } : {}),
+          kind: o.kind, conv: key,
+        })
+        const auditPolish = (rows) => { try { appendPolishAudit(rows.map(row => ({ ...row,
+          scope: fixedReading.scope === 'note' ? '整条笔记' : '整个视频', title, url: sourceUrl || '' }))) } catch {} }
+        const result = await recommendVideo({ title, text, intent, scope: fixedReading.scope, sourceUrl: sourceUrl || '', conversation: key,
+          signal: controller.signal, complete: completePolish, audit: auditPolish,
+          // 内容质量不只凭字幕印象：先列出正文里可核对的外部事实，再走现有的 DeepSeek 搜索查一遍。
+          // 只认 DeepSeek 官方地址；换服务商或搜索失败时退回只按原文评价，不影响推荐本身。
+          search: async (points) => {
+            const { apiBase, apiKey } = requireApiConfig()
+            return await searchVerifyPoints(points, { apiBase, apiKey, question: title,
+              log: (message) => console.log('  [推荐搜索] ' + message) })
+          },
+          onIndexUpdate: () => appendAgentState('reader-index', key, { questionId: msg.id, turnTs: msg.timestamp }),
+          log: (message) => console.log('  [视频推荐·润色] ' + message) })
         if (stopped()) return discard()
         const payload = {
-          videoRecommendation: { version: 1, scope: 'video', title, url: sourceUrl || '', chars: text.length, ...result },
+          videoRecommendation: { version: 1, scope: fixedReading.scope === 'note' ? 'note' : 'video', title, url: sourceUrl || '', chars: (result.sourceText || text).length, ...result },
         }
         const summary = `AI 推荐度 ${result.score}/100 · ${result.recommended ? '推荐' : '不推荐'}\n${result.comment}`
         if (!appendChatOutput('assistant', summary, key, { replyTo: msg.id, requireQuestion: true, payload })) {
@@ -2979,19 +3195,22 @@ async function main() {
         quota.recover()
       } catch (e) {
         if (stopped()) return discard()
-        const error = String(e.message || e).slice(0, 200)
-        // 重试会清除旧失败记录，仅记录可识别的错误类别，避免把读者原话写入日志。
-        const reason = error.match(/^(模型输出被截断|视频推荐缺少[^。]+|视频推荐字段重复|视频质量评语与读者评语重复|视频推荐的分项、建议或核对依据无效|推荐结论与[^。]+|模型未检索或未引用已核对的提问|对话模型请求失败，HTTP \d+|无法连接对话模型服务)/)?.[1]
-        console.warn('[视频推荐] 请求 ' + msg.id + ' 失败：' + (reason || e.name || '未知错误'))
-        appendChatOutput('assistant', '⚠️ 视频推荐未能完成：' + error, key, {
-          replyTo: msg.id, requireQuestion: true, status: 'failed', payload: { videoRecommendation: { failed: true } },
+        const failure = describeRecommendationFailure(e)
+        // 余额不足与其它错误分开记账：前者说明充值后可重试，后者保留具体失败原因。
+        console.warn('[视频推荐] 请求 ' + msg.id + ' 失败：' + failure.reason)
+        if (failure.kind === 'balance') quota.enter()
+        appendChatOutput('assistant', '⚠️ 视频推荐未能完成：' + failure.message, key, {
+          replyTo: msg.id, requireQuestion: true, status: 'failed',
+          payload: { videoRecommendation: { failed: true, errorKind: failure.kind } },
         })
-        markMessage(msg.id, { status: 'failed', error })
+        markMessage(msg.id, { status: 'failed', error: failure.message })
       } finally {
         clearInterval(poll)
       }
       return
     }
+    // 自由模式对话：不用阅读模式那套共读人格 / L3 / 引用检索，交给 13 个入口 + 联网搜索的调查 Agent。
+    if (!fixedReading && isFreeKey(key)) return processFreeMessage(msg, key, onFirstText)
     // 普通问答：默认交给 LangGraph 编排（查引用 → 判栈 → 回答 → 按结果落库）。
     // 命令类消息已在上面各自处理并返回；这里开始才是真正的主对话工作流。
     if (mainEngineWanted()) return processMessageGraph(msg, key, fixedReading, onFirstText)

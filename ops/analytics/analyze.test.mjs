@@ -130,7 +130,7 @@ test('前后两周由同一批记录计算，短期、长期显示率与耗时�
   assert.equal(r.delta.features[0].medianGenerationMs, -2000)
 })
 
-test('新人按同意当天及当时版本选人，跟进其他版本的首周结果和回访，不混入未满七天的新人', () => {
+test('新人按首次计入统计当天及当时版本选人，跟进其他版本的首周结果和回访，不混入未满七天的新人', () => {
   const rows = [
     row('newcomer_start', { version: '2.0.7', mode: undefined }),
     ...path(onboarding.slice(1), { at: now - 9 * day, mode: 'onward' }),

@@ -8,7 +8,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { causeCode, isNetworkError, canRetryError, networkErrorMessage, isFatalConfigError, fatalErrorMessage } from '../lib/error-classify.js'
+import { causeCode, isBalanceError, isNetworkError, canRetryError, networkErrorMessage, isFatalConfigError, fatalErrorMessage } from '../lib/error-classify.js'
 
 // Node 内置 fetch 的真实失败形态：TypeError: fetch failed + e.cause（AggregateError 包 errno）
 function fetchFailed(code) {
@@ -98,6 +98,17 @@ test('isFatalConfigError：401/402/403 与余额/鉴权文案 → 致命（调�
   assert.ok(isFatalConfigError(new Error('invalid api key')))
 })
 
+test('isBalanceError：402 和余额不足文案归为余额不足，其它失败不混进来', () => {
+  assert.equal(isBalanceError(Object.assign(new Error('LLM API 402: Insufficient Balance'), { status: 402 })), true)
+  assert.equal(isBalanceError(new Error('对话模型请求失败，HTTP 402')), true, '旧文案没有 status 也要认出 402')
+  assert.equal(isBalanceError(new Error('模型 API 余额不足')), true)
+  assert.equal(isBalanceError('视频推荐未能完成：模型 API 余额不足（402 Insufficient Balance）'), true)
+  assert.equal(isBalanceError(Object.assign(new Error('Authentication Fails'), { status: 401 })), false)
+  assert.equal(isBalanceError(new Error('模型输出被截断，未采用不完整结果')), false)
+  assert.equal(isBalanceError(new Error('无法连接对话模型服务')), false)
+  assert.equal(isBalanceError(new Error('视频推荐缺少视频质量评语。')), false)
+})
+
 test('isFatalConfigError：网络/服务端瞬时故障与内容失败都不算致命（应照旧重试或跳过）', () => {
   assert.equal(isFatalConfigError(fetchFailed('ECONNRESET')), false)
   assert.equal(isFatalConfigError(Object.assign(new Error('LLM API 500: oops'), { status: 500 })), false)
@@ -115,7 +126,7 @@ test('fatalErrorMessage：中文可执行文案，说清"已暂停 + 怎么恢�
 
   const m401 = fatalErrorMessage(Object.assign(new Error('LLM API 401: Authentication Fails'), { status: 401 }))
   assert.match(m401, /鉴权失败/)
-  assert.match(m401, /模型 API 配置/)
+  assert.match(m401, /模型配置/)
 
-  assert.match(fatalErrorMessage(new Error('莫名其妙的致命错误')), /^⚠️ 模型 API 配置\/额度类致命错误/)
+  assert.match(fatalErrorMessage(new Error('莫名其妙的致命错误')), /^⚠️ 模型配置\/额度类致命错误/)
 })

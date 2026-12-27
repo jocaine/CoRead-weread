@@ -11,5 +11,11 @@
     "reading-source-preview.js",
     "service_worker.js",
     "sidebar.html"
+  ],
+  "previous": [
+    {
+      "version": "2.0.7",
+      "commit": "21b4c213481f24ce8d6ecce6c91cf7361e03d73e"
+    }
   ]
 }

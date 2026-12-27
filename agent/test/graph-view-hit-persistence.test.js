@@ -274,9 +274,9 @@ test('同一轮多条命中通知攒成并集，回答结束只亮一次（不�
   assert.equal(v._open, true)
 })
 
-test('回答结束自动亮出后停 6 秒再渐隐；用户点/拖/滚轮接管则取消自动关闭', async () => {
+test('回答结束自动亮出后停 2.5 秒再渐隐；用户点/拖/滚轮接管则取消自动关闭', async () => {
   const src = fs.readFileSync(SRC, 'utf8')
-  assert.match(src, /const HIT_DWELL_MS = 6000/, '自动亮出的停留时长 = 6 秒（不是闪一下马上消失）')
+  assert.match(src, /const HIT_DWELL_MS = 2500/, '自动亮出的停留时长 = 2.5 秒（不是闪一下马上消失）')
   const v = fakeView({ _open: false, graph: {} })
   v.onHit(['n_a'], '', 'turn', 3001)
   v.finishTurnHits()

@@ -1,4 +1,4 @@
-// 只发下列自编文字。按本机“翻译与识图”配置计费，每例四次。只记录成稿与用量。
+// 只发下列自编文字。按本机“识图”配置计费，每例四次。只记录成稿与用量。
 // npx --yes promptfoo@0.128.0 eval -c agent/test/translation-promptfooconfig.mjs --no-cache --no-write --no-share -j 4 -o test/scratch/translation-results.json
 import { runTranslateChat, translateStatus } from '../lib/translate-chat.js'
 import {

@@ -86,6 +86,257 @@ function Write-Log($name, $msg) {
   Add-Content -Path (Join-Path $LogDir "$name.log") -Value $line -Encoding Default
 }
 
+# ── 在线模式（2026-12）：插电时保持系统不自动睡眠 ─────────────────────
+# 用户打开后，托盘通过 Windows 的“电源请求”接口申请 SYSTEM 保持唤醒（PowerRequestSystemRequired）。
+# 它不是改注册表/电源计划，也不是模拟鼠标：只要请求句柄还在，Windows 就不会因为空闲
+# 自动睡眠；屏幕仍按原设置关闭。用电池、手动关闭在线模式或托盘退出时立刻释放请求，
+# 系统恢复原来的睡眠策略。手动点“睡眠/关机”和合盖动作不归这个请求管（合盖是否睡眠看 Windows 设置）。
+$script:onlinePrefFile = Join-Path $PackageRoot 'data\config\online-mode.txt'
+$script:onlineWanted = $false
+$script:onlineRequest = [IntPtr]::Zero
+$script:onlineFailedAt = [DateTime]::MinValue
+$script:onlineNativeOk = $false
+$script:onlineLidFile = Join-Path $PackageRoot 'data\config\online-mode-lid.json'
+$script:onlineLidKeep = $false
+$script:onlineLidOriginal = $null
+$script:onlineLidChanged = $false
+$script:onlineLidAlreadyOk = $false
+$script:onlineLidFailedAt = [DateTime]::MinValue
+try {
+  if (Test-Path -LiteralPath $script:onlinePrefFile) {
+    $rawPref = ([IO.File]::ReadAllText($script:onlinePrefFile, [Text.Encoding]::UTF8)).Trim().ToLowerInvariant()
+    $script:onlineWanted = ($rawPref -eq 'on' -or $rawPref -eq '1' -or $rawPref -eq 'true')
+  }
+} catch {}
+try {
+  if (Test-Path -LiteralPath $script:onlineLidFile) {
+    $lidCfg = [IO.File]::ReadAllText($script:onlineLidFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    if ($lidCfg) {
+      $script:onlineLidKeep = [bool]$lidCfg.keep
+      if ($null -ne $lidCfg.originalAc) { $script:onlineLidOriginal = [int]$lidCfg.originalAc }
+      $script:onlineLidChanged = [bool]$lidCfg.changedByUs
+    }
+  }
+} catch {}
+try {
+  if (-not ('CoReadOnlineMode.Native' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace CoReadOnlineMode {
+  public static class Native {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct REASON_CONTEXT {
+      public uint Version;
+      public uint Flags;
+      public IntPtr LocalizedReasonModule;
+      public uint LocalizedReasonId;
+      public uint ReasonStringCount;
+      public IntPtr ReasonStrings;
+    }
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr PowerCreateRequest(ref REASON_CONTEXT Context);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool PowerSetRequest(IntPtr PowerRequestHandle, int RequestType);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool PowerClearRequest(IntPtr PowerRequestHandle, int RequestType);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+    public static IntPtr Create(string reason) {
+      REASON_CONTEXT c = new REASON_CONTEXT();
+      c.Version = 0;
+      c.Flags = 1;
+      IntPtr p = Marshal.StringToHGlobalUni(reason);
+      try {
+        c.LocalizedReasonModule = p;
+        return PowerCreateRequest(ref c);
+      } finally { Marshal.FreeHGlobal(p); }
+    }
+    public static bool Set(IntPtr h) { return h != IntPtr.Zero && PowerSetRequest(h, 1); }
+    public static bool Clear(IntPtr h) { return h != IntPtr.Zero && PowerClearRequest(h, 1); }
+    public static void Close(IntPtr h) { if (h != IntPtr.Zero) { CloseHandle(h); } }
+  }
+}
+'@
+  }
+  $script:onlineNativeOk = $true
+} catch {
+  Write-Log 'tray' ('在线模式组件初始化失败：' + $_.Exception.Message)
+}
+
+function Test-OnAcPower {
+  try {
+    return ([System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus -ne [System.Windows.Forms.PowerLineStatus]::Offline)
+  } catch { return $true }
+}
+
+function Save-OnlineModePref {
+  try {
+    $dir = Split-Path -Parent $script:onlinePrefFile
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $text = if ($script:onlineWanted) { 'on' } else { 'off' }
+    [IO.File]::WriteAllText($script:onlinePrefFile, $text, (New-Object System.Text.UTF8Encoding($false)))
+  } catch {
+    Write-Log 'tray' ('在线模式设置保存失败：' + $_.Exception.Message)
+  }
+}
+
+function Release-OnlinePowerRequest {
+  if ($script:onlineRequest -ne [IntPtr]::Zero) {
+    try { [void][CoReadOnlineMode.Native]::Clear($script:onlineRequest) } catch {}
+    try { [CoReadOnlineMode.Native]::Close($script:onlineRequest) } catch {}
+    $script:onlineRequest = [IntPtr]::Zero
+    Write-Log 'tray' '在线模式：已释放保持唤醒请求'
+  }
+}
+
+function Update-OnlinePowerRequest {
+  $shouldKeep = ([bool]$script:onlineWanted) -and (Test-OnAcPower) -and (-not $script:quitting)
+  if (-not $shouldKeep) {
+    Release-OnlinePowerRequest
+    return
+  }
+  if ((-not $script:onlineNativeOk) -or ($script:onlineRequest -ne [IntPtr]::Zero)) { return }
+  $h = [IntPtr]::Zero
+  try { $h = [CoReadOnlineMode.Native]::Create('CoRead 在线模式：保持自动检查与 QQ 连接运行') } catch { $h = [IntPtr]::Zero }
+  $ok = $false
+  if ($h -ne [IntPtr]::Zero) {
+    try { $ok = [CoReadOnlineMode.Native]::Set($h) } catch { $ok = $false }
+    if (-not $ok) { try { [CoReadOnlineMode.Native]::Close($h) } catch {} }
+  }
+  if ($ok) {
+    $script:onlineRequest = $h
+    $script:onlineFailedAt = [DateTime]::MinValue
+    Write-Log 'tray' '在线模式：已开启（插电，保持系统不自动睡眠；屏幕仍按原设置关闭）'
+  } else {
+    $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    $now = Get-Date
+    if (($script:onlineFailedAt -eq [DateTime]::MinValue) -or (($now - $script:onlineFailedAt).TotalSeconds -ge 60)) {
+      Write-Log 'tray' ("在线模式：保持唤醒请求失败（Win32 错误 $err）")
+      $script:onlineFailedAt = $now
+    }
+  }
+}
+
+function Update-OnlineMenu {
+  if (-not $script:itemOnline) { return }
+  $script:itemOnline.Checked = [bool]$script:onlineWanted
+  if (-not $script:onlineWanted) {
+    $script:itemOnline.Text = '在线模式：关闭（点此开启）'
+  } elseif (-not (Test-OnAcPower)) {
+    $script:itemOnline.Text = '在线模式：已开启 · 电池供电，已暂停'
+  } elseif (-not $script:onlineNativeOk) {
+    $script:itemOnline.Text = '在线模式：已开启 · 无法保持唤醒（看日志）'
+  } elseif ($script:onlineRequest -ne [IntPtr]::Zero) {
+    $script:itemOnline.Text = '在线模式：已开启 · 插电保持唤醒'
+  } else {
+    $script:itemOnline.Text = '在线模式：已开启 · 等待系统响应'
+  }
+  $script:itemOnline.ToolTipText = '开启后：插电时保持电脑不自动睡眠，屏幕仍按原设置关闭；用电池自动暂停。' + [Environment]::NewLine + '自动检查还需要 Chrome 保持运行；手动睡眠、合盖仍遵循 Windows 设置。'
+  if ($script:itemLid) {
+    $script:itemLid.Visible = [bool]$script:onlineWanted
+    $script:itemLid.Checked = [bool]$script:onlineLidKeep
+    if (-not $script:onlineLidKeep) {
+      $script:itemLid.Text = '插电合盖继续运行：关'
+    } elseif ($script:onlineLidChanged -or $script:onlineLidAlreadyOk) {
+      $script:itemLid.Text = '插电合盖继续运行：开'
+    } else {
+      $script:itemLid.Text = '插电合盖继续运行：开（等待生效）'
+    }
+    $script:itemLid.ToolTipText = '只把当前电源方案的“接通电源 → 合上盖子”改为不采取任何操作；用电池仍按原设置睡眠。' + [Environment]::NewLine + '关闭本项或退出 CoRead 时会恢复原来的插电合盖设置。' + [Environment]::NewLine + '注意：只适合放在通风良好的桌面，不要合盖放进包里。'
+  }
+}
+
+# ── 在线模式：插电合盖继续运行（需要用户单独开启）──────────────────
+# 只改当前电源方案的“接通电源时合上盖子”动作（5ca83367… = 合上盖子操作），
+# 电池值不动。改前记下原值；关闭本项/退出 CoRead 时，仅当当前值仍是我们写入的
+# “不采取任何操作(0)”才恢复原值，绝不覆盖用户后来自己改的设置。
+function Save-OnlineLidState {
+  try {
+    $dir = Split-Path -Parent $script:onlineLidFile
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $obj = [ordered]@{ keep = [bool]$script:onlineLidKeep; originalAc = $script:onlineLidOriginal; changedByUs = [bool]$script:onlineLidChanged }
+    [IO.File]::WriteAllText($script:onlineLidFile, ($obj | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+  } catch {
+    Write-Log 'tray' ('合盖继续设置保存失败：' + $_.Exception.Message)
+  }
+}
+
+function Get-LidAcIndex {
+  try {
+    $out = & powercfg.exe /qh SCHEME_CURRENT 4f971e89-eebd-4455-a8de-9e59040e7347 5ca83367-6e45-459f-a27b-476b1d01c936 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
+    $text = ($out -join "`n")
+    if ($text -match '当前交流电源设置索引\s*[:：]\s*0x([0-9a-fA-F]+)') { return [Convert]::ToInt32($Matches[1], 16) }
+    if ($text -match '(?im)Current AC Power Setting Index\s*:\s*0x([0-9a-fA-F]+)') { return [Convert]::ToInt32($Matches[1], 16) }
+  } catch {}
+  return $null
+}
+
+function Set-LidAcIndex([int]$Index) {
+  try {
+    & powercfg.exe /setacvalueindex SCHEME_CURRENT 4f971e89-eebd-4455-a8de-9e59040e7347 5ca83367-6e45-459f-a27b-476b1d01c936 $Index | Out-Null
+    if ($LASTEXITCODE -ne 0) { return $false }
+    & powercfg.exe /setactive SCHEME_CURRENT | Out-Null
+    return ($LASTEXITCODE -eq 0)
+  } catch { return $false }
+}
+
+function Restore-OnlineLidIfNeeded {
+  if (-not $script:onlineLidChanged) { return }
+  $current = Get-LidAcIndex
+  if ($null -eq $current) { return }
+  if ($current -ne 0) {
+    Write-Log 'tray' ("在线模式：当前插电合盖动作已是 $current（不是我们设置的 0），不再改回旧值")
+  } elseif ($null -ne $script:onlineLidOriginal) {
+    $orig = [int]$script:onlineLidOriginal
+    if ($orig -ne 0) {
+      if (-not (Set-LidAcIndex $orig)) { Write-Log 'tray' '在线模式：恢复插电合盖动作失败（看系统电源设置）'; return }
+      Write-Log 'tray' ("在线模式：已恢复插电合盖动作（索引 $orig）")
+    }
+  }
+  $script:onlineLidChanged = $false
+  $script:onlineLidAlreadyOk = $false
+  $script:onlineLidOriginal = $null
+  Save-OnlineLidState
+}
+
+function Update-OnlineLidKeep {
+  $should = ([bool]$script:onlineWanted) -and ([bool]$script:onlineLidKeep) -and (-not $script:quitting)
+  if (-not $should) {
+    Restore-OnlineLidIfNeeded
+    return
+  }
+  if ($script:onlineLidChanged) { return }
+  $current = Get-LidAcIndex
+  if ($null -eq $current) {
+    $now = Get-Date
+    if (($script:onlineLidFailedAt -eq [DateTime]::MinValue) -or (($now - $script:onlineLidFailedAt).TotalSeconds -ge 60)) {
+      Write-Log 'tray' '在线模式：读取当前合盖动作失败，无法设置插电合盖继续运行'
+      $script:onlineLidFailedAt = $now
+    }
+    return
+  }
+  if ($current -eq 0) {
+    $script:onlineLidAlreadyOk = $true
+    return
+  }
+  $script:onlineLidAlreadyOk = $false
+  $script:onlineLidOriginal = $current
+  if (Set-LidAcIndex 0) {
+    $script:onlineLidChanged = $true
+    $script:onlineLidFailedAt = [DateTime]::MinValue
+    Save-OnlineLidState
+    Write-Log 'tray' ("在线模式：插电合盖动作由 $current 改为不采取任何操作（电池保持原样）")
+  } else {
+    $now = Get-Date
+    if (($script:onlineLidFailedAt -eq [DateTime]::MinValue) -or (($now - $script:onlineLidFailedAt).TotalSeconds -ge 60)) {
+      Write-Log 'tray' '在线模式：设置插电合盖继续运行失败（系统电源设置未改动）'
+      $script:onlineLidFailedAt = $now
+    }
+  }
+}
+
 # ── coread:// 链接协议（2026-12）────────────────────────────────────
 # 连接页上的「启动 CoRead」「打开程序文件夹」两个入口走 coread://：浏览器自己不碰本机文件，
 # 只把这个链接交给 Windows；真正干活的是 internal\coread-protocol.vbs（随包分发）。
@@ -305,11 +556,49 @@ try {
 # 现在把句柄留着：问 $p.HasExited 就够，可靠、不需要任何权限、不受安全软件影响。
 $script:children = @{ agent = $null; receiver = $null }
 
+// 旧日志保留（2026-12-27）：Start-Process 重定向到同一文件会先清空它，上一次崩溃的
+// 报错就被下一次重启覆盖了。每次拉起子进程前把上一份非空 stdout/stderr 移进
+// logs\history，文件名带归档时间；只自动清理 48 小时以前的归档，不动当前日志。
+function Remove-ExpiredChildLogs {
+  try {
+    $historyDir = Join-Path $LogDir 'history'
+    if (-not (Test-Path -LiteralPath $historyDir)) { return }
+    $cutoff = (Get-Date).AddHours(-48)
+    Get-ChildItem -LiteralPath $historyDir -File -EA SilentlyContinue |
+      Where-Object { $_.Name -match '\.(out|err)\.\d{8}-\d{9}(-\d+)?\.log$' -and $_.LastWriteTime -lt $cutoff } |
+      ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -EA SilentlyContinue }
+  } catch {}
+}
+
+function Preserve-ChildLogs($name, $outLog, $errLog) {
+  $historyDir = Join-Path $LogDir 'history'
+  try { Remove-ExpiredChildLogs } catch {}
+  foreach ($item in @(@{ Path = $outLog; Tag = 'out' }, @{ Path = $errLog; Tag = 'err' })) {
+    try {
+      if (-not (Test-Path -LiteralPath $item.Path)) { continue }
+      $info = Get-Item -LiteralPath $item.Path -EA SilentlyContinue
+      if (-not $info -or $info.Length -le 0) { continue }
+      if (-not (Test-Path -LiteralPath $historyDir)) { New-Item -ItemType Directory -Path $historyDir -Force | Out-Null }
+      $stamp = Get-Date -Format 'yyyyMMdd-HHmmssfff'
+      $dest = Join-Path $historyDir ("{0}.{1}.{2}.log" -f $name, $item.Tag, $stamp)
+      $n = 1
+      while (Test-Path -LiteralPath $dest) {
+        $dest = Join-Path $historyDir ("{0}.{1}.{2}-{3}.log" -f $name, $item.Tag, $stamp, $n)
+        $n++
+      }
+      Move-Item -LiteralPath $item.Path -Destination $dest -Force -EA Stop
+      Write-Log $name "已保留上一份 $($item.Tag) 日志：$([IO.Path]::GetFileName($dest))"
+    } catch {
+      try { Write-Log $name "保留上一份 $($item.Tag) 日志失败：$($_.Exception.Message)" } catch {}
+    }
+  }
+}
 function Start-Child($name, $scriptRelPath) {
   $script = Join-Path $PackageRoot $scriptRelPath
   if (-not (Test-Path $script)) { Write-Log 'tray' "找不到 $scriptRelPath，跳过"; return $null }
   $outLog = Join-Path $LogDir "$name.out.log"
   $errLog = Join-Path $LogDir "$name.err.log"
+  Preserve-ChildLogs $name $outLog $errLog
   Write-Log $name "启动: $scriptRelPath"
   try {
     # ⚠️ 参数必须**自带引号**（2026-11 实测）。为什么：Windows 给程序传参数不是给一张清单，
@@ -335,6 +624,9 @@ function Start-Child($name, $scriptRelPath) {
     return $null
   }
 }
+
+# 启动托盘时也清一次过期的历史日志（即使今天没有再重启子进程）。
+Remove-ExpiredChildLogs
 
 # ── 端口检查：7239 是否已被别人占用 ─────────────────────────────────
 # 为什么要查：用户可能之前用开发方式（start.bat）起过一份接收端还没关。
@@ -519,6 +811,25 @@ if ($PackageRoot) {
 # 一直占着 data\qq\napcat 下的 SQLite 文件（-wal / -shm 删不掉、拷不走）。
 # 这里走它自己的停机协议：写 qq-stop-request → 等它结束自己拉起的进程树 →
 # 超时未退则 taskkill /T 强杀整棵树（只杀 node 会留下孤儿 QQ）。
+#
+# 2026-12-26：停 QQ 代管之前必须先停 receiver。receiver 有一个 5 秒的 QQ 巡检，
+# 看到代管心跳消失就会立刻 ensureQqHost() 再拉起一份；先停代管、后停 receiver 的
+# 空档里，刚停下的代管会被它重新拉起来并快速登录一次。当天 20:37 实测：退出时
+# 新旧两份代管在 57 秒内各快速登录成功一次，随后 22:42 又被 QQ 踢下线。
+function Stop-Receiver {
+  $receivers = @(Get-CoreadProcesses | Where-Object { $_.CommandLine -like "*$ReceiverScript*" })
+  foreach ($p in $receivers) {
+    Write-Log 'tray' "先结束 receiver PID $($p.ProcessId)，避免退出途中 QQ 巡检重新拉起代管"
+    Stop-Process -Id $p.ProcessId -Force -EA SilentlyContinue
+  }
+  # 等 receiver 真的消失再写 QQ 停机哨兵；否则它可能在下一个巡检 tick 里抢先拉起代管。
+  $deadline = [DateTime]::UtcNow.AddSeconds(2)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    $left = @(Get-CoreadProcesses | Where-Object { $_.CommandLine -like "*$ReceiverScript*" })
+    if ($left.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 50
+  }
+}
 function Stop-QqHost {
   $runtimeDir = Join-Path $PackageRoot 'data\qq\runtime'
   $stopFile = Join-Path $runtimeDir 'qq-stop-request'
@@ -625,6 +936,11 @@ function Stop-All {
     Write-Log 'tray' '没有发现运行中的 agent，直接停止其余进程'
   }
 
+  # 顺序不能反：先停 receiver（连同它的 QQ 自愈巡检），再停 QQ 代管。
+  # 反过来的话，代管退出的空档里 receiver 会把另一份代管再拉起来；那份会做一次
+  # 快速登录，然后在 8 秒超时后被下面的 Stop-QqHost 强杀，等于退出时又登了一次 QQ。
+  Stop-Receiver
+
   # QQ 代管进程是 detached 的独立 node 进程（不是 agent/receiver 入口），必须单独收尾，
   # 否则 NapCat/QQ 会带着 SQLite 库句柄留下来，用户关掉 CoRead 后仍删不掉 guild*.db-wal/-shm。
   Stop-QqHost
@@ -712,7 +1028,7 @@ function Apply-StatusCheck($result) {
     $script:firstTick = $false
     if ($st -eq 'running') {
       $notify.BalloonTipTitle = 'CoRead 已启动'
-      $notify.BalloonTipText = '双击这个图标打开 CoRead 阅读器（推荐）。想读微信读书就右键图标选它。右键可退出。'
+      $notify.BalloonTipText = '双击这个图标打开 CoRead 阅读器（推荐）。右键图标可退出。'
       $notify.ShowBalloonTip(6000)
       Write-Log 'tray' '首次状态检查：运行中'
     } elseif ($st -eq 'agent-other' -or $st -eq 'agent-silent') {
@@ -1443,13 +1759,35 @@ $itemStatus = New-Object System.Windows.Forms.ToolStripMenuItem
 $itemStatus.Text = '状态：启动中…'
 $itemStatus.Enabled = $false
 $menu.Items.Add($itemStatus) | Out-Null
+
+$script:itemOnline = New-Object System.Windows.Forms.ToolStripMenuItem
+$script:itemOnline.Text = '在线模式：关闭（点此开启）'
+$script:itemOnline.add_Click({
+  $script:onlineWanted = -not [bool]$script:onlineWanted
+  $script:onlineFailedAt = [DateTime]::MinValue
+  Save-OnlineModePref
+  Update-OnlinePowerRequest
+  Update-OnlineMenu
+  Write-Log 'tray' ('在线模式开关：' + $(if ($script:onlineWanted) { '开' } else { '关' }))
+})
+$menu.Items.Add($script:itemOnline) | Out-Null
+
+$script:itemLid = New-Object System.Windows.Forms.ToolStripMenuItem
+$script:itemLid.Text = '插电合盖继续运行：关'
+$script:itemLid.Visible = $false
+$script:itemLid.add_Click({
+  $script:onlineLidKeep = -not [bool]$script:onlineLidKeep
+  Save-OnlineLidState
+  Update-OnlineLidKeep
+  Update-OnlineMenu
+  Write-Log 'tray' ('插电合盖继续运行开关：' + $(if ($script:onlineLidKeep) { '开' } else { '关' }))
+})
+$menu.Items.Add($script:itemLid) | Out-Null
 $menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
 
-# ── 两个阅读入口：自己的排第一（2026-10 用户定调）──────────────────────
-# 刻意把「打开 CoRead 阅读器」放在微信读书**上面**：自己那个是本程序的阅读器，
-# 打开它才是"用 CoRead 读书"；微信读书那条是给"我就要在微读的划线里共读"的用户留的。
-# 名字里都带"阅读"二字，但前面那个必须点明是 CoRead 自己的，否则两个条目分不清谁是谁。
-$itemReader = New-Object System.Windows.Forms.ToolStripMenuItem
+  # ── 阅读入口（2026-10 用户定调：只留自己的）──────────────────────────
+  # 名字里带"阅读"二字，必须点明是 CoRead 自己的阅读器。
+  $itemReader = New-Object System.Windows.Forms.ToolStripMenuItem
 $itemReader.Text = '打开 CoRead 阅读器（推荐）'
 # 2026-10-07 用户定调：**取消**原来单独那一行「阅读器用哪个浏览器」，把"用哪个浏览器"
 # 收进这一项的子菜单 —— 它是"打开阅读器"这件事的一部分设置，不该另起一行跟它并排。
@@ -1461,14 +1799,9 @@ $itemReader.Text = '打开 CoRead 阅读器（推荐）'
 $script:readerMenu = $itemReader        # 子菜单挂在它身上，内容由 Update-ReaderBrowserMenu 填
 Update-ReaderBrowserMenu                # 先显示检测中，不在创建界面时扫描
 Request-ReaderBrowserScan
-$menu.Items.Add($itemReader) | Out-Null
+  $menu.Items.Add($itemReader) | Out-Null
 
-$itemOpen = New-Object System.Windows.Forms.ToolStripMenuItem
-$itemOpen.Text = '打开微信读书'
-$itemOpen.add_Click({ Start-Process 'https://weread.qq.com/' })
-$menu.Items.Add($itemOpen) | Out-Null
-
-# ── 自建窗体用的小标签（「用哪个浏览器打开」选择窗在用）─────────────────
+  # ── 自建窗体用的小标签（「用哪个浏览器打开」选择窗在用）─────────────────
 # 高度取两种口径的较大值（2026-10 实测，别简化成一个）：
 #   · TextRenderer.MeasureText → 文字墨迹高度（长文本还知道换几行）
 #   · Label.PreferredHeight    → Label 按行高算的高度
@@ -1512,6 +1845,8 @@ $itemQuit.Text = '退出 CoRead'
 $itemQuit.add_Click({
   if ($script:quitting) { $script:quitForm.Activate(); return }
   $script:quitting = $true          # 先置位，避免自愈逻辑在退出途中又把进程拉起来
+  Release-OnlinePowerRequest
+  Restore-OnlineLidIfNeeded
   # 挂出“退出中”标记（存在即表示正在退出；进程退出后内核自动回收）。
   # 这期间再双击 Start-CoRead.vbs 的那一份会等我们退完再接管，而不是弹出一个
   # “已经在运行”的窗 —— 那个说法几秒后就不成立了，还会留在屏幕上没人管。
@@ -1545,6 +1880,9 @@ $notify.ContextMenuStrip = $menu
 # 菜单展开/收起时维护 readerMenuOpen：后台扫描结果回来时若菜单正开着，只记脏标记，
 # 不在用户悬停时重建下拉项（那正是「鼠标移上去卡住」的来源）。
 $menu.add_Opening({
+  Update-OnlinePowerRequest
+  Update-OnlineLidKeep
+  Update-OnlineMenu
   if ($script:readerMenuDirty) { $script:readerMenuDirty = $false; Update-ReaderBrowserMenu }
 })
 $menu.add_Opened({ $script:readerMenuOpen = $true })
@@ -1554,14 +1892,16 @@ $menu.add_Closed({
 })
 
 # 双击托盘图标 = 打开 CoRead 阅读器（推荐的那个动作）。
-# 2026-10 改：以前双击是打开微信读书。改成自己的阅读器，是为了让"双击图标"这个
-# 最顺手的动作落在 CoRead 自己身上；微信读书仍在右键菜单第二项，没被拿走。
+# 2026-10 改：以前双击是打开微信读书；现在最顺手的动作落在 CoRead 自己的阅读器上。
 # 拿不到扩展 ID 时 Open-Reader 会弹窗说明怎么让它可用，不会静默失败。
 $notify.add_DoubleClick({ if ($script:quitting) { $script:quitForm.Activate() } else { Open-Reader } })
 
 # ── 状态刷新 + 崩溃自愈 ─────────────────────────────────────────────
 $script:lastRestart = @{}
 $script:quitting = $false
+Update-OnlinePowerRequest
+Update-OnlineLidKeep
+Update-OnlineMenu
 # 首次状态刷新还没发生（气泡要等**看过事实**再说话，见 tick 末尾那段注释）
 $script:firstTick = $true
 $timer = New-Object System.Windows.Forms.Timer
@@ -1569,6 +1909,9 @@ $timer.Interval = 5000
 $timer.add_Tick({
   # 慢查询一律交给后台任务；这个定时器只负责「发起」和「不重复发起」，本身不做等待。
   if ($script:quitting) { return }
+  Update-OnlinePowerRequest
+  Update-OnlineLidKeep
+  Update-OnlineMenu
   Start-StatusCheck
 })
 $timer.Start()
@@ -1597,6 +1940,8 @@ $jobTimer.Start()
 # ── 主循环 ──────────────────────────────────────────────────────────
 try { [System.Windows.Forms.Application]::Run() }
 finally {
+  Release-OnlinePowerRequest
+  Restore-OnlineLidIfNeeded
   $jobTimer.Stop()
   $jobTimer.Dispose()
   foreach ($job in @($script:trayJobs.Values)) {

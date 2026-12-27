@@ -302,3 +302,31 @@ test('启用必须成功加载并持久化；重启使用用户权重；切换�
   assert.equal(restarted.trainedThrough, 2)
   assert.equal(restarted.checkpointDir, modelDir)
 })
+
+test('新模型启用后通知后台补读者向量，不阻塞训练完成，补建失败也不回滚训练', async t => {
+  const dir = temp(t), runtimeDir = path.join(dir, 'runtime'), checkpointDir = path.join(dir, 'base')
+  fs.mkdirSync(path.join(runtimeDir, 'python'), { recursive: true })
+  fs.writeFileSync(path.join(runtimeDir, 'python', 'python.exe'), '')
+  fs.mkdirSync(checkpointDir)
+  fs.writeFileSync(path.join(checkpointDir, 'model.safetensors'), '')
+  const seen = [], logs = []
+  let failHook
+  const hook = new Promise((resolve, reject) => { failHook = reject })
+  const embedding = { id: 'base', checkpointDir, trainedThrough: 0, async activate({ trainedThrough }) {
+    this.id = 'new-model'; this.trainedThrough = trainedThrough
+  } }
+  const training = createEmbeddingTraining({ dir, runtimeDir, embedding, minQuestions: 2, delayMs: 100000,
+    runWorker: async () => {}, log: line => logs.push(line),
+    onActivated: info => { seen.push(info); return hook } })
+  t.after(() => training.close())
+  training.record(feedback)
+  training.record({ ...feedback, question: '第二个不同的问题', retrievalQuery: undefined })
+  // 回调还挂着，训练仍算完成；否则向量补建的几十秒会卡住下一轮训练。
+  assert.equal(await training.trainNow(), true)
+  assert.deepEqual(seen, [{ previousModelId: 'base', modelId: 'new-model', trainedThrough: 2 }])
+  failHook(Error('向量补建失败'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(embedding.trainedThrough, 2)
+  assert.equal(embedding.id, 'new-model')
+  assert.ok(logs.some(line => line.includes('向量补建失败')))
+})

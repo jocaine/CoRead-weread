@@ -121,7 +121,7 @@ test('笔记代读在补读和识图之前立即出现在视频列表，提交�
   const ctx = vm.createContext({
     _videoSending: new Map(), _videoSource: { site: 'xiaohongshu', kind: 'note',
       noteId, url, tabId: 2, title: '测试笔记', images: ['cover'] },
-    _backendAlive: true, _guidedReadingSupported: true, _noteReadingSupported: true,
+    _backendAlive: true, _guidedReadingSupported: true, _noteReadingSupported: true, _videoRecommendationSupported: true,
     RECEIVER: 'http://localhost',
     chrome: {
       tabs: {
@@ -146,11 +146,12 @@ test('笔记代读在补读和识图之前立即出现在视频列表，提交�
   assert.equal(painted.at(-1)[0].preparing, '正在识别图片文字…')
   recognize({ ok: true, text: '图片正文' })
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(painted.at(-1)[0].preparing, '正在提交代读…')
+  assert.equal(painted.at(-1)[0].preparing, '正在获取推荐度…')
   receive({ ok: true, json: async () => ({ timestamp: 123 }) })
   await submission
   assert.equal(painted.at(-1)[0].pendingSince, 123)
   assert.equal(painted.at(-1)[0].pending, true)
+  assert.equal(painted.at(-1)[0].recommendationPending, true, '笔记先求推荐度，再等读者选择是否深度代读')
   assert.equal(notices.length, 0, '准备与提交进度直接写进列表行')
   assert.equal(rows(history, ctx._videoSending.values(), queue)[0].pendingSince, 123, '旧列表返回时仍保留新任务')
   const running = rows([{ key, pending: true, progress: { total: 3 } }], ctx._videoSending.values(), [])

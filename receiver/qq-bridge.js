@@ -5,7 +5,8 @@
  * 「正向 WebSocket」收发私聊。不再需要 AstrBot：CoRead 已有 Node 运行时，只多这一个模块。
  *
  * 第一版的边界：
- *   - 只收纯文本私聊；群聊、图片、语音等一律不送进 CoRead。
+ *   - 只收私聊：纯文本直接提交；语音先经 NapCat 转成 WAV，解成 PCM 后走 CoRead 的语音识别再提交。
+ *     群聊、图片等仍一律不送进 CoRead。
  *   - 每条消息按提问编号（/chat 返回的 id）取回对应回答，再让 NapCat 发回同一个 QQ；
  *     多条同时提问时不会把回答发错人。
  *   - QQ 专用对话在「自由对话」注册表里自动建一场，标题「QQ」；它就是普通的自由对话，
@@ -16,9 +17,12 @@
  * 注入进来，测试时可换成假的实现。
  */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { writeFileAtomic } from '../agent/lib/atomic-write.js'
 import { isFreeKey, readRegistry, createConversation, findConversation } from '../agent/lib/free-conversation.js'
+import { decodeWavToPcm, speechTextFromMarkdown, splitReplySpeechChunks } from './qq-voice.js'
+import { qqFaceName } from './qq-face-names.js'
 
 export const DEFAULT_WS_URL = 'ws://127.0.0.1:3001'
 export const DEFAULT_WAIT_SECONDS = 300
@@ -29,6 +33,8 @@ export const MAX_SAVED_QQ_RECIPIENTS = 50
 const QQ_NUMBER_RE = /^[1-9]\d{4,14}$/
 const DEFAULT_RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000, 30000]
 const MAX_SEEN_MESSAGE_IDS = 1000
+const MAX_VOICE_WAV_BYTES = 32 * 1024 * 1024
+const MAX_QUOTED_CHARS = 4000
 
 /** QQ 号只收 5～15 位、首位不为 0 的数字；不合法的值一律当作没填。 */
 function normalizeQqNumber(value) {
@@ -180,11 +186,13 @@ export function ensureQqConversation({ agentDir, configFile, config, title = 'QQ
 }
 
 /**
- * 只看一条 OneBot 11 事件里的私聊纯文本。
- * 返回 { kind:'text', text, userId } / { kind:'unsupported', reason } / { kind:'ignore' }。
- * 群聊、自己发的、空消息都归 ignore；只要混入非文字段就整条当不支持，不截一半送进去。
+ * 只看一条 OneBot 11 事件里的私聊内容：纯文本（含 QQ 小黄脸 emoji 段），或单独一条语音。
+ * 返回 { kind:'text', text, userId } / { kind:'voice', userId, file } /
+ *      { kind:'unsupported', reason } / { kind:'ignore' }。
+ * 群聊、自己发的、空消息都归 ignore；图片等非文字段混进文字，或语音和别的内容混在一条里，
+ * 整条当不支持，不截一半送进去。face 段只有数字 id，要先翻成 [微笑] 这类中文名再交给模型。
  */
-export function extractIncomingText(event) {
+export function extractIncomingMessage(event) {
   if (!event || typeof event !== 'object') return { kind: 'ignore' }
   if (event.post_type !== 'message' || event.message_type !== 'private') return { kind: 'ignore' }
   if (event.user_id == null) return { kind: 'ignore' }
@@ -192,14 +200,48 @@ export function extractIncomingText(event) {
   const userId = event.user_id
   const message = event.message
   if (Array.isArray(message)) {
-    let text = ''
+    // QQ 的「引用回复」会在正文前多一个 reply 段，里面只有被引用消息的编号。
+    // 它不是图片或附件：抽出来当定位信息，剩下的文字/语音照常识别，别把整条引用消息判成不支持。
+    let replyId = ''
+    const body = []
     for (const seg of message) {
-      if (!seg || seg.type !== 'text') return { kind: 'unsupported', reason: (seg && seg.type) || 'unknown' }
-      text += String((seg.data && seg.data.text) != null ? seg.data.text : '')
+      if (seg && seg.type === 'reply') {
+        const id = seg.data && typeof seg.data === 'object' ? (seg.data.id != null ? seg.data.id : seg.data.message_id) : null
+        if (id != null && String(id).trim()) replyId = String(id).trim()
+        continue
+      }
+      body.push(seg)
+    }
+    const withReply = (value) => (replyId ? { ...value, replyId } : value)
+    if (body.length === 1 && body[0] && body[0].type === 'record') {
+      const data = body[0].data && typeof body[0].data === 'object' ? body[0].data : {}
+      const raw = data.file != null ? data.file : data.file_id
+      return withReply({ kind: 'voice', userId, file: raw == null ? '' : String(raw).trim() })
+    }
+    let text = ''
+    for (const seg of body) {
+      if (!seg) return { kind: 'unsupported', reason: 'unknown' }
+      const data = seg.data && typeof seg.data === 'object' ? seg.data : {}
+      if (seg.type === 'text') {
+        text += String(data.text != null ? data.text : '')
+        continue
+      }
+      if (seg.type === 'face') {
+        const id = data.id != null ? String(data.id).trim() : (data.faceId != null ? String(data.faceId).trim() : '')
+        const name = qqFaceName(id)
+        text += name ? '[' + name + ']' : (id ? '[表情#' + id + ']' : '[表情]')
+        continue
+      }
+      if (seg.type === 'mface' || seg.type === 'bface') {
+        const summary = String(data.summary != null ? data.summary : (data.text != null ? data.text : '')).trim()
+        text += summary ? (summary.startsWith('[') ? summary : '[' + summary + ']') : '[表情]'
+        continue
+      }
+      return { kind: 'unsupported', reason: seg.type || 'unknown' }
     }
     text = text.trim()
     if (!text) return { kind: 'ignore' }
-    return { kind: 'text', text, userId }
+    return withReply({ kind: 'text', text, userId })
   }
   if (typeof message === 'string') {
     if (/\[CQ:/.test(message)) return { kind: 'unsupported', reason: 'cq-code' }
@@ -214,6 +256,118 @@ export function extractIncomingText(event) {
     return { kind: 'text', text, userId }
   }
   return { kind: 'ignore' }
+}
+
+/** 旧入口：只认纯文本；语音归到暂不支持（保留给旧的调用方和测试）。 */
+export function extractIncomingText(event) {
+  const parsed = extractIncomingMessage(event)
+  return parsed.kind === 'voice' ? { kind: 'unsupported', reason: 'record' } : parsed
+}
+
+/** 把 get_msg 或引用段里的一条 QQ 消息摘成纯文字；图片/语音等只留占位，不试图识别内容。 */
+export function extractQuotedText(data) {
+  const message = data && typeof data === 'object' ? (data.message != null ? data.message : data.raw_message) : null
+  if (Array.isArray(message)) {
+    const parts = []
+    for (const seg of message) {
+      if (!seg || typeof seg !== 'object') continue
+      const type = String(seg.type || '')
+      const d = seg.data && typeof seg.data === 'object' ? seg.data : {}
+      if (type === 'reply') continue
+      if (type === 'text') { parts.push(String(d.text != null ? d.text : '')); continue }
+      if (type === 'face') {
+        const id = d.id != null ? String(d.id).trim() : (d.faceId != null ? String(d.faceId).trim() : '')
+        const name = qqFaceName(id)
+        parts.push(name ? '[' + name + ']' : (id ? '[表情#' + id + ']' : '[表情]'))
+        continue
+      }
+      if (type === 'mface' || type === 'bface' || type === 'marketface') {
+        const summary = String(d.summary != null ? d.summary : (d.text != null ? d.text : '')).trim()
+        parts.push(summary ? (summary.startsWith('[') ? summary : '[' + summary + ']') : '[表情]')
+        continue
+      }
+      if (type === 'at') {
+        const name = String(d.name != null ? d.name : (d.qq != null ? d.qq : '')).trim()
+        if (name) parts.push('@' + name)
+        continue
+      }
+      if (type === 'image') { parts.push(d.summary ? '[' + String(d.summary).replace(/^\[|\]$/g, '') + ']' : '[图片]'); continue }
+      if (type === 'record') { parts.push('[语音]'); continue }
+      if (type === 'video') { parts.push('[视频]'); continue }
+      if (type === 'file') { parts.push('[文件]'); continue }
+      if (type === 'json' || type === 'xml') { parts.push('[卡片消息]'); continue }
+      parts.push('[' + type + ']')
+    }
+    return parts.join('').trim()
+  }
+  if (typeof message === 'string') {
+    return message
+      .replace(/\[CQ:reply[^\]]*\]/g, '')
+      .replace(/\[CQ:image[^\]]*\]/g, '[图片]')
+      .replace(/\[CQ:face[^\]]*\]/g, '[表情]')
+      .replace(/\[CQ:record[^\]]*\]/g, '[语音]')
+      .replace(/\[CQ:video[^\]]*\]/g, '[视频]')
+      .replace(/\[CQ:at,[^\]]*qq=([^,\]]+)[^\]]*\]/g, '@$1')
+      .replace(/\[CQ:[^\]]+\]/g, '')
+      .replace(/&#91;/g, '[').replace(/&#93;/g, ']').replace(/&#44;/g, ',').replace(/&amp;/g, '&')
+      .trim()
+  }
+  return ''
+}
+
+/** 把被引用的原话和用户新打的话拼成一条提问；引用内容只用文字和占位，不假装看过图片或语音。 */
+export function formatQuotedQuestion(text, quoted, maxChars = MAX_QUOTED_CHARS) {
+  const raw = String(quoted && quoted.text != null ? quoted.text : '').replace(/\r\n?/g, '\n').trim()
+  const limit = Math.max(200, Number(maxChars) || MAX_QUOTED_CHARS)
+  const cut = raw.length > limit
+  const body = (cut ? raw.slice(0, limit) : raw) || '（没有可读的文字）'
+  const lines = body.split('\n').map((line) => '> ' + line).join('\n')
+  const label = quoted && quoted.fromSelf === true ? '引用你之前的回复'
+    : quoted && quoted.fromSelf === false ? '引用用户之前发的话' : '引用之前的消息'
+  return '【' + label + '】\n' + lines + (cut ? '\n> （被引用内容较长，后面已省略）' : '') + '\n\n【用户现在说】\n' + String(text == null ? '' : text)
+}
+
+function voiceError(code, message) {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
+/** 读 NapCat 的 get_record 回执：优先读本机转好的 WAV 文件，路径读不到时退回它附带的 base64。 */
+async function readVoiceWav(data) {
+  if (!data || typeof data !== 'object') throw new Error('NapCat 没有返回语音文件')
+  let readError = null
+  const file = typeof data.file === 'string' ? data.file.trim() : ''
+  if (file) {
+    try {
+      const stat = await fs.promises.stat(file)
+      if (!stat.isFile()) throw new Error('返回的语音路径不是文件')
+      if (stat.size > MAX_VOICE_WAV_BYTES) throw new Error('语音文件过大')
+      return await fs.promises.readFile(file)
+    } catch (e) {
+      readError = e
+    }
+  }
+  const base64 = typeof data.base64 === 'string' ? data.base64.replace(/^base64:\/\//, '').trim() : ''
+  if (base64) return Buffer.from(base64, 'base64')
+  throw readError || new Error('NapCat 没有返回可读的语音文件')
+}
+
+/** 把识别失败翻成给 QQ 用户看的一句话；内部错误只进日志，不原样发出去。 */
+function voiceFailureTip(error) {
+  const code = error && error.code
+  if (code === 'voice-fetch') return '这条语音暂时取不到，可能已经过期，请稍后再发一次或改用文字。'
+  if (code === 'voice-format') return '这条语音的格式暂时无法识别，请改用文字再发一次。'
+  if (code === 'voice-empty') return '这条语音里没有识别到文字，可以再说一遍或改用文字。'
+  const message = String((error && error.message) || '')
+  if (/请先下载本地语音模型|本地语音模型/.test(message)) {
+    return '语音识别用的本机模型还没准备好，请先在 CoRead 的「模型配置 → 语音识别」里下载，或改用文字。'
+  }
+  if (/语音识别方式还没配置完整|API Key|未配置/.test(message)) {
+    return '语音识别还没配置好，请检查 CoRead 的「模型配置 → 语音识别」，或改用文字。'
+  }
+  if (/没有识别到人声|没有识别到文字/.test(message)) return '这条语音里没有识别到文字，可以再说一遍或改用文字。'
+  return '这条语音没能转成文字，请稍后再试，或改用文字再发一次。'
 }
 
 /** QQ 单条文本太长会发不出去：按换行优先切成若干段，每段不超过 maxChars 个 UTF-16 单元。 */
@@ -235,6 +389,16 @@ export function splitTextForQq(text, maxChars = QQ_TEXT_CHUNK_CHARS) {
   }
   if (rest) chunks.push(rest)
   return chunks
+}
+
+/**
+ * 回答文字的 QQ 分段：按空行切成多段，每段单独发成一条消息，和语音按段发回一致。
+ * 只认空行（可夹空格/制表符）：单换行留在段内，不把多行代码、列表或故意分行的一句话拆碎。
+ */
+export function splitReplyTextSegments(text) {
+  const s = String(text == null ? '' : text).replace(/\r\n?/g, '\n').trim()
+  if (!s) return []
+  return s.split(/\n[ \t]*\n+/).map(part => part.trim()).filter(Boolean)
 }
 
 /**
@@ -283,6 +447,10 @@ export class QqBridge {
     this.config = options.config
     this.submitQuestion = options.submitQuestion
     this.getReply = options.getReply
+    this.transcribeVoice = typeof options.transcribeVoice === 'function' ? options.transcribeVoice : null
+    this.synthesizeVoice = typeof options.synthesizeVoice === 'function' ? options.synthesizeVoice : null
+    // 在把文字交给自由对话之前先问一遍：例如已绑定的 QQ 回复「深读」要排队视频深度代读，不能当普通聊天。
+    this.interceptText = typeof options.interceptText === 'function' ? options.interceptText : null
     this.createSocket = options.createSocket || ((url) => new WebSocket(url))
     this.log = typeof options.log === 'function' ? options.log : ((line) => console.log(line))
     this.pollIntervalMs = Number(options.pollIntervalMs) > 0 ? Number(options.pollIntervalMs) : DEFAULT_POLL_INTERVAL_MS
@@ -301,6 +469,7 @@ export class QqBridge {
     this._echoSeq = 0
     this._seen = new Set()
     this._seenQueue = []
+    this._voiceChain = Promise.resolve()
   }
 
   _log(line) { try { this.log('[qq] ' + line) } catch {} }
@@ -436,18 +605,72 @@ export class QqBridge {
     this._handleIncoming(data).catch((e) => this._log('处理消息失败：' + ((e && e.message) || e)))
   }
 
+  /** 用 QQ 引用段里的消息编号取回被引用的原消息，只摘文字和来源（AI 还是用户）。 */
+  async _readQuotedMessage(replyId) {
+    const raw = String(replyId == null ? '' : replyId).trim()
+    if (!raw) return null
+    let messageId = raw
+    if (/^-?\d+$/.test(raw) && Number.isSafeInteger(Number(raw))) messageId = Number(raw)
+    const data = await this._callAction('get_msg', { message_id: messageId })
+    if (!data || typeof data !== 'object') return { text: '', fromSelf: null }
+    const sender = data.sender && typeof data.sender === 'object' ? data.sender : {}
+    const senderId = sender.user_id != null ? sender.user_id : (data.user_id != null ? data.user_id : null)
+    const fromSelf = senderId != null && this.selfId ? String(senderId) === String(this.selfId) : null
+    return { text: extractQuotedText(data), fromSelf }
+  }
+
   async _handleIncoming(event) {
-    const parsed = extractIncomingText(event)
+    const parsed = extractIncomingMessage(event)
     if (!parsed || parsed.kind === 'ignore') return
-    const userId = parsed.userId
+    // unsupported 结果以前不带 userId（提示发不出去，NapCat 会报缺 user_id）；私聊事件本身有，兜底用它。
+    const userId = parsed.userId != null ? parsed.userId : event.user_id
     if (parsed.kind === 'unsupported') {
       this._log('收到暂不支持的私聊消息类型：' + parsed.reason)
-      try { await this._sendText(userId, '目前只支持纯文本消息，图片、语音等暂时还不能处理。') } catch (e) { this._log('发送提示失败：' + ((e && e.message) || e)) }
+      try { await this._sendText(userId, '目前只支持纯文本和语音消息，图片等暂时还不能处理。') } catch (e) { this._log('发送提示失败：' + ((e && e.message) || e)) }
       return
+    }
+    let text
+    if (parsed.kind === 'voice') {
+      this._log('收到语音消息，开始转文字')
+      try {
+        text = await this._transcribeVoiceQueued(parsed)
+      } catch (e) {
+        if (this._stopped) return
+        this._log('语音转文字失败：' + ((e && e.message) || e))
+        try { await this._sendText(userId, voiceFailureTip(e)) } catch (err) { this._log('发送提示失败：' + ((err && err.message) || err)) }
+        return
+      }
+      if (this._stopped) return
+      this._log('语音已转成文字（' + text.length + ' 字）')
+    } else {
+      text = parsed.text
+    }
+    if (this.interceptText) {
+      let handled = null
+      try { handled = await this.interceptText(userId, text, { replyId: parsed.replyId || '' }) } catch (e) { this._log('处理文字指令失败：' + ((e && e.message) || e)) }
+      if (handled && handled.handled) {
+        if (handled.reply) {
+          try { await this._sendText(userId, handled.reply) } catch (e) { this._log('发送指令回执失败：' + ((e && e.message) || e)) }
+        }
+        return
+      }
+    }
+    // 普通聊天里引用 AI 回复或用户自己的话：把被引用的原话取出来，随这次提问一起交给 CoRead。
+    // 深度带读指令若已被 interceptText 接走，会在这里之前 return，不会多查一次。
+    let promptText = text
+    if (parsed.replyId) {
+      try {
+        const quoted = await this._readQuotedMessage(parsed.replyId)
+        if (this._stopped) return
+        if (quoted) promptText = formatQuotedQuestion(text, quoted)
+      } catch (e) {
+        this._log('读取被引用的消息失败：' + ((e && e.message) || e))
+        try { await this._sendText(userId, '被引用的那条消息暂时读取不到，我先只按你新打的话来回答。') } catch (err) { this._log('发送引用读取失败提示失败：' + ((err && err.message) || err)) }
+      }
     }
     let questionId
     try {
-      questionId = await this.submitQuestion(parsed.text)
+      questionId = await this.submitQuestion(promptText)
     } catch (e) {
       this._log('提交到 CoRead 失败：' + ((e && e.message) || e))
       try { await this._sendText(userId, '暂时无法把消息交给 CoRead，请确认 CoRead 正在运行后重试。') } catch (err) { this._log('发送提示失败：' + ((err && err.message) || err)) }
@@ -466,10 +689,114 @@ export class QqBridge {
       return
     }
     try {
-      await this._sendText(userId, result.content)
+      await this._deliverReply(userId, result.content, parsed.kind === 'voice')
     } catch (e) {
       this._log('发送回答失败：' + ((e && e.message) || e))
     }
+  }
+
+  /**
+   * 按来消息的方式回复：文字提问只回文字；语音提问把回答合成语音逐段发回。
+   * 回答太长时按约 30 秒一段切成多条语音；文字回答和语音回退都按空行分段逐条发文字消息，
+   * 和语音逐段发回的观感一致。语音合成没配置/失败时退回文字，保证答案送得到。
+   */
+  async _deliverReply(userId, text, asVoice) {
+    if (!asVoice) { await this._sendText(userId, text, { splitParagraphs: true }); return }
+    const spoken = speechTextFromMarkdown(text)
+    const chunks = splitReplySpeechChunks(spoken)
+    if (!chunks.length) {
+      this._log('回答里没有可朗读的文字，改用文字发送')
+      await this._sendText(userId, text, { splitParagraphs: true })
+      return
+    }
+    if (typeof this.synthesizeVoice !== 'function') {
+      this._log('语音合成未接入，回答改用文字发送')
+      await this._sendText(userId, text, { splitParagraphs: true })
+      return
+    }
+    let sent = 0
+    let failure = null
+    for (const chunk of chunks) {
+      if (this._stopped) return
+      try {
+        const audio = await this.synthesizeVoice(chunk)
+        if (this._stopped) return
+        const buffer = Buffer.isBuffer(audio) ? audio : Buffer.from(audio || [])
+        if (!buffer.length) throw new Error('语音合成没有返回音频')
+        await this._sendVoiceAudio(userId, buffer)
+        sent++
+      } catch (e) {
+        failure = e
+        break
+      }
+    }
+    if (!failure) return
+    if (this._stopped) return
+    this._log('语音回答失败（已发 ' + sent + '/' + chunks.length + ' 段）：' + ((failure && failure.message) || failure))
+    if (sent) {
+      // 已经发出的段不重复；剩下的内容改用文字，保证整段回答都能送到。
+      try { await this._sendText(userId, chunks.slice(sent).join('\n\n'), { splitParagraphs: true }) } catch (e) { this._log('补发剩余文字失败：' + ((e && e.message) || e)) }
+      return
+    }
+    try { await this._sendText(userId, text, { splitParagraphs: true }) } catch (e) { this._log('回退文字发送失败：' + ((e && e.message) || e)) }
+  }
+
+  /** 把一段合成好的 WAV 临时落到本机，交给 NapCat 转成 QQ 语音发出去，发完立刻删临时文件。 */
+  async _sendVoiceAudio(userId, audio) {
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'coread-qq-voice-'))
+    const file = path.join(dir, 'reply.wav')
+    try {
+      await fs.promises.writeFile(file, audio)
+      await this.sendPrivateVoice(userId, file)
+    } finally {
+      try { await fs.promises.rm(dir, { recursive: true, force: true }) } catch {}
+    }
+  }
+
+  /** 多条语音同时进来时排队识别：本机语音识别同一时刻只跑一段。 */
+  _transcribeVoiceQueued(parsed) {
+    const run = this._voiceChain.then(() => this._transcribeVoice(parsed))
+    this._voiceChain = run.then(() => {}, () => {})
+    return run
+  }
+
+  /** 通过 NapCat 的 get_record 取回 WAV（本机路径或 base64），解成 16 kHz 单声道 PCM 后交给语音识别。 */
+  async _transcribeVoice(parsed) {
+    if (!parsed || !parsed.file) throw voiceError('voice-fetch', '语音消息没有文件标识')
+    if (!this._socket || this._socket.readyState !== 1) throw voiceError('voice-fetch', 'NapCat 连接不可用')
+    let got
+    try {
+      got = await this._callAction('get_record', { file: parsed.file, out_format: 'wav' }, Math.max(this.actionTimeoutMs, 30000))
+    } catch (e) {
+      throw voiceError('voice-fetch', '获取语音失败：' + ((e && e.message) || e))
+    }
+    if (this._stopped) throw voiceError('voice-fetch', 'QQ 接入已停止')
+    let wav
+    try {
+      wav = await readVoiceWav(got)
+    } catch (e) {
+      throw voiceError('voice-fetch', '读取语音文件失败：' + ((e && e.message) || e))
+    }
+    if (!wav || !wav.length) throw voiceError('voice-format', '语音文件为空')
+    if (wav.length > MAX_VOICE_WAV_BYTES) throw voiceError('voice-format', '语音文件过大')
+    let pcm
+    try {
+      pcm = decodeWavToPcm(wav)
+    } catch (e) {
+      throw voiceError('voice-format', '语音解码失败：' + ((e && e.message) || e))
+    }
+    if (typeof this.transcribeVoice !== 'function') throw voiceError('voice-config', '语音识别未接入')
+    let result
+    try {
+      result = await this.transcribeVoice(pcm)
+    } catch (e) {
+      if (this._stopped) throw voiceError('voice-fetch', 'QQ 接入已停止')
+      throw voiceError('voice-recognize', (e && e.message) || String(e))
+    }
+    const text = typeof result === 'string' ? result : String((result && result.text) || '')
+    const cleaned = text.trim()
+    if (!cleaned) throw voiceError('voice-empty', '没有识别到文字')
+    return cleaned
   }
 
   async _waitForReply(questionId) {
@@ -495,7 +822,17 @@ export class QqBridge {
   /** 主动给某个 QQ 发一段文字（代读结果分享用）；不要求对方先发过消息。 */
   async sendPrivateText(userId, text) {
     if (this._stopped || !this._socket || this._socket.readyState !== 1) throw new Error('手机聊天未连接，无法发送到 QQ。')
-    await this._sendText(userId, text)
+    return await this._sendText(userId, text)
+  }
+
+  /** 发一条 QQ 语音消息：file 是本机 WAV 路径，NapCat 会转成 QQ 的 SILK 语音再发；不是文件附件。 */
+  async sendPrivateVoice(userId, filePath) {
+    if (this._stopped || !this._socket || this._socket.readyState !== 1) throw new Error('手机聊天未连接，无法发送语音到 QQ。')
+    if (!filePath || !fs.existsSync(String(filePath))) throw new Error('要发送的语音文件不存在。')
+    return this._callAction('send_private_msg', {
+      user_id: userId,
+      message: [{ type: 'record', data: { file: String(filePath) } }],
+    }, Math.max(this.actionTimeoutMs, 60000))
   }
 
   /** 主动给某个 QQ 发本机文件（OneBot 11 的 upload_private_file，路径由本机 NapCat 读取）。 */
@@ -516,25 +853,33 @@ export class QqBridge {
     }))
   }
 
-  async _sendText(userId, text) {
-    for (const chunk of splitTextForQq(text)) {
-      await this._callAction('send_private_msg', {
-        user_id: userId,
-        message: [{ type: 'text', data: { text: chunk } }],
-      })
+  async _sendText(userId, text, { splitParagraphs = false } = {}) {
+    const pieces = splitParagraphs ? splitReplyTextSegments(text) : [text]
+    const ids = []
+    for (const piece of pieces) {
+      for (const chunk of splitTextForQq(piece)) {
+        if (this._stopped) return ids
+        const data = await this._callAction('send_private_msg', {
+          user_id: userId,
+          message: [{ type: 'text', data: { text: chunk } }],
+        })
+        if (data && data.message_id != null) ids.push(String(data.message_id))
+      }
     }
+    return ids
   }
 
-  _callAction(action, params) {
+  _callAction(action, params, timeoutMs = this.actionTimeoutMs) {
     const ws = this._socket
     if (!ws || ws.readyState !== 1) return Promise.reject(new Error('NapCat 连接不可用'))
     const echo = 'coread-qq-' + Date.now().toString(36) + '-' + (++this._echoSeq)
+    const wait = Number(timeoutMs) > 0 ? Number(timeoutMs) : this.actionTimeoutMs
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!this._pending.has(echo)) return
         this._pending.delete(echo)
         reject(new Error(action + ' 等待回执超时'))
-      }, this.actionTimeoutMs)
+      }, wait)
       this._pending.set(echo, { resolve, reject, timer })
       try {
         ws.send(JSON.stringify({ action, params, echo }))
@@ -601,7 +946,7 @@ export class QqRuntime {
       return this.getStatus()
     }
     if (!this.config.enabled) {
-      this._log('QQ 接入未启用（可在侧栏「工具箱 → QQ」打开）')
+      this._log('QQ 接入未启用（可在侧栏「拓展功能与快捷键 → 随身共读」打开）')
       return this.getStatus()
     }
     this._start()
@@ -761,6 +1106,12 @@ export class QqRuntime {
   async sendPrivateFile(userId, filePath, name) {
     if (!this.bridge || this.bridge.state !== 'connected') throw new Error('手机聊天还没有连上，暂时发不出去。')
     return this.bridge.sendPrivateFile(userId, filePath, name)
+  }
+
+  /** 主动给指定 QQ 发语音消息（QQ 语音气泡，不是文件附件）；连接不可用会抛出人话错误。 */
+  async sendPrivateVoice(userId, filePath) {
+    if (!this.bridge || this.bridge.state !== 'connected') throw new Error('手机聊天还没有连上，暂时发不出去。')
+    return this.bridge.sendPrivateVoice(userId, filePath)
   }
 
   stop() { this._stopBridge() }

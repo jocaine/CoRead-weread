@@ -237,7 +237,7 @@ export class ChatStore {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const existing = this.db.prepare(
-        "SELECT id, ts FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND (json_extract(payload, '$.guidedReading.scope') IN ('video', 'note', 'article') OR json_extract(payload, '$.videoRecommendation.scope') = 'video') ORDER BY id LIMIT 1",
+        "SELECT id, ts FROM messages WHERE conv = ? AND role = 'user' AND status = 'pending' AND (json_extract(payload, '$.guidedReading.scope') IN ('video', 'note', 'article') OR json_extract(payload, '$.videoRecommendation.scope') IN ('video', 'note')) ORDER BY id LIMIT 1",
       ).get(message.conv)
       if (existing) {
         this.db.exec('COMMIT')
@@ -261,24 +261,58 @@ export class ChatStore {
   }
 
   // 必须来自当前视频最近一次成功评分，不能用过期列表触发第二份代读。
+  // 已经有基于当前推荐的代读结果时不再重复排队：返回 existingId，由调用方直接打开旧结果。
+  // 真正想重读走结果页的「重新代读」（manageReading 的 regenerate），那里是显式覆盖。
   queueDeepVideoReading(conv, recommendationId, ts) {
     if (!Number.isSafeInteger(recommendationId) || recommendationId <= 0) return null
-    const row = this.db.prepare(`
-      SELECT q.payload FROM messages a JOIN messages q ON q.id = a.reply_to AND q.conv = a.conv
+    // 先确认这个编号确实是当前视频最近一次成功评分；之后才允许「已经读过」的判定。
+    // 不能先用下面的严格查询：它会把完成后的深度代读提问当成“更新的视频消息”，
+    // 结果恰好让去重永远命不中。
+    const current = this.db.prepare(`
+      SELECT 1 FROM messages a JOIN messages q ON q.id = a.reply_to AND q.conv = a.conv
       WHERE a.conv = ? AND a.id = ? AND a.role = 'assistant' AND a.status = 'ok'
         AND json_type(a.payload, '$.videoRecommendation.score') = 'integer'
-        AND q.role = 'user' AND q.status = 'ok' AND json_extract(q.payload, '$.videoRecommendation.scope') = 'video'
+        AND q.role = 'user' AND q.status = 'ok' AND json_extract(q.payload, '$.videoRecommendation.scope') IN ('video', 'note')
+        AND NOT EXISTS (SELECT 1 FROM messages newer WHERE newer.conv = q.conv AND newer.id > q.id
+          AND newer.role = 'user' AND json_type(newer.payload, '$.videoRecommendation') IS NOT NULL)
+    `).get(conv, recommendationId)
+    if (!current) return null
+    const existing = this.db.prepare(`
+      SELECT id FROM messages
+      WHERE conv = ? AND role = 'assistant' AND status = 'ok'
+        AND json_type(payload, '$.guidedReading') IS NOT NULL
+        AND json_extract(payload, '$.guidedReading.deletedAt') IS NULL
+        AND id > ?
+      ORDER BY id DESC LIMIT 1
+    `).get(conv, recommendationId)
+    if (existing) return { existingId: Number(existing.id), deletedIds: [] }
+    const row = this.db.prepare(`
+      SELECT q.payload, a.payload AS recommendationPayload FROM messages a JOIN messages q ON q.id = a.reply_to AND q.conv = a.conv
+      WHERE a.conv = ? AND a.id = ? AND a.role = 'assistant' AND a.status = 'ok'
+        AND json_type(a.payload, '$.videoRecommendation.score') = 'integer'
+        AND q.role = 'user' AND q.status = 'ok' AND json_extract(q.payload, '$.videoRecommendation.scope') IN ('video', 'note')
         AND NOT EXISTS (SELECT 1 FROM messages newer WHERE newer.conv = q.conv AND newer.id > q.id
           AND newer.role = 'user' AND (json_type(newer.payload, '$.videoRecommendation') IS NOT NULL
-            OR json_extract(newer.payload, '$.guidedReading.scope') = 'video'))
+            OR json_extract(newer.payload, '$.guidedReading.scope') IN ('video', 'note')))
     `).get(conv, recommendationId)
     if (!row) return null
     const { mode, ...request } = JSON.parse(row.payload).videoRecommendation
     if (!request.text?.trim()) return null
+    // 把当时那条推荐结论一起带进深读：只有“不推荐且内容质量低于底线”会改为以找漏洞为主线；
+    // 只是不适合这位读者的“不推荐”不交给模型当依据，旧推荐没有分项时也按正常帮读处理。
+    const advice = JSON.parse(row.recommendationPayload || '{}').videoRecommendation || {}
+    const recommendation = {
+      recommended: advice.recommended === true,
+      ...(Number.isInteger(advice.score) ? { score: advice.score } : {}),
+      ...(Number.isInteger(advice.qualityScore) ? { qualityScore: advice.qualityScore } : {}),
+      ...(Number.isInteger(advice.personalScore) ? { personalScore: advice.personalScore } : {}),
+      ...(typeof advice.qualityComment === 'string' && advice.qualityComment.trim() ? { qualityComment: advice.qualityComment.trim() } : {}),
+      ...(typeof advice.personalComment === 'string' && advice.personalComment.trim() ? { personalComment: advice.personalComment.trim() } : {}),
+    }
     return this.queueVideoReading({
       conv, role: 'user', content: '视频深度代读\n\n' + request.title, ts, status: 'pending',
       bookId: conv, bookTitle: request.title,
-      payload: { guidedReading: { ...request, input: '' } },
+      payload: { guidedReading: { ...request, input: '', recommendation, deepReading: true } },
     })
   }
 
@@ -405,9 +439,32 @@ export class ChatStore {
       (k) => k === base || (k.startsWith(base) && k.charAt(base.length) === 'k'),
     )
     if (!keys.length) return []
-    const rows = this.db.prepare(
+    const rawRows = this.db.prepare(
       `SELECT * FROM messages WHERE conv IN (${keys.map(() => '?').join(',')}) ORDER BY ts ASC, id ASC`,
-    ).all(...keys).map(rowToMessage)
+    ).all(...keys)
+    // 回答通常没有重复保存 book_id/book_title。用 reply_to 找回提问的稳定书籍身份，
+    // 让历史回放不依赖消息显示顺序，也不受书名变化影响。
+    const parentIds = rawRows.filter(r => r.role === 'assistant' && r.reply_to != null).map(r => Number(r.reply_to))
+    const parents = new Map()
+    if (parentIds.length) {
+      const unique = [...new Set(parentIds)]
+      const parentRows = this.db.prepare(
+        `SELECT id, book_id, book_title, chapter, chapter_uid, selected_text FROM messages WHERE id IN (${unique.map(() => '?').join(',')})`,
+      ).all(...unique)
+      for (const p of parentRows) parents.set(Number(p.id), p)
+    }
+    const rows = rawRows.map(r => {
+      const m = rowToMessage(r)
+      const p = r.reply_to == null ? null : parents.get(Number(r.reply_to))
+      if (p) {
+        if (!m.bookId && p.book_id) m.bookId = p.book_id
+        if (!m.bookTitle && p.book_title) m.bookTitle = p.book_title
+        if (!m.chapter && p.chapter) m.chapter = p.chapter
+        if (!m.chapterUid && p.chapter_uid) m.chapterUid = p.chapter_uid
+        if (!m.selectedText && p.selected_text) m.selectedText = p.selected_text
+      }
+      return m
+    })
     return limit > 0 && rows.length > limit ? rows.slice(-limit) : rows
   }
 
@@ -571,6 +628,48 @@ export class ChatStore {
     const m = this.db.prepare('DELETE FROM messages WHERE conv = ?').run(key)
     const e = this.db.prepare('DELETE FROM events WHERE conv = ?').run(key)
     return { messages: Number(m.changes || 0), events: Number(e.changes || 0) }
+  }
+
+  /**
+   * 只删一支视频的深度代读轮次（2026-12-26）。
+   *
+   * 视频列表的一项现在先有推荐结论，深度代读是之后可选的一步。结果页的「删除代读」
+   * 只撤掉 guidedReading 的请求、回答（含失败回复），保留推荐结论和用户自己的普通追问；
+   * 列表项因此回到“只有推荐”的状态，不会消失。一项正常情况下只有最新一份深度代读，
+   * 旧稿在重读 / 重新生成时已经替换，所以整类清掉不会退回旧版本。
+   *
+   * 先删回答再删请求：messages.reply_to 有外键，反着删会撞约束；没有剩余消息时
+   * 一并清 conversations / events 的壳，避免留下打不开的空项。
+   */
+  deleteVideoReadings(conv) {
+    const key = String(conv || '')
+    if (!key) return { removed: 0, deletedIds: [] }
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const deletedIds = this.db.prepare(
+        "SELECT id FROM messages WHERE conv = ? AND role = 'assistant' AND json_type(payload, '$.guidedReading') IS NOT NULL ORDER BY id",
+      ).all(key).map(row => Number(row.id))
+      const replies = this.db.prepare(`
+        DELETE FROM messages
+        WHERE conv = ? AND role = 'assistant'
+          AND (json_type(payload, '$.guidedReading') IS NOT NULL
+            OR reply_to IN (SELECT id FROM messages WHERE conv = ? AND role = 'user'
+                            AND json_type(payload, '$.guidedReading') IS NOT NULL))
+      `).run(key, key)
+      const requests = this.db.prepare(
+        "DELETE FROM messages WHERE conv = ? AND role = 'user' AND json_type(payload, '$.guidedReading') IS NOT NULL",
+      ).run(key)
+      const left = Number(this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conv = ?').get(key)?.n || 0)
+      if (!left) {
+        this.db.prepare('DELETE FROM events WHERE conv = ?').run(key)
+        this.db.prepare('DELETE FROM conversations WHERE key = ?').run(key)
+      }
+      this.db.exec('COMMIT')
+      return { removed: Number(replies.changes || 0) + Number(requests.changes || 0), deletedIds }
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
   }
   /** 删除指定 id 的消息（清理失败气泡等）。 */
   deleteMessages(ids) {

@@ -22,6 +22,7 @@ import { pipeline } from 'node:stream/promises'
 import { createHash, createPrivateKey, createPublicKey, sign as signWithKey } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { RELEASE_PUBLIC_KEY_SPKI_B64 } from '../../extension/release-public-key.js'
+import extensionSource from '../extension-source.cjs'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const outDir = path.join(repoRoot, 'installer', 'build', 'out')
@@ -29,11 +30,12 @@ const prefix = 'releases/'
 const dryRun = process.argv.includes('--dry-run')
 const versionPattern = /^\d+\.\d+\.\d+$/
 
-// 已发布过、且确认仍兼容本次 Windows 程序的旧扩展版本。扩展版本升级的发版里，上一版扩展只读
-// extensions/<自己的版本>.json；若它仍指向上一版桌面，这些用户（例如 2.0.16 里的扩展 2.0.7）
-// 就发现不了新桌面，托盘/侧栏的检查更新都看不到新版本。发版时把这里列出的旧扩展版本的配套清单
-// 一并指向本次 desktop。将来桌面接口有不兼容改动时，把不兼容的旧扩展版本从这里移出。
-export const LEGACY_COMPATIBLE_EXTENSIONS = ['2.0.7']
+// 每个扩展只读自己版本的更新清单。随包版单独发送，其余版本与打包检查逐一对应。
+const [currentRelease, ...previous] = extensionSource.supportedReleases()
+export const LEGACY_COMPATIBLE_EXTENSIONS = previous.map(item => item.version)
+export function otherSupportedVersions(extensionVersion) {
+  return [currentRelease.version, ...LEGACY_COMPATIBLE_EXTENSIONS].filter(v => v !== extensionVersion)
+}
 
 function fail(message) { throw new Error(message) }
 function argValue(name) {
@@ -316,8 +318,7 @@ async function main() {
 
   // 仍兼容的旧扩展版本同样指向本次 desktop：它们各自只读 extensions/<自己的版本>.json，
   // 不补这一份，升级后手里还是旧扩展的用户就查不到新桌面（更新链断在旧版本上）。
-  for (const legacyVersion of LEGACY_COMPATIBLE_EXTENSIONS) {
-    if (legacyVersion === extensionVersion) continue
+  for (const legacyVersion of otherSupportedVersions(extensionVersion)) {
     if (!versionPattern.test(legacyVersion)) fail('旧扩展版本号不是 x.y.z：' + legacyVersion)
     const legacyObject = extensionReleaseObjectName(legacyVersion)
     const legacyText = JSON.stringify(buildExtensionRelease(legacyVersion, manifest), null, 2) + '\n'

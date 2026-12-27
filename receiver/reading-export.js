@@ -258,13 +258,14 @@ function staticSnapshotHtml(result) {
   const esc = (v) => escapeHtml(v)
   const h = (tag, cls, text) => '<' + tag + (cls ? ' class="' + cls + '"' : '') + '>' + esc(text) + '</' + tag + '>'
   const reading = result.reading || {}; const scope = String(reading.scope || '')
+  const deepReading = reading.deepReading === true
   const isVideo = scope === '整个视频'; const SRC = isVideo ? '字幕' : '原文'
   const bits = [scope, (reading.chars || String(reading.sourceText || '').length || 0) + ' 个字符', result.createdAt ? new Date(result.createdAt).toLocaleString('zh-CN', { hour12: false }) : ''].filter(Boolean)
   const out = ['<header class="doc-head"><h1>' + esc(result.title || '代读') + '</h1><div class="doc-meta">' + bits.map(b => '<span>' + esc(b) + '</span>').join('') + '</div></header>']
   const lines = []
   const purpose = String(reading.intent || '').trim(); const burden = reading.burden; const coverage = String(reading.coverage || '').trim(); const notice = String(reading.notice || '').trim()
   if (purpose) lines.push('本次取舍：' + (purpose.length > 160 ? purpose.slice(0, 160) + '…' : purpose))
-  if (burden) { const num = n => Number(n || 0).toLocaleString('zh-CN'); lines.push('篇幅：AI 讲解 ' + num(burden.aiChars) + ' 字，建议亲读' + SRC + ' ' + num(burden.readChars) + ' 字（' + Math.round((burden.readRatio || 0) * 100) + '%）') }
+  if (burden) { const num = n => Number(n || 0).toLocaleString('zh-CN'); lines.push(deepReading ? '篇幅：深度带读 ' + num(burden.aiChars) + ' 字，原文 ' + num(burden.originalChars) + ' 字（' + Math.round((burden.totalRatio || 0) * 100) + '%）' : '篇幅：AI 讲解 ' + num(burden.aiChars) + ' 字，建议亲读' + SRC + ' ' + num(burden.readChars) + ' 字（' + Math.round((burden.readRatio || 0) * 100) + '%）') }
   if (coverage) lines.push('覆盖：' + coverage); if (notice) lines.push('说明：' + notice)
   if (lines.length) out.push('<div class="doc-lines">' + lines.map(x => h('p', 'doc-line', x)).join('') + '</div>')
   if (/^https?:\/\//i.test(reading.url || '')) {
@@ -276,7 +277,7 @@ function staticSnapshotHtml(result) {
   if (intro && String(intro.text || '').trim()) out.push('<section class="doc-intro" id="intro">' + blockHtml(intro) + '</section>')
   for (const [index, explanation] of result.blocks.filter(b => String(b.id).startsWith('section-')).entries()) {
     const source = result.blocks.find(b => b.id === explanation.id.replace('section-', 'source-')); if (!source) continue
-    let sec = '<section class="reading-section" data-mode="' + esc(explanation.mode || '') + '" id="' + esc(explanation.id) + '"><div class="sec-head"><h2>' + esc(explanation.title || '这一段') + '</h2><span class="mode' + (explanation.mode === 'read' ? ' read' : '') + '">' + (explanation.mode === 'read' ? '建议亲读' : '概括带过') + '</span></div>'
+    let sec = '<section class="reading-section" data-mode="' + esc(explanation.mode || '') + '" id="' + esc(explanation.id) + '"><div class="sec-head"><h2>' + esc(explanation.title || '这一段') + '</h2><span class="mode' + (deepReading || explanation.mode === 'read' ? ' read' : '') + '">' + (deepReading ? '深度带读' : explanation.mode === 'read' ? '建议亲读' : '概括带过') + '</span></div>'
     // 用渲染强调后的文字定位，避免旧导出数据中的正文与加粗版有差异时标到别句。
     const plain = typeof explanation.markdown === 'string' ? emphasisText(explanation.markdown) : explanation.text
     const highlights = source.highlights || []
@@ -293,7 +294,7 @@ function staticSnapshotHtml(result) {
         + quotes.map(quote => h('blockquote', 'source-preview-copy', quote)).join('')
         + '<a href="#' + id + '-link">回到讲解</a></div></aside>'
     }
-    sec += '<details class="source-range" id="' + esc(source.id) + '"><summary>' + (explanation.mode === 'read' ? '本处亲读' + SRC : '查看带过的' + SRC) + '</summary><div class="source-content">' + h('p', 'range-boundary', '指定' + SRC + '范围 · 开始') + blockHtml(source) + h('p', 'range-boundary end', '指定' + SRC + '范围 · 结束') + '</div></details></section>'
+    sec += '<details class="source-range" id="' + esc(source.id) + '"><summary>' + (deepReading ? '查看本段原文' : explanation.mode === 'read' ? '本处亲读' + SRC : '查看带过的' + SRC) + '</summary><div class="source-content">' + h('p', 'range-boundary', '指定' + SRC + '范围 · 开始') + blockHtml(source) + h('p', 'range-boundary end', '指定' + SRC + '范围 · 结束') + '</div></details></section>'
     out.push(sec)
   }
   if ((result.sources || []).length) { let s = '<details class="sources" id="sources"><summary>核查资料 · ' + result.sources.length + ' 条</summary><ol>'; for (const item of result.sources) s += '<li data-n="' + esc(item.n) + '">[' + esc(item.n) + '] ' + esc(item.title || item.url || '资料') + (item.shown || item.text ? '<p>' + esc(item.shown || item.text) + '</p>' : '') + '</li>'; out.push(s + '</ol></details>') }

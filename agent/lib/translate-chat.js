@@ -2,8 +2,12 @@
  * 翻译 / 识图的模型调用（本机服务侧）。
  *
  * 2026-12 起，扩展不再自己拿 API Key 直连模型域名：它把要翻译的内容 POST 给
- * receiver 的 /translate/chat，由这里用「模型 API 配置 → 翻译与识图」这一组配置
- * （visionBase/visionKey/visionModel，未填的项沿用对话模型）请求上游。
+ * receiver 的 /translate/chat，由这里请求上游。
+ *
+ * 同一个接口按内容选模型（2026-12-27）：
+ *   - 纯文字（划词翻译、连接测试等）→ 对话模型（resolveApiConfig）；
+ *   - 带图片（框选翻译、框选识别、图片文字识别）→ 识图模型
+ *     （visionBase/visionKey/visionModel，未填的项沿用对话模型）。
  *
  * 这样做的两个直接结果：
  *   1. 扩展不需要为模型域名申请 host permission，工具箱里不再有“授权访问模型域名”；
@@ -15,8 +19,15 @@ import { resolveApiConfig, resolveVisionConfig, API_CONFIG_FILE, ENV_FILE } from
 import { buildChatBody, chatCompletionsUrl } from '../../extension/translate-protocol.js'
 import { translationSystem } from './translate-prompt.js'
 
+// 这两个时限是本机服务自己的策略，必须由后台自带：便携包随包发的是
+// 已发行的扩展（其 translate-protocol.js 还没有这两个导出），后台不能反过来
+// 依赖工作区里未发行的扩展常量，否则 receiver 一启动就因缺少导出而退出。
+// 数值与扩展侧约定一致：普通 60 秒，本机服务最多接受调用方要到 300 秒。
+const TRANSLATE_CHAT_TIMEOUT_MS = 60_000
+const TRANSLATE_CHAT_MAX_TIMEOUT_MS = 300_000
+
 /** 单次上游请求的时限。扩展侧另有更长的接收时限，避免它先于这里放弃。 */
-export const TRANSLATE_UPSTREAM_TIMEOUT_MS = 60_000
+export const TRANSLATE_UPSTREAM_TIMEOUT_MS = TRANSLATE_CHAT_TIMEOUT_MS
 
 /** 同一次请求最多接受的内容块（正常只有「文字」或「文字 + 一张图」两块）。 */
 const MAX_CONTENT_PARTS = 8
@@ -58,6 +69,14 @@ export function validateTranslateChatInput(data) {
     if (!Number.isFinite(n)) return { ok: false, error: 'maxTokens 无效' }
     maxTokens = Math.min(32768, Math.max(1, Math.trunc(n)))
   }
+  // 可选：调用方要求的等待上限（毫秒）。旧版扩展不传，按默认 60 秒；
+  // 新版精译传 180 秒。上限写死在本机服务，扩展不能让它无限等。
+  let timeoutMs = TRANSLATE_CHAT_TIMEOUT_MS
+  if (data.timeoutMs != null) {
+    const n = Number(data.timeoutMs)
+    if (!Number.isFinite(n)) return { ok: false, error: 'timeoutMs 无效' }
+    timeoutMs = Math.min(TRANSLATE_CHAT_MAX_TIMEOUT_MS, Math.max(1, Math.trunc(n)))
+  }
   return {
     ok: true,
     value: {
@@ -66,6 +85,10 @@ export function validateTranslateChatInput(data) {
       maxTokens,
       jsonMode: data.jsonMode !== false,
       noThinking: data.noThinking !== false,
+      timeoutMs,
+      // 截图 / 识图流程（含它解析失败后的纯文字重试）显式要求用识图模型。
+      // 旧扩展不传：带图的请求仍会命中下面的 hasImage；只有它没图的失败重试会落回对话模型。
+      ...(data.vision === true ? { vision: true } : {}),
     },
   }
 }
@@ -75,7 +98,7 @@ export function validateTranslateChatInput(data) {
  * Node 会把真正的原因放在 err.cause.code 里（ENOTFOUND / ECONNREFUSED / 证书错误…）。
  * @returns {{code: string, message: string, detail: string}}
  */
-export function classifyNodeFetchError(err, target = '') {
+export function classifyNodeFetchError(err, target = '', configPage = '') {
   const name = String(err?.name ?? '')
   const cause = err?.cause
   const causeCode = String(cause?.code || err?.code || '')
@@ -90,7 +113,8 @@ export function classifyNodeFetchError(err, target = '') {
     return {
       code: 'NETWORK',
       message: '无法连接模型服务' + where + (causeCode ? '（' + causeCode + '）' : '')
-        + '。请检查「模型 API 配置 → 翻译与识图」里的 API 地址与这台电脑的网络',
+        + (configPage ? `。请检查「模型配置 → ${configPage}」里的 API 地址与这台电脑的网络`
+          : '。请检查「模型配置」里的 API 地址与这台电脑的网络'),
       detail,
     }
   }
@@ -98,7 +122,7 @@ export function classifyNodeFetchError(err, target = '') {
 }
 
 /**
- * 用当前生效的「翻译与识图」配置发一次上游请求。
+ * 纯文字用对话模型，带图片的请求用识图模型，发一次上游请求。
  * @param {object} data 扩展提交的 { content, system, maxTokens, jsonMode, noThinking }
  * @param {object} [deps] 测试注入：fetchImpl / env / configFile / envFile / timeoutMs
  * @returns {Promise<{ok: true, status: number, body: string} | {ok: false, error: {code: string, message: string, detail?: string}}>}
@@ -111,12 +135,18 @@ export async function runTranslateChat(data, deps = {}) {
     env = process.env,
     configFile = API_CONFIG_FILE,
     envFile = ENV_FILE,
-    timeoutMs = TRANSLATE_UPSTREAM_TIMEOUT_MS,
+    timeoutMs = v.value.timeoutMs,
   } = deps
 
-  const effective = resolveVisionConfig(env, configFile, envFile).effective
+  const hasImage = Array.isArray(v.value.content) && v.value.content.some(part => part.type === 'image_url')
+  const usesVisionModel = v.value.vision === true || hasImage
+  const configPage = usesVisionModel ? '识图' : '对话'
+  const configLabel = usesVisionModel ? '识图模型' : '对话模型'
+  const effective = usesVisionModel
+    ? resolveVisionConfig(env, configFile, envFile).effective
+    : resolveApiConfig(env, configFile, envFile)
   if (!effective.apiBase || !effective.apiKey) {
-    return { ok: false, error: { code: 'NOT_CONFIGURED', message: '尚未配置模型 API。请在侧栏「⋯ → 模型 API 配置」的「翻译与识图」页填写地址与 Key' } }
+    return { ok: false, error: { code: 'NOT_CONFIGURED', message: `尚未配置${configLabel}。请在侧栏「⋯ → 模型配置」的「${configPage}」页填写地址与 Key` } }
   }
   const target = chatCompletionsUrl(effective.apiBase)
   const payload = buildChatBody({ model: effective.model, ...v.value, system: translationSystem(v.value) })
@@ -132,11 +162,11 @@ export async function runTranslateChat(data, deps = {}) {
     })
     let body = ''
     try { body = await resp.text() } catch (e) {
-      return { ok: false, error: classifyNodeFetchError(e, target) }
+      return { ok: false, error: classifyNodeFetchError(e, target, configPage) }
     }
     return { ok: true, status: Number(resp.status) || 0, body }
   } catch (e) {
-    return { ok: false, error: classifyNodeFetchError(e, target) }
+    return { ok: false, error: classifyNodeFetchError(e, target, configPage) }
   } finally {
     clearTimeout(timer)
   }
@@ -144,16 +174,18 @@ export async function runTranslateChat(data, deps = {}) {
 
 /**
  * 工具箱状态需要的非敏感信息：配没配、用哪个模型。不含地址与 Key。
- * configured 的判断与 runTranslateChat 完全同源（resolveVisionConfig().effective）。
+ * configured / model 对应纯文字翻译实际用的对话模型；识图模型另报。
  */
 export function translateStatus(env = process.env, configFile = API_CONFIG_FILE, envFile = ENV_FILE) {
   const chat = resolveApiConfig(env, configFile, envFile)
   const effective = resolveVisionConfig(env, configFile, envFile).effective
-  const configured = !!(effective.apiBase && effective.apiKey)
+  const configured = !!(chat.apiBase && chat.apiKey)
   return {
     configured,
-    model: effective.model || '',
+    model: chat.model || '',
     baseModel: chat.model || '',
-    syncError: configured ? '' : '尚未配置模型 API',
+    visionConfigured: !!(effective.apiBase && effective.apiKey),
+    visionModel: effective.model || '',
+    syncError: configured ? '' : '尚未配置对话模型',
   }
 }

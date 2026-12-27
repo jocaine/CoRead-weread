@@ -13,7 +13,7 @@ const features = [
   ['favorite', 'auto_guided_reading', '自动代读', '有待代读的收藏'],
 ]
 const newcomerSteps = [
-  ['newcomer_start', '安装当天开启统计'],
+  ['newcomer_start', '安装当天首次计入统计'],
   ['newcomer_action', '第一次尝试共读'],
   ['newcomer_accepted', '本机已保存请求或已绑定收藏夹'],
   ['newcomer_generated', '共读写好回答或解读'],

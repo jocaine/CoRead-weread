@@ -1,0 +1,17 @@
+#!/bin/sh
+# 只查本次选中的文件。关闭改名识别，让跨目录移动同时算删除和新增。
+set -e
+if git rev-parse --verify --quiet MERGE_HEAD >/dev/null; then
+  exit 0
+fi
+selected_scope_paths() {
+  git -c core.quotePath=false diff --cached --name-only --no-renames -- "$@"
+}
+browser=$(selected_scope_paths extension/)
+[ -n "$browser" ] || exit 0
+desktop=$(selected_scope_paths agent/ receiver/ installer/ integrations/ Start-CoRead.vbs package.json .github/workflows/release.yml)
+[ -n "$desktop" ] || exit 0
+printf '%s\n' '请把后台和浏览器扩展分开提交。本次没有改动任何文件或选择。' \
+  '后台和打包文件' "$desktop" '浏览器扩展文件' "$browser" \
+  '先取消选择扩展文件，提交后台。再单独选择并提交扩展。' >&2
+exit 1

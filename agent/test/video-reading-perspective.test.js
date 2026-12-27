@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createGuidedReadingRun, readingPreparationInput, readingSectionInput } from '../lib/guided-reading-graph.js'
-import { runGuidedReading, buildBitePrompt, videoSummaryContext, assembleReadingSections,
-  readingUnits, segmentPromptOf, VIDEO_DECISION_PROMPT, readingDiscussionQuery, videoDraftText } from '../lib/guided-reading.js'
+import { runGuidedReading, buildBitePrompt, buildVideoReportPrompt, buildWholeSummaryPrompt, videoSummaryContext, assembleReadingSections,
+  readingUnits, segmentPromptOf, VIDEO_DECISION_PROMPT, readingDiscussionQuery, readingDirectionOf, videoReadingPlan, validateReadingBite, videoDraftText } from '../lib/guided-reading.js'
 import { collectReadingDiscussionReports, prepareVideoMaterials } from '../lib/reading-discussion-reports.js'
 import { TURN_INDEX_VERSION } from '../lib/discussion-turn-index.js'
 import { readingBlocks } from '../../extension/guided-reading-model.js'
@@ -16,11 +16,11 @@ const plan = { mode: 'guided', reason: '两处证据', points: [{ cut: 1, claim:
 const pass = (title, used = []) => ({ kind: 'pass', title, body: title + '的解释。', usedDiscussionIds: used })
 
 // 同样的回包走两条生产路径，检查模型输入、原文位置和最终用户能读到的文字。
-async function compare(answer, question = intent) {
+async function compare(answer, question = intent, recommendation) {
   async function one(graph) {
     const calls = [], events = []
     const deps = {
-      request: { version: 1, scope: 'video', title: '集中备菜', text, intent: question }, message: {}, readerProfile,
+      request: { version: 1, scope: 'video', title: '集中备菜', text, intent: question, ...(recommendation ? { recommendation } : {}) }, message: {}, readerProfile,
       onEvent: e => events.push(e),
       prepareDiscussionReports: async ({ video, intent: purpose }) => {
         assert.equal(video, true)
@@ -42,6 +42,7 @@ async function compare(answer, question = intent) {
   const legacy = await one(false), graph = await one(true)
   assert.deepEqual(graph, legacy)
   assert.equal(graph.meta.intent, question)
+  assert.deepEqual(graph.meta.direction, legacy.meta.direction)
   assert.equal(graph.meta.sourceText, text)
   return graph
 }
@@ -96,6 +97,151 @@ test('多段合写只带实际采用的往事，引用未采用的编号须重�
     assert.equal(blocks.filter(b => b.kind === 'source').length, 1)
     assert.equal(blocks.at(-1).text, text)
   }
+})
+
+test('深读方向只在内容质量不达标的不推荐时改为找漏洞', () => {
+  const qualityFail = { recommended: false, qualityScore: 20, personalScore: 90, qualityComment: '只有结论，没有证据。', personalComment: '不适合你。' }
+  assert.deepEqual(readingDirectionOf(qualityFail), { stance: 'critical', basis: 'quality', qualityComment: '只有结论，没有证据。' })
+  for (const qualityScore of [45, 70]) {
+    assert.deepEqual(readingDirectionOf({ ...qualityFail, qualityScore }), { stance: 'assist', basis: 'fit' }, '只是不适合你时不带任何推荐评语')
+  }
+  assert.deepEqual(readingDirectionOf({ recommended: true, qualityScore: 80, qualityComment: '有据。', personalComment: '接上你的问题。' }), {
+    stance: 'assist', basis: 'recommended', qualityComment: '有据。', personalComment: '接上你的问题。',
+  })
+  assert.deepEqual(readingDirectionOf({ recommended: false }), { stance: 'assist', basis: 'fit' }, '旧推荐没有内容质量分时按正常帮读处理')
+  assert.equal(readingDirectionOf(undefined), null)
+})
+
+test('阅读方向进入分段、逐段、总体判断和全文合并四处提示词', () => {
+  const source = { title: '演示', text, scope: '整个视频', units: readingUnits(text) }
+  const critical = readingDirectionOf({ recommended: false, qualityScore: 20, qualityComment: '只有结论没有证据', personalComment: '不适合你' })
+  const recommended = readingDirectionOf({ recommended: true, qualityScore: 80, qualityComment: '例子清楚', personalComment: '能接上你每天少等多久的问题' })
+  const fit = readingDirectionOf({ recommended: false, qualityScore: 70, qualityComment: '内容还行但离你的问题远', personalComment: '不适合你，可以跳过' })
+
+  const seg = direction => segmentPromptOf({ source, videoDecision: VIDEO_DECISION_PROMPT, purpose: '', direction })
+  assert.match(seg(critical), /这次深读的主线是替读者找出真正的问题/)
+  assert.match(seg(critical), /原文看不出来的如实说没看到/)
+  assert.match(seg(critical), /只有结论没有证据/)
+  assert.doesNotMatch(seg(critical), /不适合你/)
+  assert.match(seg(recommended), /这次全心全意帮读者读懂、用起来/)
+  assert.match(seg(recommended), /能接上你每天少等多久的问题/)
+  assert.match(seg(fit), /不沿用“对你而言”的适配判断/)
+  assert.doesNotMatch(seg(fit), /内容还行但离|可以跳过/)
+  assert.doesNotMatch(seg(null), /本次阅读方向/)
+  const deepSeg = segmentPromptOf({ source, videoDecision: VIDEO_DECISION_PROMPT, purpose: '', direction: critical, deepReading: true })
+  assert.match(deepSeg, /这是一次深度带读/)
+  assert.match(deepSeg, /不能输出 report/)
+  assert.equal(deepSeg.includes('一段交代'), false, '深度带读不再提供 report 的输出格式')
+
+  const bite = { text, claim: '备菜反而增加总耗时', from: 1, to: 2 }
+  const bitePrompt = (direction, deepReading = false) => buildBitePrompt({ bite, budget: { title: 20, sourceChars: text.length }, overall: '', structure: '', sourceTitle: '演示',
+    readerProfile: '', intent: '', direction, deepReading, history: [], verification: [], sources: [], citations: [], video: true })
+  assert.match(bitePrompt(critical), /本次阅读方向[\s\S]*只有结论没有证据/)
+  assert.match(bitePrompt(recommended), /这次全心全意帮读者读懂、用起来/)
+  assert.match(bitePrompt(fit), /不沿用“对你而言”的适配判断/)
+  assert.doesNotMatch(bitePrompt(null), /本次阅读方向/)
+  const deepBite = bitePrompt(critical, true)
+  for (const direction of [critical, recommended, fit]) {
+    const prompt = bitePrompt(direction, true)
+    assert.match(prompt, /先走通，再评判/, '三种方向都先完整走通作者逻辑')
+    assert.match(prompt, /你要自己判断他面向的是哪类观众/)
+    assert.match(prompt, /不因为本段没从头证明就算漏洞/)
+    assert.match(prompt, /“默认前提”只是不要求他重讲，不等于这个前提就是对的/)
+    assert.match(prompt, /不论他之前有没有讲过、是不是“大家都懂”，都要明确指出来/)
+    assert.match(prompt, /之前讲过的错误前提不能当挡箭牌/)
+    assert.match(prompt, /不要求口播评论像论文一样逐句给证据/)
+    assert.match(prompt, /好的和坏的都要落到这一段的具体内容上/)
+    assert.match(prompt, /不能只挑毛病，也不能只复述、不评价/)
+    assert.match(prompt, /正文或往期里确实说过的、这类观众本来就知道的常识、还是你为了让论证走通替他补的假设/)
+    assert.match(prompt, /得补一个比他的结论还强、还离谱的前提，就别硬补/)
+    assert.match(prompt, /推理顺畅也救不了错前提/)
+    assert.match(prompt, /拿不准就直说拿不准，不硬下结论，也不贴“属观点型／部分站得住”这种评审标签/)
+    assert.match(prompt, /事实、作者的主张和你自己的推断要分清/)
+    assert.match(prompt, /【读起来要像跟人讲话】/)
+    assert.match(prompt, /正文要分段/)
+    assert.match(prompt, /不要用逗号、分号把好几层意思串成一大句/)
+    assert.match(prompt, /同一段里加粗最多两处/)
+    assert.match(prompt, /不要每段都套同一个开场/)
+    assert.match(prompt, /写得顺不等于少说/)
+  }
+  assert.match(deepBite, /写一份深度带读中的一个部分/)
+  assert.match(deepBite, /kind 固定写 deep/)
+  assert.match(deepBite, /不判断要不要亲读/)
+  assert.match(deepBite, /绝不要超过 \d+ 字/)
+  assert.match(deepBite, /只有结论没有证据/)
+  assert.doesNotMatch(deepBite, /pass 目标一句约四十字|带过（pass）|通常一两句/)
+  assert.doesNotMatch(bitePrompt(fit, true), /内容还行但离|可以跳过/)
+  assert.doesNotMatch(bitePrompt(critical), /写一份深度带读中的一个部分/)
+
+  const reportPrompt = direction => buildVideoReportPrompt({ source, partText: text, plan: { evidence: [], limits: [] }, purpose: '',
+    prepared: { reports: [] }, direction })
+  assert.match(reportPrompt(critical), /用第一句直接点出这支视频真正站得住的问题/)
+  assert.match(reportPrompt(recommended), /从字幕里选出最值得他带走的一处判断/)
+  assert.match(reportPrompt(fit), /不沿用“对你而言”的适配判断/)
+  assert.doesNotMatch(reportPrompt(null), /用第一句直接点出这支视频真正站得住的问题/)
+
+  const summary = [{ kind: 'pass', body: '主题是先备菜后省时。' }, { kind: 'pass', body: '但算上备菜与整理，总耗时增加。' }]
+  const summaryPrompt = direction => buildWholeSummaryPrompt({ source, purpose: '', ordered: summary, reports: [], direction })
+  assert.match(summaryPrompt(critical), /不要把问题合并成泛泛的中性摘要/)
+  assert.match(summaryPrompt(recommended), /按上面的方向保留对读者最有用的那一处判断/)
+  assert.doesNotMatch(summaryPrompt(null), /这是全文合并/)
+})
+
+test('深度带读只收 deep 段，并按本段原文的 85% 拦住超长正文', () => {
+  const source = '甲'.repeat(100) + '。'
+  const bite = { from: 1, to: 1, text: source, claim: '甲' }
+  const budget = { sourceChars: 100, title: 30, reason: 36 }
+  const base = { bite, number: 1, sources: [], discussions: [], budget, deepReading: true }
+  const reply = body => JSON.stringify({ kind: 'deep', title: '标题', body, highlights: [], usedDiscussionIds: [] })
+  assert.equal(validateReadingBite(reply('讲清楚这一块。'), base).kind, 'deep')
+  assert.equal(validateReadingBite(reply('字'.repeat(85)), base).body.length, 85)
+  assert.throws(() => validateReadingBite(reply('字'.repeat(86)), base), /超过本段上限 85 字/)
+  assert.throws(() => validateReadingBite(JSON.stringify({ kind: 'pass', title: '标题', body: '短' }), base), /没有给出 deep/)
+  assert.throws(() => validateReadingBite(reply('字'.repeat(26)), { ...base, deepReading: false }), /没有给出 pass\/read/)
+  assert.equal(validateReadingBite(JSON.stringify({ kind: 'pass', title: '标题', body: '短' }), { ...base, deepReading: false }).kind, 'pass')
+})
+
+test('推荐结论随深读进入两条执行路径，固定逐段讲并写进结果元信息', async () => {
+  const sectionReply = (kind, prompt) => {
+    if (kind === '代读分段') return plan
+    if (kind === '代读段落观点') {
+      const title = prompt.includes('"claim":"整周"') ? '整周' : '工作日'
+      return { kind: 'deep', title, body: title + '讲清了。', usedDiscussionIds: [] }
+    }
+    throw Error('深度带读不该调用：' + kind)
+  }
+  const criticalRecommendation = { recommended: false, qualityScore: 20, personalScore: 80,
+    qualityComment: '只有结论没有证据', personalComment: '不适合你' }
+  const critical = await compare(sectionReply, '', criticalRecommendation)
+  assert.deepEqual(critical.meta.direction, { stance: 'critical', basis: 'quality', qualityComment: '只有结论没有证据' })
+  assert.equal(critical.meta.mode, 'guided')
+  assert.equal(critical.meta.deepReading, true)
+  assert.equal(critical.meta.sections.length, 2, '全段带过也不合成一句全文概括')
+  assert.equal(critical.calls.length, 3, '一次分段 + 两次逐段写，没有总体判断和全文概括')
+  assert.ok(critical.calls.every(c => c.prompt.includes('本次阅读方向') && c.prompt.includes('只有结论没有证据')))
+  assert.ok(critical.calls.every(c => c.prompt.includes('深度带读') && !c.prompt.includes('不适合你')))
+  assert.ok(critical.calls.every(c => !c.prompt.includes('一段交代')))
+
+  const recommended = await compare(sectionReply, '', { recommended: true, qualityScore: 80, personalScore: 70,
+    qualityComment: '例子清楚', personalComment: '能接上你每天少等多久的问题' })
+  assert.deepEqual(recommended.meta.direction, { stance: 'assist', basis: 'recommended', qualityComment: '例子清楚', personalComment: '能接上你每天少等多久的问题' })
+  assert.equal(recommended.meta.mode, 'guided')
+  assert.equal(recommended.meta.deepReading, true)
+  assert.equal(recommended.meta.sections.length, 2)
+  assert.equal(recommended.calls.length, 3)
+  assert.ok(recommended.calls.every(c => c.prompt.includes('这次全心全意帮读者读懂、用起来') && c.prompt.includes('能接上你每天少等多久的问题')))
+  assert.ok(recommended.calls.every(c => c.prompt.includes('深度带读')))
+})
+
+test('深度带读不接受 report 回包：第一次要求重分，第二次退成单块逐段', () => {
+  const source = { text, units: readingUnits(text), scope: '整个视频', title: '演示' }
+  const report = { mode: 'report', claim: '备菜反而更慢', reason: '只有结论', evidence: [1], limits: [] }
+  assert.throws(() => videoReadingPlan(report, source, { deepReading: true, attempt: 0 }), /不能选 report/)
+  const fallback = videoReadingPlan(report, source, { deepReading: true, attempt: 1 })
+  assert.equal(fallback.mode, 'guided')
+  assert.equal(fallback.parts.length, 1)
+  assert.equal(fallback.parts[0].claim, '备菜反而更慢')
+  assert.equal(videoReadingPlan(report, source).mode, 'report', '普通视频代读原有的 report 选项不变')
 })
 
 test('单段直接保留已核对的结果，合写两次失败保留分段和各自的出处', async () => {
